@@ -87,7 +87,7 @@ pub fn check(
     hover: Option<usize>,
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
-    let [width, height] = CHECK_SIZE;
+    let [width, height] = options.menu_size.unwrap_or(CHECK_SIZE);
     let mut output = MenuOutput::new(Output::Offscreen { width, height })?;
     let mut menu = Menu::load(files, hover, options.settings.clone());
     if let Some(kind) = options.window {
@@ -257,7 +257,7 @@ impl<'a> Shell<'a> {
         };
         let effect = match self.options.settings.borrow().binding(&key) {
             Some("toggleconsole") => Effect::ToggleConsole,
-            Some("togglemenu") if !self.menu.dialog_open() && self.app.is_some() => {
+            Some("togglemenu") if !self.menu.utility_open() && self.app.is_some() => {
                 Effect::ToggleMenu
             }
             _ => return false,
@@ -284,6 +284,11 @@ impl<'a> Shell<'a> {
             Action::CancelLoading => {
                 self.pending = None;
                 self.menu.reset();
+            }
+            Action::Minimize => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
             }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
@@ -358,7 +363,7 @@ impl ApplicationHandler for Shell<'_> {
         if self.handle_overlay_binding(&event, event_loop) {
             return;
         }
-        let had_overlay = self.menu_open || self.menu.dialog_open();
+        let had_overlay = self.menu_open || self.menu.utility_open();
         if had_overlay
             || matches!(
                 event,
@@ -396,7 +401,7 @@ impl ApplicationHandler for Shell<'_> {
                 let overlay = self.menu_open || self.menu.utility_open();
                 app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open);
             }
-            if (!had_overlay && !self.menu_open && !self.menu.dialog_open())
+            if (!had_overlay && !self.menu_open && !self.menu.utility_open())
                 || matches!(
                     event,
                     WindowEvent::RedrawRequested

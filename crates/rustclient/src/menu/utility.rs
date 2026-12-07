@@ -8,6 +8,8 @@ use gui::text_entry::{Move, TextEntry};
 use gui::widgets::{Frame, ListPanel, Paint as WidgetPaint, Role, Theme, Widgets};
 use winit::event::{KeyEvent, MouseScrollDelta};
 
+use gui::{layout::Panel, scheme::Localization};
+
 use super::*;
 use crate::{
     gui_renderer::Edit,
@@ -57,6 +59,7 @@ pub enum Kind {
     Create,
     Loading,
     Quit,
+    About,
 }
 
 impl Kind {
@@ -68,6 +71,7 @@ impl Kind {
             "create" => Some(Self::Create),
             "loading" => Some(Self::Loading),
             "quit" => Some(Self::Quit),
+            "about" => Some(Self::About),
             _ => None,
         }
     }
@@ -552,7 +556,7 @@ impl Utility {
                 ROWS.. => self.selected = self.rows.get(id - ROWS).copied(),
                 _ => {}
             },
-            Kind::Create | Kind::Loading | Kind::Quit | Kind::Console => {}
+            Kind::Create | Kind::Loading | Kind::Quit | Kind::Console | Kind::About => {}
         }
         None
     }
@@ -934,6 +938,7 @@ impl Utility {
                 [frame.w, frame.h]
             }
             Kind::Quit => [320.0, 125.0],
+            Kind::About => [340.0, 135.0],
         };
         let modal = self.editing_favourite || self.binding.is_some();
         let minimum = match kind {
@@ -964,6 +969,7 @@ impl Utility {
             Kind::Create => "Create Server",
             Kind::Loading => "Loading…",
             Kind::Quit => "Quit Game",
+            Kind::About => "About RustClient",
         };
         if matches!(kind, Kind::Loading | Kind::Quit) {
             widgets.fill(screen, [0, 0, 0, 105]);
@@ -1340,6 +1346,23 @@ impl Utility {
                     "",
                 );
             }
+            Kind::About => {
+                widgets.label(
+                    rect(body.x + 8.0, body.y + 5.0, body.w - 16.0, 24.0),
+                    VERSION,
+                    Role::Normal,
+                );
+                widgets.label(
+                    rect(body.x + 8.0, body.y + 30.0, body.w - 16.0, 24.0),
+                    "Released under the MIT License.",
+                    Role::Normal,
+                );
+                footer(
+                    &mut widgets,
+                    rect(body.x, body.y + body.h - 24.0, body.w, 24.0),
+                    &[(CANCEL, "Close", true)],
+                );
+            }
             Kind::Quit => {
                 widgets.message_box(body, "Are you sure you want to quit?", OK, CANCEL, "Quit")
             }
@@ -1506,6 +1529,7 @@ impl Utility {
                     color,
                     Align::Left,
                     edit,
+                    None,
                 ),
             });
         }

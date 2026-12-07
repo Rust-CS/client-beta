@@ -85,6 +85,7 @@ fn main() -> ExitCode {
     let mut options = Options {
         settings: Default::default(),
         window: None,
+        menu_size: None,
         dump_models: false,
         check: false,
         shot: None,
@@ -115,6 +116,16 @@ fn main() -> ExitCode {
                 options.window = args.next().as_deref().and_then(menu::UtilityKind::parse);
                 bad |= options.window.is_none();
             }
+            "--size" => {
+                options.menu_size = args.next().and_then(|value| {
+                    let (width, height) = value.split_once('x')?;
+                    let size = [width.parse::<u32>().ok()?, height.parse().ok()?];
+                    size.into_iter()
+                        .all(|dimension| (1..=4096).contains(&dimension))
+                        .then_some(size)
+                });
+                bad |= options.menu_size.is_none();
+            }
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
             "--fire" => options.fire = true,
@@ -135,7 +146,8 @@ fn main() -> ExitCode {
         }
     }
 
-    bad |= options.window.is_some() && (!options.check || path.is_some() || connect.is_some());
+    bad |= (options.window.is_some() || options.menu_size.is_some())
+        && (!options.check || path.is_some() || connect.is_some());
     options.settings = settings::Settings::load(no_vsync);
     let result = match (bad, path, connect) {
         (false, None, None) => run_menu(game_dir.as_deref(), hover, &options),
@@ -147,7 +159,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--window console|options|servers|create|loading|quit] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--window console|options|servers|create|loading|quit|about] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -214,6 +226,7 @@ fn run_live(
 struct Options {
     settings: settings::Client,
     window: Option<menu::UtilityKind>,
+    menu_size: Option<[u32; 2]>,
     /// Print the placed studio models with their pose and light, then quit.
     dump_models: bool,
     /// Render frames without a window, then quit.

@@ -48,17 +48,20 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 
     cargo run --release -- --menu
     cargo run --release -- --check --menu --shot target/menu.ppm
-    cargo run --release -- --check --menu --hover 1 --shot target/menu-hover.ppm
+    cargo run --release -- --check --menu --size 1920x1080 --hover 1 --shot target/menu-hover.ppm
     cargo run --release -- --check --menu --window console --shot target/console.ppm
     cargo run --release -- --check --menu --window options --shot target/options.ppm
     cargo run --release -- --check --menu --window servers --shot target/servers.ppm
     cargo run --release -- --check --menu --window create --shot target/create.ppm
     cargo run --release -- --check --menu --window loading --shot target/loading.ppm
     cargo run --release -- --check --menu --window quit --shot target/quit.ppm
+    cargo run --release -- --check --menu --window about --shot target/about.ppm
 
-With no map, demo, or server argument, RustClient opens the main menu. The Source GameUI-style text menu sits below the installed game's title, over full-screen artwork. In a session, the menu dims the world and respects the in-game, single-player, and multiplayer visibility flags in `GameMenu.res`. The GUI uses installed schemes and English strings, rasterizes fonts with `ab_glyph`, and uses Fontconfig on Linux.
+With no map, demo, or server argument, RustClient opens a classic menu over the installed game's full-screen artwork. The amber labels and their descriptions scale with the window. During a session, the menu dims the game view and adds Resume game and Disconnect above the regular items. Fontconfig selects a bold Trebuchet MS, Noto Sans, or fallback face on Linux.
 
-Use the mouse, Tab, or the up/down arrows to navigate. Enter activates the focused item. Esc closes a dialog or toggles the in-game menu and releases the mouse. `--hover N` highlights the zero-based visible menu item in a preview. `--game-dir DIR` overrides the default installation path.
+Use the mouse, Tab, or the up/down arrows to navigate. Enter activates the focused item. The underlined letters open Console (C), Create game (G), Configuration (F), Multiplayer (M), About (A), and Quit (Q). Resume game (R) and Disconnect (D) are available during a session. Esc closes a dialog or toggles the in-game menu and releases the mouse. The upper-right buttons minimize the window and open the quit confirmation. The lower-right line shows the release version and Git revision.
+
+Headless menu previews default to 1280×720. Pass `--size WIDTHxHEIGHT` to change the output size, or `--hover N` to highlight the zero-based visible menu item. `--game-dir DIR` overrides the default installation path.
 
 The utility dialogs use VGUI-style frames and take geometry from installed `.res` files where it matches an available control. Drag the title bar to move a window. Console and Servers can also be resized from the lower-right corner. Tab and Shift+Tab move between controls.
 

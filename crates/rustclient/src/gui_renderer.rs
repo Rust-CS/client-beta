@@ -22,7 +22,15 @@ pub struct Face {
 pub enum Paint {
     Rect(Rect, Color),
     Image(Rect, String, Arc<Tga>),
-    Text(Rect, String, Face, Color, Align, Option<Edit>),
+    Text(
+        Rect,
+        String,
+        Face,
+        Color,
+        Align,
+        Option<Edit>,
+        Option<usize>,
+    ),
 }
 
 pub struct Edit {
@@ -254,7 +262,7 @@ impl GuiRenderer {
                         quad(*rect, uv, [255; 4]);
                     }
                 }
-                Paint::Text(rect, text, face, color, align, edit) => {
+                Paint::Text(rect, text, face, color, align, edit, underline) => {
                     let Some(font) = self.fonts.entry(face.path.clone()).or_insert_with(|| {
                         FontArc::try_from_vec(std::fs::read(&face.path).ok()?).ok()
                     }) else {
@@ -308,7 +316,20 @@ impl GuiRenderer {
                         );
                         edit.caret.then(|| (start_x + cursor).round())
                     });
-                    for (_, id, x) in glyphs {
+                    for (index, id, x) in glyphs {
+                        if *underline == Some(index) {
+                            let thickness = (f32::from(face.pixels) / 24.0).round().max(1.0);
+                            quad(
+                                Rect {
+                                    x: (start_x + x + thickness).round(),
+                                    y: baseline + thickness,
+                                    w: (scaled.h_advance(id) - thickness * 2.0).max(1.0),
+                                    h: thickness,
+                                },
+                                white,
+                                *color,
+                            );
+                        }
                         let glyph = self.glyphs.entry((face.clone(), id)).or_insert_with(|| {
                             let Some(outline) = font
                                 .outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0)))

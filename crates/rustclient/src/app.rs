@@ -788,10 +788,7 @@ impl App {
     }
 
     pub fn session(&self) -> crate::menu::Session {
-        crate::menu::Session {
-            active: true,
-            multiplayer: self.map.live.is_some(),
-        }
+        crate::menu::Session { active: true }
     }
 
     pub fn session_failed(&self) -> bool {
