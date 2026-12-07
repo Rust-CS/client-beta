@@ -13,16 +13,15 @@ use protocol::temp_entity::TempEntity;
 use crate::beams::Beams;
 use crate::brush_entities::BrushEntities;
 use crate::camera::Camera;
+use crate::effects::Effects;
 use crate::entity_tracks::{EntityTracks, INTERPOLATION_DELAY, model_lerps};
 use crate::game_files::GameFiles;
-use crate::impacts::{Impacts, Materials, WALL_PUFFS};
 use crate::player_animation::PlayerAnimation;
-use crate::render_fx::{FxRandom, Render, RenderMode};
+use crate::render_fx::{Render, RenderMode};
 use crate::sprites::{SpriteDraw, SpriteEntity, SpriteScene, View};
 use crate::studio_models::{Attachments, ModelEntity, StudioScene};
 use crate::temp_entities::{Palette, TempEntities, read_palette};
-use crate::temp_models::TempModels;
-use crate::weapon_events::{EventArgs, PlayerBox, ShellModel};
+use crate::weapon_events::{EventArgs, PlayerBox};
 use crate::world_trace::WorldTrace;
 use studio::pose::{AnimationState, Transition, sequence_frame};
 
@@ -94,14 +93,6 @@ pub struct DemoPlayer {
     event_scripts: HashMap<u16, String>,
     /// Events received and not yet played.
     events: Vec<QueuedEvent>,
-    temp_models: TempModels,
-    /// The loaded shell models, in `ShellModel::ALL` order.
-    shells: [Option<usize>; 3],
-    random: FxRandom,
-    impacts: Impacts,
-    materials: Materials,
-    /// The loaded wall puff sprites.
-    wall_puffs: Vec<usize>,
 }
 
 /// An event waiting for its time to play.
@@ -173,12 +164,6 @@ impl DemoPlayer {
                 origins: HashMap::new(),
                 event_scripts: HashMap::new(),
                 events: Vec::new(),
-                temp_models: TempModels::default(),
-                shells: [None; 3],
-                random: FxRandom::default(),
-                impacts: Impacts::default(),
-                materials: Materials::default(),
-                wall_puffs: Vec::new(),
             },
             map: demo.header.map_name,
             game_dir: demo.header.game_dir,
@@ -199,24 +184,6 @@ impl DemoPlayer {
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
     ) {
-        for (slot, shell) in self.shells.iter_mut().zip(ShellModel::ALL) {
-            *slot = studio.load(files, shell.path());
-        }
-        self.wall_puffs = WALL_PUFFS
-            .iter()
-            .filter_map(|path| sprites.load(files, path))
-            .collect();
-        if let Some(text) = files
-            .find("sound/materials.txt")
-            .and_then(|path| std::fs::read(path).ok())
-        {
-            self.materials = Materials::parse(&String::from_utf8_lossy(&text));
-        }
-        self.palette = read_palette(
-            files
-                .find("gfx/palette.lmp")
-                .and_then(|path| std::fs::read(path).ok()),
-        );
         for resource in &self.client.resources {
             if resource.kind == ResourceKind::EventScript {
                 self.event_scripts
@@ -431,6 +398,7 @@ impl DemoPlayer {
         &mut self,
         time: f32,
         world: &WorldTrace,
+        effects: &mut Effects,
         brushes: &mut BrushEntities,
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
@@ -549,6 +517,7 @@ impl DemoPlayer {
                         carried: None,
                         transition: None,
                         number: Some(number),
+                        view_model: false,
                     };
                     if is_player {
                         let animation = self.players.entry(number).or_default();
@@ -591,14 +560,12 @@ impl DemoPlayer {
         }
         self.temp_entities.place(time, sprites);
 
-        self.play_events(time, world, local_player, watched, sprites);
-        self.impacts.place(time, sprites);
+        self.play_events(time, world, effects, local_player, watched, sprites);
         let gravity = match self.client.move_vars.gravity {
             0.0 => DEFAULT_GRAVITY,
             value => value,
         };
-        self.temp_models.step(time, gravity, world);
-        self.temp_models.place(studio);
+        effects.place(time, gravity, world, studio, sprites);
     }
 
     /// `CL_ParseEvent`: fills in what the server left out of an event's
@@ -667,6 +634,7 @@ impl DemoPlayer {
         &mut self,
         time: f32,
         world: &WorldTrace,
+        effects: &mut Effects,
         local_player: Option<usize>,
         watched: Option<usize>,
         sprites: &SpriteScene,
@@ -701,29 +669,7 @@ impl DemoPlayer {
             };
             let local =
                 Some(event.args.entity) == local_player || Some(event.args.entity) == watched;
-            let Some(shot) = crate::weapon_events::fire(
-                script,
-                &event.args,
-                local,
-                world,
-                &players,
-                &mut self.random,
-            ) else {
-                continue;
-            };
-            for impact in &shot.impacts {
-                self.impacts
-                    .strike(impact, &self.materials, &self.wall_puffs, sprites);
-            }
-            if let Some(shell) = shot.shell {
-                let slot = ShellModel::ALL
-                    .iter()
-                    .position(|&model| model == shell.model);
-                if let Some(model) = slot.and_then(|slot| self.shells[slot]) {
-                    self.temp_models
-                        .shell(model, shell.origin, shell.velocity, shell.yaw, time);
-                }
-            }
+            effects.fire(script, &event.args, local, world, &players, time, sprites);
         }
     }
 }

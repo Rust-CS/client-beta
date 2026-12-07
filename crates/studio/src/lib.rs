@@ -171,7 +171,22 @@ pub struct Sequence {
     pub blend_start: [f32; 2],
     pub blend_end: [f32; 2],
     pub next_sequence: i32,
+    /// Things the game does as the sequence passes frames, such as
+    /// muzzle flashes and sounds.
+    pub events: Vec<SequenceEvent>,
 }
+
+/// `mstudioevent_t`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SequenceEvent {
+    pub frame: i32,
+    /// 5001 and on are client effects, below 5000 the game's.
+    pub event: i32,
+    /// The event's text, such as a sound or a muzzle flash kind.
+    pub options: String,
+}
+
+const EVENT_SIZE: usize = 76;
 
 impl Sequence {
     pub fn is_looping(&self) -> bool {
@@ -414,6 +429,19 @@ fn read_sequences(
                 })
                 .collect::<Result<_, _>>()?;
 
+            let (event_count, events_at) =
+                reader.table(base + 48, EVENT_SIZE, "sequence events")?;
+            let events = (0..event_count)
+                .map(|event| {
+                    let at = events_at + event * EVENT_SIZE;
+                    Ok(SequenceEvent {
+                        frame: reader.i32(at)?,
+                        event: reader.i32(at + 4)?,
+                        options: reader.name(at + 12, 64)?,
+                    })
+                })
+                .collect::<Result<_, StudioError>>()?;
+
             Ok(Sequence {
                 label: reader.name(base, 32)?,
                 fps: reader.f32(base + 32)?,
@@ -430,6 +458,7 @@ fn read_sequences(
                 blend_start: [reader.f32(base + 136)?, reader.f32(base + 140)?],
                 blend_end: [reader.f32(base + 144)?, reader.f32(base + 148)?],
                 next_sequence: reader.i32(base + 172)?,
+                events,
             })
         })
         .collect()

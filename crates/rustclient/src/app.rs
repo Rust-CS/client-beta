@@ -14,7 +14,9 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::brush_entities::BrushEntities;
 use crate::camera::Camera;
 use crate::demo_player::DemoPlayer;
+use crate::effects::Effects;
 use crate::gamma::GammaTables;
+use crate::hud::{HUD_COLOR, HudRect, crosshair, number};
 use crate::light_styles::LightStyles;
 use crate::lightmaps::LightmapAtlas;
 use crate::mesh::Mesh;
@@ -22,8 +24,10 @@ use crate::player_move::{MoveInput, MoveVars, Player, Solids};
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
 use crate::sky::SkyBox;
 use crate::sprites::{SpriteScene, View};
+use crate::studio_models::ModelEntity;
 use crate::studio_models::StudioScene;
 use crate::textures::Image;
+use crate::weapons::{Shooter, WeaponInput, Weapons};
 use crate::world_light::WorldLight;
 use crate::world_trace::WorldTrace;
 
@@ -33,6 +37,8 @@ const MOUSE_DEGREES_PER_COUNT: f32 = 0.066;
 /// Units per second, the stock `sv_maxspeed`.
 const FLY_SPEED: f32 = 320.0;
 const FAST_MULTIPLIER: f32 = 3.0;
+/// `sv_gravity` on a map with no server.
+const DEFAULT_GRAVITY: f32 = 800.0;
 
 /// What the renderer uploads once the window exists. Dropped after the
 /// upload, so the CPU copies do not stay in memory.
@@ -52,11 +58,64 @@ pub struct MapState {
     pub sprites: SpriteScene,
     pub world_light: WorldLight,
     pub world_trace: WorldTrace,
+    pub effects: Effects,
+    /// The local player's guns, when walking a map.
+    pub weapons: Option<Weapons>,
+    /// The gun in the hands this frame.
+    pub view_model: Option<ModelEntity>,
     /// The demo playing, which places the entities and the camera.
     pub demo: Option<DemoPlayer>,
 }
 
 impl MapState {
+    /// Runs the local player's gun up to `time` and fires what it shoots.
+    /// Returns the view kick to add to the view.
+    pub fn update_weapons(
+        &mut self,
+        time: f32,
+        frame_time: f32,
+        input: WeaponInput,
+        shooter: &Shooter,
+        eyes: Vec3,
+    ) -> Vec3 {
+        let Some(weapons) = &mut self.weapons else {
+            return Vec3::ZERO;
+        };
+        if let Some((script, args)) = weapons.update(time, frame_time, input, shooter) {
+            self.effects.fire(
+                script,
+                &args,
+                true,
+                &self.world_trace,
+                &[],
+                time,
+                &self.sprites,
+            );
+        }
+        let punch = weapons.punch();
+        self.view_model = weapons.view_model(eyes, shooter.angles + punch, time, &self.studio);
+        punch
+    }
+
+    /// The crosshair and the rounds left, for a player with a gun.
+    fn hud(&self, size: [f32; 2]) -> Vec<HudRect> {
+        let Some(weapons) = &self.weapons else {
+            return Vec::new();
+        };
+        let mut rects = crosshair(size, weapons.crosshair_gap());
+        if let Some(clip) = weapons.clip() {
+            let height = (size[1] / 18.0).round();
+            rects.extend(number(
+                clip,
+                size[0] - height,
+                size[1] - height * 1.6,
+                height,
+                HUD_COLOR,
+            ));
+        }
+        rects
+    }
+
     /// The world and the solid brush entities, for movement.
     pub fn solids(&self) -> Solids<'_> {
         Solids {
@@ -76,7 +135,19 @@ impl MapState {
     /// reads its messages up to then and takes over the camera. Returns
     /// the time to draw at: a demo's entities animate on the server clock.
     pub fn update(&mut self, seconds: f32, camera: &mut Camera) -> f32 {
+        self.studio.transient.clear();
+        self.sprites.transient.clear();
+        if let Some(view_model) = &self.view_model {
+            self.studio.transient.push(view_model.clone());
+        }
         let Some(demo) = &mut self.demo else {
+            self.effects.place(
+                seconds,
+                DEFAULT_GRAVITY,
+                &self.world_trace,
+                &mut self.studio,
+                &mut self.sprites,
+            );
             return seconds;
         };
 
@@ -88,6 +159,7 @@ impl MapState {
         demo.place_entities(
             time,
             &self.world_trace,
+            &mut self.effects,
             &mut self.entities,
             &mut self.studio,
             &mut self.sprites,
@@ -145,6 +217,7 @@ impl MapState {
             studio: &studio,
             sprites: &sprites,
             translucent: &translucent,
+            hud: &self.hud(renderer.size()),
         });
     }
 }
@@ -164,6 +237,7 @@ pub fn check(
     start: f32,
     frames: u32,
     shot: Option<&str>,
+    fire: bool,
 ) -> Result<(), Box<dyn Error>> {
     let mut renderer = pollster::block_on(Renderer::new(
         Output::Offscreen {
@@ -176,7 +250,20 @@ pub fn check(
     drop(scene);
 
     for frame in 0..frames {
-        let seconds = map.update(start + frame as f32 * CHECK_FRAME_STEP, &mut camera);
+        let time = start + frame as f32 * CHECK_FRAME_STEP;
+        let shooter = Shooter {
+            origin: camera.origin - Vec3::Z * crate::player_move::VIEW_HEIGHT,
+            angles: Vec3::new(camera.pitch, camera.yaw, 0.0),
+            velocity: Vec3::ZERO,
+            ducking: false,
+            on_ground: true,
+        };
+        let input = WeaponInput {
+            fire,
+            ..WeaponInput::default()
+        };
+        map.update_weapons(time, CHECK_FRAME_STEP, input, &shooter, camera.origin);
+        let seconds = map.update(time, &mut camera);
         map.render(&mut renderer, &camera, seconds);
     }
     renderer.finish()?;
@@ -220,6 +307,10 @@ pub struct App {
     /// Flies through walls instead of walking.
     noclip: bool,
     move_vars: MoveVars,
+    /// The fire button is down.
+    firing: bool,
+    /// A weapon slot picked since the last frame.
+    selected: Option<usize>,
 }
 
 impl App {
@@ -255,6 +346,8 @@ impl App {
             player,
             noclip: false,
             move_vars: MoveVars::default(),
+            firing: false,
+            selected: None,
         }
     }
 
@@ -301,6 +394,33 @@ impl App {
             }
             _ => self.fly(seconds),
         }
+    }
+
+    /// Works the gun with the buttons held; returns the view kick.
+    fn use_weapon(&mut self, time: f32, frame_time: f32) -> Vec3 {
+        let Some(player) = &mut self.player else {
+            return Vec3::ZERO;
+        };
+        let walking = !self.noclip;
+        let shooter = Shooter {
+            origin: self.camera.origin - Vec3::Z * player.view_height,
+            angles: Vec3::new(self.camera.pitch, self.camera.yaw, 0.0),
+            velocity: if walking { player.velocity } else { Vec3::ZERO },
+            ducking: walking && player.ducked,
+            on_ground: !walking || player.on_ground,
+        };
+        let input = WeaponInput {
+            fire: self.firing && self.mouse_captured,
+            reload: self.held_keys.contains(&KeyCode::KeyR),
+            select: self.selected.take(),
+        };
+        let punch = self
+            .map
+            .update_weapons(time, frame_time, input, &shooter, self.camera.origin);
+        if let Some(weapons) = &self.map.weapons {
+            player.max_speed = weapons.max_speed();
+        }
+        punch
     }
 
     fn toggle_noclip(&mut self) {
@@ -364,6 +484,15 @@ impl App {
                 }
                 if code == KeyCode::KeyV && !event.repeat {
                     self.toggle_noclip();
+                }
+                let slot = match code {
+                    KeyCode::Digit1 => Some(0),
+                    KeyCode::Digit2 => Some(1),
+                    KeyCode::Digit3 => Some(2),
+                    _ => None,
+                };
+                if slot.is_some() {
+                    self.selected = slot;
                 }
                 self.held_keys.insert(code);
             }
@@ -432,10 +561,17 @@ impl ApplicationHandler for App {
                 self.set_mouse_captured(false);
             }
             WindowEvent::MouseInput {
-                state: ElementState::Pressed,
+                state,
                 button: MouseButton::Left,
                 ..
-            } => self.set_mouse_captured(true),
+            } => {
+                let pressed = state == ElementState::Pressed;
+                if pressed && !self.mouse_captured {
+                    self.set_mouse_captured(true);
+                } else {
+                    self.firing = pressed;
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(&event),
             WindowEvent::RedrawRequested => {
                 let now = Instant::now();
@@ -443,11 +579,18 @@ impl ApplicationHandler for App {
                 self.last_frame = now;
 
                 self.move_player(seconds);
+                let map_seconds = self.start_seconds + (now - self.map_start).as_secs_f32();
+                let punch = self.use_weapon(map_seconds, seconds);
 
                 if let Some(renderer) = &mut self.renderer {
-                    let map_seconds = self.start_seconds + (now - self.map_start).as_secs_f32();
                     let seconds = self.map.update(map_seconds, &mut self.camera);
-                    self.map.render(renderer, &self.camera, seconds);
+                    // The gun's kick turns the view, not the aim.
+                    let view = Camera {
+                        origin: self.camera.origin,
+                        pitch: self.camera.pitch + punch.x,
+                        yaw: self.camera.yaw + punch.y,
+                    };
+                    self.map.render(renderer, &view, seconds);
                 }
 
                 self.count_frame(now);

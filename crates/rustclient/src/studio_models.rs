@@ -46,6 +46,7 @@ const ARMOURY_MODELS: [&str; 19] = [
     "models/w_smokegrenade.mdl",
 ];
 
+#[derive(Clone)]
 pub struct ModelEntity {
     /// Index into `StudioScene::models`.
     pub model: usize,
@@ -62,6 +63,9 @@ pub struct ModelEntity {
     pub transition: Option<Transition>,
     /// The entity number a server gave it.
     pub number: Option<usize>,
+    /// The gun in the player's hands: mirrored into the right hand, as
+    /// `cl_righthand` does, and drawn in front of the world.
+    pub view_model: bool,
 }
 
 /// One model to draw this frame.
@@ -71,6 +75,9 @@ pub struct StudioDraw {
     pub body: i32,
     pub bones: Vec<Matrix3x4>,
     pub light: ModelLight,
+    /// Drawn mirrored and in front of everything, see
+    /// `ModelEntity::view_model`.
+    pub view_model: bool,
 }
 
 /// Where the attachments of a server's entity are this frame.
@@ -82,6 +89,8 @@ pub struct Attachments {
 pub struct StudioScene {
     pub models: Vec<StudioModel>,
     pub entities: Vec<ModelEntity>,
+    /// Models shown this frame only, refilled every frame.
+    pub transient: Vec<ModelEntity>,
     /// Indices into `models` by path, `None` for a model that failed.
     loaded: HashMap<String, Option<usize>>,
 }
@@ -103,6 +112,7 @@ impl StudioScene {
         StudioScene {
             models: loader.models,
             entities: spawned,
+            transient: Vec::new(),
             loaded: loader.loaded,
         }
     }
@@ -131,9 +141,17 @@ impl StudioScene {
     ) -> (Vec<StudioDraw>, Vec<Attachments>) {
         let mut draws = Vec::with_capacity(self.entities.len());
         let mut attachments = Vec::new();
-        for entity in &self.entities {
+        for entity in self.entities.iter().chain(&self.transient) {
             let model = &self.models[entity.model];
-            let root = entity_matrix(entity.origin.to_array(), entity.angles.to_array());
+            let mut root = entity_matrix(entity.origin.to_array(), entity.angles.to_array());
+            if entity.view_model {
+                // Counter-Strike's view models are built for the left
+                // hand; mirroring the model's sideways axis moves them
+                // into the right.
+                for row in &mut root {
+                    row[1] = -row[1];
+                }
+            }
             let bones = match entity.gait {
                 Some(gait) => player_bone_matrices(
                     model,
@@ -175,6 +193,7 @@ impl StudioScene {
                     body: 0,
                     bones: carried_bones,
                     light,
+                    view_model: entity.view_model,
                 });
             }
             draws.push(StudioDraw {
@@ -183,6 +202,7 @@ impl StudioScene {
                 body: entity.body,
                 bones,
                 light,
+                view_model: entity.view_model,
             });
             if let Some(number) = entity.number {
                 attachments.push(Attachments { number, points });
@@ -372,6 +392,7 @@ fn spawn_one(
         carried: None,
         transition: None,
         number: None,
+        view_model: false,
     })
 }
 

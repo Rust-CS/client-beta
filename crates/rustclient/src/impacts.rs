@@ -203,7 +203,7 @@ impl Impacts {
         }
 
         for puff in &self.puffs {
-            scene.entities.push(SpriteEntity::network(
+            scene.transient.push(SpriteEntity::network(
                 0,
                 puff.model,
                 puff.origin,

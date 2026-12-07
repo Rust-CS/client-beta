@@ -5,9 +5,11 @@ mod brush_entities;
 mod c_parse;
 mod camera;
 mod demo_player;
+mod effects;
 mod entity_tracks;
 mod game_files;
 mod gamma;
+mod hud;
 mod impacts;
 mod light_styles;
 mod lightmaps;
@@ -27,6 +29,7 @@ mod temp_models;
 mod textures;
 mod tga;
 mod weapon_events;
+mod weapons;
 mod world_light;
 mod world_trace;
 
@@ -42,6 +45,7 @@ use crate::app::{App, MapState, Scene};
 use crate::brush_entities::BrushEntities;
 use crate::camera::Camera;
 use crate::demo_player::DemoPlayer;
+use crate::effects::Effects;
 use crate::game_files::GameFiles;
 use crate::gamma::GammaTables;
 use crate::light_styles::LightStyles;
@@ -51,6 +55,7 @@ use crate::sky::SkyBox;
 use crate::sprites::SpriteScene;
 use crate::studio_models::StudioScene;
 use crate::textures::Image;
+use crate::weapons::Weapons;
 use crate::world_light::WorldLight;
 use crate::world_trace::WorldTrace;
 
@@ -69,6 +74,7 @@ fn main() -> ExitCode {
         shot: None,
         view: None,
         start: 0.0,
+        fire: false,
     };
     let mut args = std::env::args().skip(1);
     let mut bad = false;
@@ -77,6 +83,7 @@ fn main() -> ExitCode {
             "--novsync" => options.vsync = false,
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
+            "--fire" => options.fire = true,
             "--shot" => options.shot = args.next(),
             "--view" => match args.next().as_deref().and_then(parse_view) {
                 Some(view) => options.view = Some(view),
@@ -93,7 +100,7 @@ fn main() -> ExitCode {
 
     let Some(path) = path.filter(|_| !bad) else {
         eprintln!(
-            "usage: rustclient [--novsync] [--dump-models] [--check [--shot <file.ppm>]] [--view \"x y z pitch yaw\"] [--at <seconds>] <map.bsp | demo.dem>"
+            "usage: rustclient [--novsync] [--dump-models] [--check [--shot <file.ppm>] [--fire]] [--view \"x y z pitch yaw\"] [--at <seconds>] <map.bsp | demo.dem>"
         );
         return ExitCode::FAILURE;
     };
@@ -119,6 +126,8 @@ struct Options {
     view: Option<Camera>,
     /// Map or demo time to start at.
     start: f32,
+    /// `--check` on a map holds the trigger down.
+    fire: bool,
 }
 
 /// `"x y z pitch yaw"`.
@@ -206,6 +215,8 @@ fn run_map(
     if let Some(demo) = &mut demo {
         demo.load_models(&files, &entities, &mut studio, &mut sprites);
     }
+    let effects = Effects::load(&files, &mut studio, &mut sprites);
+    let weapons = demo.is_none().then(|| Weapons::load(&files, &mut studio));
     println!(
         "sprites: {} entities, {} models",
         sprites.entities.len(),
@@ -252,6 +263,9 @@ fn run_map(
         sprites,
         world_light,
         world_trace: WorldTrace::build(&map)?,
+        effects,
+        weapons,
+        view_model: None,
         demo,
     };
     if options.check {
@@ -262,6 +276,7 @@ fn run_map(
             options.start,
             CHECK_FRAMES,
             options.shot.as_deref(),
+            options.fire,
         );
     }
 

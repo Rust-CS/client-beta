@@ -80,7 +80,7 @@ impl TempModels {
     /// Puts the models into the studio scene for this frame.
     pub fn place(&self, scene: &mut StudioScene) {
         for model in &self.models {
-            scene.entities.push(ModelEntity {
+            scene.transient.push(ModelEntity {
                 model: model.model,
                 origin: model.origin,
                 angles: model.angles,
@@ -91,6 +91,7 @@ impl TempModels {
                 carried: None,
                 transition: None,
                 number: None,
+                view_model: false,
             });
         }
     }

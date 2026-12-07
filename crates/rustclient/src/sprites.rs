@@ -97,6 +97,8 @@ pub struct SpriteDraw {
 pub struct SpriteScene {
     pub models: Vec<Sprite>,
     pub entities: Vec<SpriteEntity>,
+    /// Effects shown this frame only, refilled every frame.
+    pub transient: Vec<SpriteEntity>,
     random: FxRandom,
     /// Indices into `models` by path, `None` for a sprite that failed.
     loaded: HashMap<String, Option<usize>>,
@@ -119,6 +121,7 @@ impl SpriteScene {
         SpriteScene {
             models: loader.models,
             entities: spawned,
+            transient: Vec::new(),
             random: FxRandom::default(),
             loaded: loader.loaded,
         }
@@ -144,7 +147,7 @@ impl SpriteScene {
         let mut solid = Vec::new();
         let mut translucent = Vec::new();
 
-        for entity in &mut self.entities {
+        for entity in self.entities.iter_mut().chain(&mut self.transient) {
             let random = self.random.next();
             let model = &self.models[entity.model];
             let Some(frame) = entity.frame(seconds, model) else {

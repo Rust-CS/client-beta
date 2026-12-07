@@ -10,6 +10,7 @@ use crate::animation::TextureAnimations;
 use crate::app::{MapState, Scene};
 use crate::brush_entities::{BrushEntity, Visible};
 use crate::gamma::{GammaTables, LIGHT_TABLE_SIZE};
+use crate::hud::{HudRect, HudRenderer};
 use crate::light_styles::STYLE_COUNT;
 use crate::lightmaps::LightmapAtlas;
 use crate::mesh::{Batch, Part, Vertex};
@@ -73,6 +74,7 @@ enum Target {
 pub struct Renderer {
     studio: StudioRenderer,
     sprites: SpriteRenderer,
+    hud: HudRenderer,
     target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -171,6 +173,8 @@ pub struct FrameInput<'a> {
     pub sprites: &'a [SpriteDraw],
     /// Translucent brush entities and sprites, far to near.
     pub translucent: &'a [Translucent],
+    /// Drawn over everything.
+    pub hud: &'a [HudRect],
 }
 
 /// A translucent thing to draw, in the order they all sort in.
@@ -504,9 +508,12 @@ impl Renderer {
             gamma,
         );
 
+        let hud = HudRenderer::new(&device, config.format, DEPTH_FORMAT);
+
         Ok(Renderer {
             studio,
             sprites,
+            hud,
             target,
             device,
             queue,
@@ -532,6 +539,11 @@ impl Renderer {
 
     pub fn aspect(&self) -> f32 {
         self.config.width as f32 / self.config.height as f32
+    }
+
+    /// The target's size in pixels.
+    pub fn size(&self) -> [f32; 2] {
+        [self.config.width as f32, self.config.height as f32]
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -587,6 +599,8 @@ impl Renderer {
             input.view_projection,
             input.sprites,
         );
+        self.hud
+            .prepare(&self.device, &self.queue, self.size(), input.hud);
 
         let view = match (&frame, &self.target) {
             (Some(frame), _) => frame.texture.create_view(&Default::default()),
@@ -643,7 +657,9 @@ impl Renderer {
                 self.draw_entity(&mut pass, slot, draw, input.seconds);
             }
 
-            self.studio.draw(&mut pass, input.studio);
+            let size = [self.config.width as f32, self.config.height as f32];
+            self.studio.draw(&mut pass, input.studio, size);
+            pass.set_viewport(0.0, 0.0, size[0], size[1], 0.0, 1.0);
 
             let solid_sprites = input
                 .sprites
@@ -677,6 +693,7 @@ impl Renderer {
                     }
                 }
             }
+            self.hud.draw(&mut pass);
         }
 
         self.queue.submit([encoder.finish()]);

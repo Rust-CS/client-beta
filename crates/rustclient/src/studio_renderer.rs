@@ -104,8 +104,13 @@ impl ModelBuffers {
     }
 }
 
+/// `gldepthmax` of the view model: the share of the depth range it uses.
+const VIEW_MODEL_DEPTH: f32 = 0.3;
+
 pub struct StudioRenderer {
+    /// By mesh style, then the same for mirrored view models.
     pipelines: [wgpu::RenderPipeline; 3],
+    mirrored_pipelines: [wgpu::RenderPipeline; 3],
     frame_buffer: wgpu::Buffer,
     gamma_buffer: wgpu::Buffer,
     frame_layout: wgpu::BindGroupLayout,
@@ -286,12 +291,26 @@ impl StudioRenderer {
             ],
             immediate_size: 0,
         });
-        let pipeline =
-            |style| create_pipeline(device, &shader, &layout, color_format, depth_format, style);
+        let pipeline = |style, mirrored| {
+            create_pipeline(
+                device,
+                &shader,
+                &layout,
+                color_format,
+                depth_format,
+                style,
+                mirrored,
+            )
+        };
         let pipelines = [
-            pipeline(MeshStyle::Opaque),
-            pipeline(MeshStyle::Masked),
-            pipeline(MeshStyle::Additive),
+            pipeline(MeshStyle::Opaque, false),
+            pipeline(MeshStyle::Masked, false),
+            pipeline(MeshStyle::Additive, false),
+        ];
+        let mirrored_pipelines = [
+            pipeline(MeshStyle::Opaque, true),
+            pipeline(MeshStyle::Masked, true),
+            pipeline(MeshStyle::Additive, true),
         ];
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -320,6 +339,7 @@ impl StudioRenderer {
 
         StudioRenderer {
             pipelines,
+            mirrored_pipelines,
             frame_buffer,
             gamma_buffer,
             frame_layout,
@@ -382,13 +402,27 @@ impl StudioRenderer {
 
     /// Draws what `prepare` uploaded: solid meshes first, then additive
     /// ones over everything solid.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass, draws: &[StudioDraw]) {
+    /// Draws the models into a target of `size` pixels.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass, draws: &[StudioDraw], size: [f32; 2]) {
         pass.set_bind_group(0, &self.slots.frame_bind_group, &[]);
 
         for additive_pass in [false, true] {
             for (slot, draw) in draws.iter().enumerate() {
                 let buffers = &self.models[draw.model];
                 let offset = (slot as u64 * self.instance_stride) as u32;
+                // The engine squeezes the view model into the front of the
+                // depth range so it never sinks into walls.
+                let depth_end = if draw.view_model {
+                    VIEW_MODEL_DEPTH
+                } else {
+                    1.0
+                };
+                pass.set_viewport(0.0, 0.0, size[0], size[1], 0.0, depth_end);
+                let pipelines = if draw.view_model {
+                    &self.mirrored_pipelines
+                } else {
+                    &self.pipelines
+                };
                 pass.set_bind_group(2, &self.slots.instance_bind_group, &[offset]);
                 pass.set_vertex_buffer(0, buffers.vertices.slice(..));
 
@@ -407,7 +441,7 @@ impl StudioRenderer {
                             continue;
                         }
 
-                        pass.set_pipeline(&self.pipelines[style as usize]);
+                        pass.set_pipeline(&pipelines[style as usize]);
                         pass.set_bind_group(1, &buffers.textures[texture_index], &[]);
                         pass.draw(mesh.vertices.clone(), 0..1);
                     }
@@ -557,6 +591,7 @@ fn create_pipeline(
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
     style: MeshStyle,
+    mirrored: bool,
 ) -> wgpu::RenderPipeline {
     let (fragment, blend, depth_write) = match style {
         MeshStyle::Opaque => ("fs_main", None, true),
@@ -596,7 +631,12 @@ fn create_pipeline(
         },
         primitive: wgpu::PrimitiveState {
             // The engine culls studio triangles the same way as the world's.
-            front_face: wgpu::FrontFace::Cw,
+            // Mirroring turns the triangles' winding around.
+            front_face: if mirrored {
+                wgpu::FrontFace::Ccw
+            } else {
+                wgpu::FrontFace::Cw
+            },
             cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
