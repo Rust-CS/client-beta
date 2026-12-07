@@ -201,6 +201,37 @@ impl Settings {
         Ok(())
     }
 
+    pub fn options_snapshot(&self) -> Self {
+        Self {
+            values: self.values.clone(),
+            binds: self.binds.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub fn apply_options(&mut self, before: &Self, draft: &Self) {
+        for (&key, value) in &draft.values {
+            if before.values.get(key) != Some(value) {
+                self.values.insert(key, value.clone());
+            }
+        }
+        for key in before.binds.keys() {
+            if !draft.binds.contains_key(key) {
+                self.binds.remove(key);
+            }
+        }
+        for (key, command) in &draft.binds {
+            if before.binds.get(key) != Some(command) {
+                self.binds.insert(key.clone(), command.clone());
+            }
+        }
+        self.persist();
+    }
+
+    pub fn same_options(&self, other: &Self) -> bool {
+        self.values == other.values && self.binds == other.binds
+    }
+
     pub fn binding(&self, key: &str) -> Option<&str> {
         self.binds
             .get(&key.to_ascii_lowercase())

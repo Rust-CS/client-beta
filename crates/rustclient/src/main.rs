@@ -147,7 +147,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--window console|options|servers] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--window console|options|servers|create|loading|quit] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -191,10 +191,15 @@ fn run_live(
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
     let files = menu_files(game_dir)?;
-    let mut live = live::Live::connect(address.parse()?, files.clone(), options.settings.clone())?;
-    if options.check {
-        live.enable_check_purchase();
+    let address = address.parse()?;
+    if !options.check {
+        let mut shell = menu_shell::Shell::new(files, None, options, None);
+        shell.connect_on_start(address);
+        EventLoop::new()?.run_app(&mut shell)?;
+        return shell.finish();
     }
+    let mut live = live::Live::connect(address, files.clone(), options.settings.clone())?;
+    live.enable_check_purchase();
     let mut player = DemoPlayer::live();
     let path = loop {
         live.poll(&mut player, 0.0, live::Input::default())?;

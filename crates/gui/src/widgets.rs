@@ -224,8 +224,14 @@ impl<'a> Widgets<'a> {
         ));
     }
 
-    pub fn frame(&mut self, r: Rect, title: &str, controls: [usize; 3], focus: f32) -> Rect {
-        let [drag, close, resize] = controls;
+    pub fn frame(
+        &mut self,
+        r: Rect,
+        title: &str,
+        controls: (usize, usize, Option<usize>),
+        focus: f32,
+    ) -> Rect {
+        let (drag, close, resize) = controls;
         self.fill(r, self.theme.color("Frame.BgColor", [76, 88, 68, 255]));
         self.bevel(r, "frameborder", false);
         let height = self.theme.metric("Frame.TitleBarHeight", 22.0, 18.0, 36.0);
@@ -255,13 +261,15 @@ impl<'a> Widgets<'a> {
             false,
             "Close",
         );
-        let grip = rect(r.x + r.w - 12.0, r.y + r.h - 12.0, 11.0, 11.0);
-        self.hit(resize, grip, false, "");
-        for i in [3.0, 6.0, 9.0] {
-            self.fill(
-                rect(grip.x + i, grip.y + 9.0, 1.0, 1.0),
-                [155, 163, 140, 255],
-            );
+        if let Some(resize) = resize {
+            let grip = rect(r.x + r.w - 12.0, r.y + r.h - 12.0, 11.0, 11.0);
+            self.hit(resize, grip, false, "");
+            for i in [3.0, 6.0, 9.0] {
+                self.fill(
+                    rect(grip.x + i, grip.y + 9.0, 1.0, 1.0),
+                    [155, 163, 140, 255],
+                );
+            }
         }
         rect(
             r.x + 12.0,
@@ -272,11 +280,26 @@ impl<'a> Widgets<'a> {
     }
 
     pub fn button(&mut self, id: usize, r: Rect, label: &str, selected: bool, tip: &'static str) {
-        self.hit(id, r, true, tip);
-        let down = selected || self.input.pressed == Some(id);
+        self.button_enabled(id, r, label, selected, tip, true);
+    }
+
+    pub fn button_enabled(
+        &mut self,
+        id: usize,
+        r: Rect,
+        label: &str,
+        selected: bool,
+        tip: &'static str,
+        enabled: bool,
+    ) {
+        if enabled {
+            self.hit(id, r, true, tip);
+        }
+        let down = enabled && (selected || self.input.pressed == Some(id));
+        let hover = enabled && self.input.hover == Some(id);
         let (key, fallback) = if down {
             ("Button.DepressedBgColor", [59, 70, 52, 255])
-        } else if self.input.hover == Some(id) {
+        } else if hover {
             ("Button.ArmedBgColor", [107, 122, 92, 255])
         } else {
             ("Button.BgColor", [88, 101, 78, 255])
@@ -291,23 +314,28 @@ impl<'a> Widgets<'a> {
             },
             down,
         );
-        if self.input.focus == Some(id) && r.w > 8.0 {
+        if enabled && self.input.focus == Some(id) && r.w > 8.0 {
             self.fill(
                 rect(r.x + 3.0, r.y + r.h - 4.0, r.w - 6.0, 1.0),
                 self.theme
                     .color("Button.ArmedFgColor", [196, 175, 107, 255]),
             );
         }
-        let fg = if down {
+        let fg = if !enabled {
+            "Button.DisabledFgColor"
+        } else if down {
             "Button.DepressedFgColor"
-        } else if self.input.hover == Some(id) {
+        } else if hover {
             "Button.ArmedFgColor"
         } else {
             "Button.FgColor"
         };
-        let color = self
-            .theme
-            .color(fg, self.theme.color("Label.FgColor", [232, 230, 213, 255]));
+        let fallback = if enabled {
+            self.theme.color("Label.FgColor", [232, 230, 213, 255])
+        } else {
+            [143, 147, 133, 255]
+        };
+        let color = self.theme.color(fg, fallback);
         self.paints.push(Paint::Text(
             r,
             label.into(),

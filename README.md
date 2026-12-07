@@ -52,16 +52,22 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
     cargo run --release -- --check --menu --window console --shot target/console.ppm
     cargo run --release -- --check --menu --window options --shot target/options.ppm
     cargo run --release -- --check --menu --window servers --shot target/servers.ppm
+    cargo run --release -- --check --menu --window create --shot target/create.ppm
+    cargo run --release -- --check --menu --window loading --shot target/loading.ppm
+    cargo run --release -- --check --menu --window quit --shot target/quit.ppm
 
-With no map, demo, or server argument, RustClient opens the main menu. It reads the installed game menu, scheme, English strings and artwork from Counter-Strike and Half-Life. The interface uses a RustClient layout and palette. The GUI rasterizes fonts with `ab_glyph` and uses Fontconfig on Linux to resolve installed families and substitutes.
+With no map, demo, or server argument, RustClient opens the main menu. The Source GameUI-style text menu sits below the installed game's title, over full-screen artwork. In a session, the menu dims the world and respects the in-game, single-player, and multiplayer visibility flags in `GameMenu.res`. The GUI uses installed schemes and English strings, rasterizes fonts with `ab_glyph`, and uses Fontconfig on Linux.
 
-Use the mouse, Tab or the up/down arrows to navigate, and Enter to activate a focused item. Esc closes a dialog or toggles the in-game menu and releases the mouse. New Game opens the direct-connect form. `--hover N` highlights the zero-based visible main-menu item in a preview. `--game-dir DIR` overrides the default installation path for the menu and LAN client.
+Use the mouse, Tab, or the up/down arrows to navigate. Enter activates the focused item. Esc closes a dialog or toggles the in-game menu and releases the mouse. `--hover N` highlights the zero-based visible menu item in a preview. `--game-dir DIR` overrides the default installation path.
 
-The utility windows use the olive VGUI2-style theme from the `gui` crate. The theme loads installed `ClientScheme.res` and `SourceScheme.res` resources where available and supplies defaults for missing widget colours, borders, fonts, and metrics. Drag the title bar to move a window or the lower-right corner to resize it. Tab and Shift+Tab cycle controls.
+The utility dialogs use VGUI-style frames and take geometry from installed `.res` files where it matches an available control. Drag the title bar to move a window. Console and Servers can also be resized from the lower-right corner. Tab and Shift+Tab move between controls.
 
 - **Console** opens with the backquote/tilde key. Enter runs a command. Up and Down browse history, Tab completes a command or variable, and the wheel or Page Up and Page Down move through scrollback. Shift+Tab leaves the console input. Text fields support caret movement, selection, and a clipboard shared between RustClient fields. Server console output and incoming stufftext appear in the scrollback. Unknown commands are sent to the connected game server.
-- **Options** has Mouse, Keyboard, Audio, Video, and Multiplayer tabs. Sliders, switches, and rebinding apply immediately. Select a row in Keyboard and press the new key or mouse button, or choose Unbind. In Multiplayer, press Enter or OK to save the player name.
+- **Options** has Keyboard, Mouse, Audio, Video, and Multiplayer tabs. Apply saves the current edits and keeps the dialog open. OK saves and closes it. Cancel, Esc, or the close button discard edits made since the last Apply. To rebind a control, select its Keyboard row and press the new key or mouse button, or choose Unbind.
 - **Find Servers** opens Favourites and LAN. Add Server accepts a numeric IPv4 or IPv6 address, optionally with a port. With no port it uses 27015. Refresh queries favourites directly or discovers LAN servers with IPv4 A2S_INFO broadcasts on ports 27015–27020 and 27999. Select a row and click Connect. Click a column heading to sort, or click it again to reverse the order. The browser makes no master-server requests.
+- **Create Server** opens from New Game and lets you select an installed map. Start writes a message to the console because local hosting is unavailable.
+- **Loading** displays connection, resource download, and sign-on progress. Cancel or Esc stops the pending connection. The `--window loading` screenshot uses sample progress.
+- **Quit** asks for confirmation before exiting.
 
 Settings, binds and favourites live in `$XDG_CONFIG_HOME/rustclient/config.cfg` (default `~/.config/rustclient/config.cfg`). The console accepts a cvar name to display its value or a name followed by a value to change it. Available cvars are `sensitivity`, `volume`, `fov`, `name`, `rate`, `vsync`, `crosshair_size` (scale), and `crosshair_color` (three RGB bytes). `--novsync` overrides the saved setting for that run.
 
@@ -80,7 +86,7 @@ connect 127.0.0.1:27015
 disconnect
 ```
 
-Use `exec` to read cvar and bind lines from another file relative to the RustClient config directory. The main config is written automatically when settings change.
+Use `exec` to read cvar and bind lines from another file relative to the RustClient config directory. The main config is written automatically when settings change and when you save Options.
 
 ### Map and demo playback
 

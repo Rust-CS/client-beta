@@ -1,7 +1,7 @@
 mod utility;
 pub use utility::Kind as UtilityKind;
 
-use std::{collections::HashMap, fs, path::PathBuf, process::Command, sync::Arc, time::Instant};
+use std::{collections::HashMap, fs, path::PathBuf, process::Command, sync::Arc};
 
 use ab_glyph::FontArc;
 use gui::{
@@ -40,6 +40,7 @@ pub struct Session {
 pub enum Action {
     Resume,
     Disconnect,
+    CancelLoading,
     Command(crate::settings::Effect),
     Quit,
 }
@@ -47,10 +48,10 @@ pub enum Action {
 struct Entry {
     panel: Panel,
     in_game: bool,
+    in_game_order: Option<i32>,
     exclude_single: bool,
     exclude_multi: bool,
     enabled: bool,
-    visibility: f32,
 }
 
 impl Entry {
@@ -80,7 +81,6 @@ struct Tile {
 struct Artwork {
     extent: [f32; 2],
     tiles: Vec<Tile>,
-    logo: Option<Arc<Tga>>,
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -143,46 +143,24 @@ impl Artwork {
                 }
             }
         }
-        Self {
-            extent,
-            tiles,
-            logo: image(files, "resource/logo_game.tga"),
-        }
+        Self { extent, tiles }
     }
 
     fn paint(&self, area: Rect, out: &mut Vec<Draw>) {
-        let scale = (area.w / self.extent[0]).max(area.h / self.extent[1]);
-        let x = area.x + (area.w - self.extent[0] * scale) * 0.5;
-        let y = area.y + (area.h - self.extent[1] * scale) * 0.5;
+        let sx = area.w / self.extent[0];
+        let sy = area.h / self.extent[1];
         for tile in &self.tiles {
             out.push(Draw {
                 clip: area,
                 paint: Paint::Image(
                     rect(
-                        x + tile.x * scale,
-                        y + tile.y * scale,
-                        tile.image.width as f32 * scale,
-                        tile.image.height as f32 * scale,
+                        area.x + tile.x * sx,
+                        area.y + tile.y * sy,
+                        tile.image.width as f32 * sx,
+                        tile.image.height as f32 * sy,
                     ),
                     tile.path.clone(),
                     tile.image.clone(),
-                ),
-            });
-        }
-        solid(out, area, area, [8, 21, 34, 125]);
-        if let Some(logo) = &self.logo {
-            let width = (area.w - 40.0).clamp(0.0, 400.0);
-            out.push(Draw {
-                clip: area,
-                paint: Paint::Image(
-                    rect(
-                        area.x + 20.0,
-                        area.y + area.h - 46.0,
-                        width,
-                        width * logo.height as f32 / logo.width as f32,
-                    ),
-                    "logo".into(),
-                    logo.clone(),
                 ),
             });
         }
@@ -231,10 +209,10 @@ fn entry(label: &str, command: &str, in_game: bool, multiplayer: bool, enabled: 
     Entry {
         panel,
         in_game,
+        in_game_order: None,
         exclude_single: multiplayer,
         exclude_multi: false,
         enabled,
-        visibility: 0.0,
     }
 }
 
@@ -345,6 +323,7 @@ pub struct Menu {
     language: Localization,
     fonts: Fonts,
     artwork: Artwork,
+    game_title: String,
     entries: Vec<Entry>,
     images: HashMap<String, Option<Arc<Tga>>>,
     input: Input,
@@ -355,7 +334,6 @@ pub struct Menu {
     offset: [f32; 2],
     drag: Option<[f32; 2]>,
     shift: bool,
-    last_frame: Instant,
     synthetic_hover: Option<usize>,
     status: Option<String>,
 }
@@ -412,7 +390,13 @@ impl Menu {
                             item.text("enabled") != Some("0"),
                         );
                         entry.exclude_multi = item.text("notmulti") == Some("1");
-                        entry.panel.visible = item.text("visible") != Some("0");
+                        entry.in_game_order = item
+                            .text("InGameOrder")
+                            .and_then(|order| order.parse().ok());
+                        entry.panel.visible = item.text("visible") != Some("0")
+                            && ["ConsoleOnly", "OnlyWhenVREnabled", "OnlyWhenVRActive"]
+                                .into_iter()
+                                .all(|flag| item.text(flag) != Some("1"));
                         entry
                     })
                     .collect::<Vec<_>>()
@@ -427,6 +411,19 @@ impl Menu {
         }
         let fonts = Fonts::custom(&files, &scheme);
         let artwork = Artwork::load(&files);
+        let game_title = ["liblist.gam", "gameinfo.txt"]
+            .into_iter()
+            .filter_map(|name| files.find(name))
+            .filter_map(|path| fs::read(path).ok())
+            .find_map(|bytes| {
+                let value = keyvalues::parse(&keyvalues::decode(&bytes), FLAGS).ok()?;
+                value
+                    .text("game")
+                    .or_else(|| value.root().text("game"))
+                    .filter(|title| !title.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "Half-Life".into());
         Self {
             utility: utility::Utility::new(&files, settings),
             files,
@@ -434,6 +431,7 @@ impl Menu {
             language,
             fonts,
             artwork,
+            game_title,
             entries,
             images: HashMap::new(),
             input: Input::default(),
@@ -444,7 +442,6 @@ impl Menu {
             offset: [0.0; 2],
             drag: None,
             shift: false,
-            last_frame: Instant::now(),
             synthetic_hover: hover,
             status: None,
         }
@@ -477,6 +474,13 @@ impl Menu {
     pub fn open_utility(&mut self, kind: UtilityKind) {
         self.reset();
         self.utility.open(kind);
+    }
+
+    pub fn loading(&mut self, progress: crate::live::Loading) {
+        if !matches!(self.utility.kind, Some(UtilityKind::Loading)) {
+            self.open_utility(UtilityKind::Loading);
+        }
+        self.utility.loading = progress;
     }
 
     pub fn notice(&mut self, message: String) {
@@ -513,7 +517,7 @@ impl Menu {
                     self.open_utility(UtilityKind::Servers);
                     self.utility.refresh();
                 }
-                "OpenCreateMultiplayerGameDialog" => self.open_utility(UtilityKind::Direct),
+                "OpenCreateMultiplayerGameDialog" => self.open_utility(UtilityKind::Create),
                 "OpenOptionsDialog" => self.open_utility(UtilityKind::Options),
                 "OpenPlayerListDialog" => self.open(Dialog::Resource {
                     title: "Player List",
@@ -627,58 +631,69 @@ impl Menu {
 
     fn paint(&mut self, size: [f32; 2], session: Session) -> Vec<Draw> {
         let screen = rect(0.0, 0.0, size[0], size[1]);
-        let width = (size[0] * 0.34).clamp(250.0, 390.0).min(size[0]);
-        let area = rect(0.0, 0.0, width, size[1]);
-        let clip = area.intersect(screen);
+        let clip = screen;
         let mut out = Vec::new();
         if session.active {
-            solid(&mut out, screen, screen, [8, 15, 26, 139]);
+            solid(&mut out, screen, screen, [0, 0, 0, 150]);
         } else {
-            let art = rect(width, 0.0, size[0] - width, size[1]);
-            solid(&mut out, screen, screen, [24, 43, 58, 255]);
-            self.artwork.paint(art, &mut out);
+            solid(&mut out, screen, screen, [29, 35, 29, 255]);
+            self.artwork.paint(screen, &mut out);
         }
-        solid(&mut out, clip, area, PANEL);
-        solid(&mut out, clip, rect(width - 1.0, 0.0, 1.0, size[1]), EDGE);
-        solid(&mut out, clip, rect(26.0, 33.0, 30.0, 3.0), ACCENT);
-        let title = self.fonts.interface(40, 700);
-        text(
-            &mut out,
-            clip,
-            rect(24.0, 44.0, width - 48.0, 54.0),
-            "RustClient",
-            title,
-            INK,
-            Align::Left,
-        );
-        let regular = self.fonts.interface(20, 500);
-        let small = self.fonts.interface(16, 400);
-        let mut rows = Vec::new();
+        let scale = (size[1] / 480.0).clamp(0.5, 3.0);
+        let x = 27.0 * scale;
+        let width = (size[0] - x).clamp(0.0, 250.0 * scale);
         let menu_enabled = self.dialog.is_none() && !self.utility_open();
-        let count = self
+        let mut visible: Vec<_> = self
             .entries
             .iter()
-            .filter(|entry| entry.visible(session))
-            .count();
-        let row = ((size[1] - 144.0) / count.max(1) as f32).clamp(22.0, 46.0);
-        let mut y = (size[1] * 0.30).min((size[1] - count as f32 * row - 40.0).max(104.0));
+            .enumerate()
+            .filter(|(_, entry)| entry.visible(session))
+            .collect();
+        if session.active
+            && visible
+                .iter()
+                .any(|(_, entry)| entry.in_game_order.is_some())
+        {
+            visible.sort_by_key(|(_, entry)| entry.in_game_order.unwrap_or(i32::MAX));
+        }
+        let units: f32 = visible
+            .iter()
+            .map(|(_, entry)| {
+                if entry.panel.kind == Kind::Panel {
+                    0.5
+                } else {
+                    1.0
+                }
+            })
+            .sum();
+        let row = (20.0 * scale).min(size[1] * 0.65 / units.max(1.0));
+        let mut y = size[1] - 37.0 * scale - row * units;
+        let regular = self.fonts.interface((17.0 * scale).round() as u16, 700);
+        let title = self.fonts.interface((33.0 * scale).round() as u16, 700);
+        let small = self.fonts.interface(16, 400);
+        let title_bounds = rect(x, y - 62.0 * scale, (size[0] - x).max(0.0), 48.0 * scale);
+        menu_text(
+            &mut out,
+            clip,
+            title_bounds,
+            &self.game_title,
+            title,
+            [240, 236, 218, 255],
+        );
+        let mut rows = Vec::new();
         self.targets.clear();
-        for (id, entry) in self.entries.iter_mut().enumerate() {
-            if !entry.visible(session) {
-                continue;
-            }
+        for (id, entry) in visible {
             if entry.panel.kind == Kind::Panel {
-                y += row * 0.35;
+                y += row * 0.5;
                 continue;
             }
-            entry.panel.layout = Layout::pixels(20.0, y, width - 40.0, row - 3.0);
-            let bounds = entry.panel.layout.resolve(area, size[1]);
+            let bounds = rect(x, y, width, row);
             rows.push((id, bounds));
             if menu_enabled {
                 self.targets.push(Target {
                     id,
                     clip: clip.intersect(bounds),
-                    tab: id as i32 + 1,
+                    tab: rows.len() as i32,
                     enabled: entry.enabled,
                 });
             }
@@ -712,54 +727,31 @@ impl Menu {
         let synthetic = self
             .synthetic_hover
             .and_then(|n| rows.get(n).map(|(id, _)| *id));
-        let elapsed = self.last_frame.elapsed().as_secs_f32();
-        self.last_frame = Instant::now();
         for (id, bounds) in rows {
-            let entry = &mut self.entries[id];
-            let hovered = self.input.hover == Some(id)
-                || self.input.focus == Some(id)
-                || synthetic == Some(id);
-            let target = f32::from(hovered);
-            entry.visibility = if synthetic == Some(id) {
-                1.0
+            let entry = &self.entries[id];
+            let highlighted =
+                menu_enabled && self.input.hover.or(self.input.focus).or(synthetic) == Some(id);
+            let color = if !entry.enabled {
+                [140, 138, 127, 255]
+            } else if highlighted {
+                [255, 255, 255, 255]
             } else {
-                entry.visibility + (target - entry.visibility) * (elapsed * 20.0).min(1.0)
+                [215, 210, 192, 255]
             };
-            let alpha = (entry.visibility * 125.0) as u8;
-            if self.input.pressed == Some(id) {
-                solid(&mut out, clip, bounds, [38, 88, 100, 255]);
-            } else {
-                solid(&mut out, clip, bounds, [49, 90, 108, alpha]);
-            }
-            if hovered {
-                solid(
-                    &mut out,
-                    clip,
-                    rect(bounds.x, bounds.y, 3.0, bounds.h),
-                    ACCENT,
-                );
-            }
-            text(
+            menu_text(
                 &mut out,
                 clip,
-                rect(bounds.x + 14.0, bounds.y, bounds.w - 20.0, bounds.h),
+                bounds,
                 &entry.panel.label,
                 regular.clone(),
-                if hovered {
-                    ACCENT
-                } else if entry.enabled {
-                    INK
-                } else {
-                    MUTED
-                },
-                Align::Left,
+                color,
             );
         }
         if let Some(status) = &self.status {
             text(
                 &mut out,
                 clip,
-                rect(24.0, size[1] - 42.0, width - 48.0, 28.0),
+                rect(x, size[1] - 30.0 * scale, size[0] - x * 2.0, 28.0),
                 status,
                 small.clone(),
                 MUTED,
@@ -1035,6 +1027,27 @@ fn paint_border<'a>(
     }
 }
 
+fn menu_text(
+    out: &mut Vec<Draw>,
+    clip: Rect,
+    bounds: Rect,
+    label: &str,
+    face: Option<Face>,
+    color: Color,
+) {
+    let shadow = rect(bounds.x + 1.0, bounds.y + 2.0, bounds.w, bounds.h);
+    text(
+        out,
+        clip,
+        shadow,
+        label,
+        face.clone(),
+        [0, 0, 0, 190],
+        Align::Left,
+    );
+    text(out, clip, bounds, label, face, color, Align::Left);
+}
+
 fn solid(out: &mut Vec<Draw>, clip: Rect, bounds: Rect, color: Color) {
     if color[3] != 0 {
         out.push(Draw {
@@ -1070,14 +1083,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn menu_routes_direct_connect_resume_and_disconnect() {
+    fn menu_routes_create_resume_and_disconnect() {
         let files = GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-gui-tests/cstrike"));
         let mut menu = Menu::load(files, None, Default::default());
         menu.paint([1280.0, 720.0], Session::default());
         assert_eq!(menu.targets.len(), 4);
         let new_game = menu.targets[0].id;
         menu.activate(new_game);
-        assert!(matches!(menu.utility.kind, Some(UtilityKind::Direct)));
+        assert!(matches!(menu.utility.kind, Some(UtilityKind::Create)));
         menu.reset();
         let multiplayer = Session {
             active: true,

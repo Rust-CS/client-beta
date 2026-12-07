@@ -91,7 +91,14 @@ pub fn check(
     let mut output = MenuOutput::new(Output::Offscreen { width, height })?;
     let mut menu = Menu::load(files, hover, options.settings.clone());
     if let Some(kind) = options.window {
-        menu.open_utility(kind);
+        if matches!(kind, crate::menu::UtilityKind::Loading) {
+            menu.loading(live::Loading {
+                label: "Downloading map resources (2/4)…".into(),
+                fraction: 0.60,
+            });
+        } else {
+            menu.open_utility(kind);
+        }
     }
     output.render(&mut menu);
     output.device.poll(wgpu::PollType::wait_indefinitely())?;
@@ -117,6 +124,7 @@ pub struct Shell<'a> {
     menu_output: Option<MenuOutput>,
     app: Option<App>,
     pending: Option<(DemoPlayer, Live)>,
+    initial_connection: Option<SocketAddr>,
     error: Option<Box<dyn Error>>,
 }
 
@@ -136,8 +144,13 @@ impl<'a> Shell<'a> {
             window: None,
             menu_output: None,
             pending: None,
+            initial_connection: None,
             error: None,
         }
+    }
+
+    pub fn connect_on_start(&mut self, address: SocketAddr) {
+        self.initial_connection = Some(address);
     }
 
     pub fn finish(self) -> Result<(), Box<dyn Error>> {
@@ -169,11 +182,12 @@ impl<'a> Shell<'a> {
 
     fn connect(&mut self, address: SocketAddr) -> Result<(), Box<dyn Error>> {
         let live = Live::connect(address, self.files.clone(), self.options.settings.clone())?;
+        self.menu.loading(live.loading());
         self.pending = Some((DemoPlayer::live(), live));
-        let message = format!("Connecting to {address}…");
-        self.options.settings.borrow_mut().print(&message);
-        self.menu.notice(message.clone());
-        self.menu.status(Some(message));
+        self.options
+            .settings
+            .borrow_mut()
+            .print(&format!("Connecting to {address}…"));
         Ok(())
     }
 
@@ -181,7 +195,12 @@ impl<'a> Shell<'a> {
         let Some((player, live)) = &mut self.pending else {
             return Ok(());
         };
+        let was_ready = live.map().is_some();
         live.poll(player, 0.0, live::Input::default())?;
+        self.menu.loading(live.loading());
+        if !was_ready {
+            return Ok(());
+        }
         let Some(path) = live.map().map(|path| path.to_string_lossy().into_owned()) else {
             return Ok(());
         };
@@ -215,7 +234,10 @@ impl<'a> Shell<'a> {
         event: &WindowEvent,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        if self.menu.binding_key() || self.app.as_ref().is_some_and(App::chatting) {
+        if self.pending.is_some()
+            || self.menu.binding_key()
+            || self.app.as_ref().is_some_and(App::chatting)
+        {
             return false;
         }
         let (key, state, repeat) = match event {
@@ -259,6 +281,10 @@ impl<'a> Shell<'a> {
                 self.menu.reset();
             }
             Action::Disconnect => self.leave_game()?,
+            Action::CancelLoading => {
+                self.pending = None;
+                self.menu.reset();
+            }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
             Action::Command(Effect::Disconnect) => self.leave_game()?,
@@ -313,6 +339,9 @@ impl ApplicationHandler for Shell<'_> {
                 self.start_menu_output(window.clone())?;
             }
             self.window = Some(window);
+            if let Some(address) = self.initial_connection.take() {
+                self.connect(address)?;
+            }
             Ok(())
         })();
         if let Err(error) = result {
@@ -329,8 +358,8 @@ impl ApplicationHandler for Shell<'_> {
         if self.handle_overlay_binding(&event, event_loop) {
             return;
         }
-        if self.menu_open
-            || self.menu.utility_open()
+        let had_overlay = self.menu_open || self.menu.dialog_open();
+        if had_overlay
             || matches!(
                 event,
                 WindowEvent::Focused(_) | WindowEvent::ModifiersChanged(_)
@@ -356,6 +385,8 @@ impl ApplicationHandler for Shell<'_> {
             let message = format!("Connection failed: {error}");
             eprintln!("{message}");
             self.pending = None;
+            self.menu.reset();
+            self.menu_open = true;
             self.options.settings.borrow_mut().print(&message);
             self.menu.notice(message.clone());
             self.menu.status(Some(message));
@@ -365,7 +396,7 @@ impl ApplicationHandler for Shell<'_> {
                 let overlay = self.menu_open || self.menu.utility_open();
                 app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open);
             }
-            if (!self.menu_open && !self.menu.utility_open())
+            if (!had_overlay && !self.menu_open && !self.menu.dialog_open())
                 || matches!(
                     event,
                     WindowEvent::RedrawRequested

@@ -74,6 +74,12 @@ enum Join {
     ClassRequested,
 }
 
+#[derive(Default)]
+pub struct Loading {
+    pub label: String,
+    pub fraction: f32,
+}
+
 struct WeaponSlot {
     name: String,
     slot: u8,
@@ -92,6 +98,7 @@ pub struct Live {
     files: GameFiles,
     map: Option<PathBuf>,
     map_name: String,
+    download_total: usize,
     download_queue: std::collections::VecDeque<String>,
     download_progress: Instant,
     spawn_count: Option<i32>,
@@ -140,6 +147,7 @@ impl Live {
             files,
             map: None,
             map_name: String::new(),
+            download_total: 0,
             download_queue: std::collections::VecDeque::new(),
             download_progress: Instant::now(),
             spawn_count: None,
@@ -163,6 +171,29 @@ impl Live {
 
     pub fn connected(&self) -> bool {
         !matches!(self.stage, Stage::Challenge | Stage::Connect)
+    }
+
+    pub fn loading(&self) -> Loading {
+        let (label, fraction) = match self.stage {
+            Stage::Challenge => ("Connecting to server…".into(), 0.05),
+            Stage::Connect => ("Negotiating connection…".into(), 0.15),
+            Stage::ServerInfo => ("Receiving server information…".into(), 0.25),
+            Stage::Resources => ("Checking resources…".into(), 0.35),
+            Stage::Downloading => {
+                let done = self
+                    .download_total
+                    .saturating_sub(self.download_queue.len());
+                let fraction = 0.4 + 0.4 * done as f32 / self.download_total.max(1) as f32;
+                let label = self.download_queue.front().map_or_else(
+                    || "Downloading resources…".into(),
+                    |name| format!("Downloading {name} ({}/{})", done + 1, self.download_total),
+                );
+                (label, fraction)
+            }
+            Stage::Spawn => ("Waiting for server sign-on…".into(), 0.85),
+            Stage::Joined => ("Loading map…".into(), 0.95),
+        };
+        Loading { label, fraction }
     }
 
     pub fn map(&self) -> Option<&Path> {
@@ -635,6 +666,7 @@ impl Live {
                 self.download_queue.push_back(name);
             }
         }
+        self.download_total = self.download_queue.len();
         self.next_download(player)
     }
 

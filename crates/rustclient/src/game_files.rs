@@ -53,6 +53,21 @@ impl GameFiles {
         }
     }
 
+    pub fn installed_maps(&self) -> Vec<String> {
+        let mut maps = std::collections::BTreeSet::new();
+        for dir in &self.dirs {
+            if let Ok(entries) = std::fs::read_dir(dir.join("maps")) {
+                maps.extend(entries.flatten().filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    let (name, extension) = name.rsplit_once('.')?;
+                    (extension.eq_ignore_ascii_case("bsp") && entry.file_type().ok()?.is_file())
+                        .then(|| name.to_ascii_lowercase())
+                }));
+            }
+        }
+        maps.into_iter().collect()
+    }
+
     pub fn platform_resource(&self, relative: &str) -> Option<PathBuf> {
         let platform = self.dirs.first()?.with_file_name("platform");
         find_ignoring_case(&platform, relative)
