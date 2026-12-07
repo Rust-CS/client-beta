@@ -127,6 +127,8 @@ pub struct Shell<'a> {
     app: Option<App>,
     pending: Option<(DemoPlayer, Live)>,
     initial_connection: Option<SocketAddr>,
+    /// Last successful / attempted game server, for `reconnect`.
+    last_address: Option<SocketAddr>,
     error: Option<Box<dyn Error>>,
     video_mode: Option<(bool, String)>,
 }
@@ -148,6 +150,7 @@ impl<'a> Shell<'a> {
             menu_output: None,
             pending: None,
             initial_connection: None,
+            last_address: None,
             error: None,
             video_mode: None,
         }
@@ -155,6 +158,7 @@ impl<'a> Shell<'a> {
 
     pub fn connect_on_start(&mut self, address: SocketAddr) {
         self.initial_connection = Some(address);
+        self.last_address = Some(address);
     }
 
     pub fn finish(self) -> Result<(), Box<dyn Error>> {
@@ -225,6 +229,7 @@ impl<'a> Shell<'a> {
     }
 
     fn connect(&mut self, address: SocketAddr) -> Result<(), Box<dyn Error>> {
+        self.last_address = Some(address);
         let live = Live::connect(address, self.files.clone(), self.options.settings.clone())?;
         self.menu.loading(live.loading());
         self.pending = Some((DemoPlayer::live(), live));
@@ -334,6 +339,23 @@ impl<'a> Shell<'a> {
             }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
+            Action::Command(Effect::Reconnect) => {
+                let address = self
+                    .app
+                    .as_ref()
+                    .and_then(App::reconnect_address)
+                    .or_else(|| self.app.as_ref().and_then(App::live_address))
+                    .or(self.last_address);
+                let Some(address) = address else {
+                    self.options
+                        .settings
+                        .borrow_mut()
+                        .print("reconnect: no previous server");
+                    return Ok(());
+                };
+                let _ = self.leave_game();
+                self.connect(address)?;
+            }
             Action::Command(Effect::Disconnect) => self.leave_game()?,
             Action::Command(Effect::ToggleConsole) => self.toggle_console(),
             Action::Command(Effect::ToggleMenu) => {
@@ -585,9 +607,38 @@ impl ApplicationHandler for Shell<'_> {
         {
             self.options.settings.borrow_mut().print(&error.to_string());
         }
+        if let Some((title, body)) = self.app.as_mut().and_then(App::take_motd)
+            && !self.menu.game_ui_open()
+        {
+            if let Some(app) = &mut self.app {
+                app.suspend_input();
+            }
+            self.menu_open = false;
+            self.menu.open_motd(&title, &body);
+        }
         if self.app.as_ref().is_some_and(App::session_failed) {
+            let reconnect = self
+                .app
+                .as_ref()
+                .and_then(App::reconnect_address);
             match self.leave_game() {
-                Ok(()) => self.menu.status(Some("LAN session ended. See log.".into())),
+                Ok(()) => {
+                    if let Some(address) = reconnect {
+                        self.options
+                            .settings
+                            .borrow_mut()
+                            .print(&format!("Map changed — reconnecting to {address}…"));
+                        if let Err(error) = self.connect(address) {
+                            let message = format!("Reconnect failed: {error}");
+                            self.options.settings.borrow_mut().print(&message);
+                            self.menu.notice(message.clone());
+                            self.menu.status(Some(message));
+                        }
+                    } else {
+                        self.menu
+                            .status(Some("LAN session ended. See log.".into()));
+                    }
+                }
                 Err(error) => {
                     self.error = Some(error);
                     event_loop.exit();

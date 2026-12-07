@@ -3,11 +3,12 @@
 
 use std::ops::Range;
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use studio::{MAX_BONES, StudioModel, Texture, texture_flags};
 use wgpu::util::DeviceExt;
 
 use crate::gamma::GammaTables;
+use crate::render_fx::RenderMode;
 use crate::rgba_texture;
 use crate::studio_models::StudioDraw;
 
@@ -33,6 +34,14 @@ struct StudioVertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FrameUniform {
+    view_projection: [f32; 16],
+    view_origin: [f32; 4],
+    view_right: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct InstanceUniform {
     light_direction: [f32; 4],
     light_color: [f32; 4],
@@ -45,6 +54,8 @@ enum MeshStyle {
     Opaque,
     Masked,
     Additive,
+    /// Entity `TransTexture` / `Glow` / `TransColor`: alpha blend.
+    Blended,
 }
 
 impl MeshStyle {
@@ -55,6 +66,23 @@ impl MeshStyle {
             MeshStyle::Masked
         } else {
             MeshStyle::Opaque
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawPass {
+    Solid,
+    Blended,
+    Additive,
+}
+
+impl MeshStyle {
+    fn pass(self) -> DrawPass {
+        match self {
+            MeshStyle::Opaque | MeshStyle::Masked => DrawPass::Solid,
+            MeshStyle::Blended => DrawPass::Blended,
+            MeshStyle::Additive => DrawPass::Additive,
         }
     }
 }
@@ -109,8 +137,8 @@ const VIEW_MODEL_DEPTH: f32 = 0.3;
 
 pub struct StudioRenderer {
     /// By mesh style, then the same for mirrored view models.
-    pipelines: [wgpu::RenderPipeline; 3],
-    mirrored_pipelines: [wgpu::RenderPipeline; 3],
+    pipelines: [wgpu::RenderPipeline; 4],
+    mirrored_pipelines: [wgpu::RenderPipeline; 4],
     frame_buffer: wgpu::Buffer,
     gamma_buffer: wgpu::Buffer,
     frame_layout: wgpu::BindGroupLayout,
@@ -205,7 +233,7 @@ impl StudioRenderer {
         let capacity = capacity.max(1);
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("studio frame"),
-            size: size_of::<[f32; 16]>() as u64,
+            size: size_of::<FrameUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -306,11 +334,13 @@ impl StudioRenderer {
             pipeline(MeshStyle::Opaque, false),
             pipeline(MeshStyle::Masked, false),
             pipeline(MeshStyle::Additive, false),
+            pipeline(MeshStyle::Blended, false),
         ];
         let mirrored_pipelines = [
             pipeline(MeshStyle::Opaque, true),
             pipeline(MeshStyle::Masked, true),
             pipeline(MeshStyle::Additive, true),
+            pipeline(MeshStyle::Blended, true),
         ];
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -357,6 +387,8 @@ impl StudioRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view_projection: Mat4,
+        eye: Vec3,
+        right: Vec3,
         draws: &[StudioDraw],
     ) {
         if draws.len() > self.slots.capacity {
@@ -370,11 +402,12 @@ impl StudioRenderer {
                 draws.len().next_power_of_two(),
             );
         }
-        queue.write_buffer(
-            &self.frame_buffer,
-            0,
-            bytemuck::bytes_of(&view_projection.to_cols_array()),
-        );
+        let frame = FrameUniform {
+            view_projection: view_projection.to_cols_array(),
+            view_origin: eye.extend(1.0).to_array(),
+            view_right: right.extend(0.0).to_array(),
+        };
+        queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
         for (slot, draw) in draws.iter().enumerate() {
             let bones: Vec<[[f32; 4]; 3]> = draw.bones.iter().take(MAX_BONES).copied().collect();
@@ -386,10 +419,34 @@ impl StudioRenderer {
             );
 
             let light = &draw.light;
+            let (light_color, ambient, shade) = match draw.mode {
+                // TransAdd replaces lit values with the blend, as
+                // R_StudioDrawPoints does.
+                RenderMode::TransAdd => (
+                    [draw.blend, draw.blend, draw.blend, 1.0],
+                    255.0,
+                    0.0,
+                ),
+                RenderMode::TransColor => (
+                    [draw.tint[0], draw.tint[1], draw.tint[2], draw.blend],
+                    light.ambient,
+                    light.shade,
+                ),
+                RenderMode::TransTexture | RenderMode::Glow => (
+                    [light.color.x, light.color.y, light.color.z, draw.blend],
+                    light.ambient,
+                    light.shade,
+                ),
+                RenderMode::Normal | RenderMode::TransAlpha => (
+                    [light.color.x, light.color.y, light.color.z, 1.0],
+                    light.ambient,
+                    light.shade,
+                ),
+            };
             let uniform = InstanceUniform {
                 light_direction: light.direction.extend(0.0).to_array(),
-                light_color: light.color.extend(1.0).to_array(),
-                light: [light.ambient, light.shade, LAMBERT, 0.0],
+                light_color,
+                light: [ambient, shade, LAMBERT, 0.0],
                 bone_base: [bone_base as u32, 0, 0, 0],
             };
             queue.write_buffer(
@@ -400,13 +457,13 @@ impl StudioRenderer {
         }
     }
 
-    /// Draws what `prepare` uploaded: solid meshes first, then additive
-    /// ones over everything solid.
+    /// Draws what `prepare` uploaded: solid meshes, then blended entity
+    /// modes, then additive ones over everything solid.
     /// Draws the models into a target of `size` pixels.
     pub fn draw(&self, pass: &mut wgpu::RenderPass, draws: &[StudioDraw], size: [f32; 2]) {
         pass.set_bind_group(0, &self.slots.frame_bind_group, &[]);
 
-        for additive_pass in [false, true] {
+        for draw_pass in [DrawPass::Solid, DrawPass::Blended, DrawPass::Additive] {
             for (slot, draw) in draws.iter().enumerate() {
                 let buffers = &self.models[draw.model];
                 let offset = (slot as u64 * self.instance_stride) as u32;
@@ -436,8 +493,8 @@ impl StudioRenderer {
                         else {
                             continue;
                         };
-                        let style = buffers.styles[texture_index];
-                        if (style == MeshStyle::Additive) != additive_pass {
+                        let style = entity_style(draw.mode, buffers.styles[texture_index]);
+                        if style.pass() != draw_pass {
                             continue;
                         }
 
@@ -448,6 +505,16 @@ impl StudioRenderer {
                 }
             }
         }
+    }
+}
+
+/// Entity rendermode overrides the mesh's own style the way
+/// `GL_StudioSetRenderMode` does.
+fn entity_style(mode: RenderMode, mesh: MeshStyle) -> MeshStyle {
+    match mode {
+        RenderMode::TransAdd => MeshStyle::Additive,
+        RenderMode::TransTexture | RenderMode::Glow | RenderMode::TransColor => MeshStyle::Blended,
+        RenderMode::Normal | RenderMode::TransAlpha => mesh,
     }
 }
 
@@ -607,6 +674,18 @@ fn create_pipeline(
                 alpha: wgpu::BlendComponent::OVER,
             }),
             false,
+        ),
+        MeshStyle::Blended => (
+            "fs_main",
+            Some(wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::SrcAlpha,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            }),
+            true,
         ),
     };
 

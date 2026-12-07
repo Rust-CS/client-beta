@@ -10,7 +10,7 @@ use gui::{
     input::{Input, Target},
     keyvalues::{self, Value},
     layout::{Align, Rect},
-    scheme::{Color, Font as SchemeFont, Localization, Scheme},
+    scheme::{Color, Font as SchemeFont, Scheme},
 };
 use winit::{
     event::{ElementState, MouseButton, WindowEvent},
@@ -114,16 +114,7 @@ fn parse_label(text: &str) -> (String, Option<char>) {
 }
 
 fn load_entries(files: &GameFiles) -> Vec<Entry> {
-    let mut language = Localization::default();
-    for name in [
-        "gameui_english.txt",
-        "valve_english.txt",
-        "cstrike_english.txt",
-    ] {
-        if let Some(value) = resource(files, name) {
-            language.import(&value);
-        }
-    }
+    let language = crate::localization::load_game_tokens(files);
     let Some(menu) = resource(files, "GameMenu.res") else {
         return default_entries();
     };

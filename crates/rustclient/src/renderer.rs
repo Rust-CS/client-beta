@@ -167,6 +167,7 @@ struct EntityDraw {
 pub struct FrameInput<'a> {
     pub view_projection: Mat4,
     pub eye: Vec3,
+    pub right: Vec3,
     pub seconds: f32,
     /// Style values in 256ths, see `LightStyles::values`.
     pub light_styles: [u32; STYLE_COUNT],
@@ -697,6 +698,8 @@ impl Renderer {
             &self.device,
             &self.queue,
             input.view_projection,
+            input.eye,
+            input.right,
             input.studio,
         );
         self.sprites.prepare(

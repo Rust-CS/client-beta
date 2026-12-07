@@ -296,6 +296,7 @@ impl Utility {
             }
             Kind::Servers => {
                 self.page = server_tab_index(self.client.borrow().get("ui_server_tab"));
+                self.refresh();
             }
             Kind::Loading => self.input.focus = Some(CANCEL),
             _ => {}
@@ -324,6 +325,7 @@ impl Utility {
         let empty = Default::default();
         let client = self.client.borrow();
         let result = match self.page {
+            0 => self.browser.refresh_internet(),
             1 => self.browser.refresh(&client.favourites, false),
             3 => self.browser.refresh(&empty, true),
             _ => {
@@ -331,7 +333,7 @@ impl Utility {
                 Ok(())
             }
         };
-        if self.page == 3 {
+        if matches!(self.page, 0 | 3) {
             self.selected = None;
         }
         self.error = result.err().map(|error| error.to_string());
@@ -1612,9 +1614,9 @@ impl Utility {
                 );
                 let area = widgets.property_sheet(tabs, TABS, SERVER_TABS, self.page);
                 let mut addresses: Vec<_> = match self.page {
+                    0 | 3 => self.browser.servers.keys().copied().collect(),
                     1 => settings.favourites.iter().copied().collect(),
                     2 => self.history_servers(),
-                    3 => self.browser.servers.keys().copied().collect(),
                     _ => Vec::new(),
                 };
                 self.sort.sort(&mut addresses, |a, b, column| {
@@ -1640,7 +1642,8 @@ impl Utility {
                 );
                 if empty {
                     let message = match self.page {
-                        0 => "Master server queries are unavailable.",
+                        0 if self.browser.refreshing() => "Querying master servers…",
+                        0 => "No internet servers found. Try Refresh.",
                         1 => "No favourites. Use Add Server to save an address.",
                         2 => "No recent servers.",
                         _ if self.browser.refreshing() => "Searching the local network…",
@@ -1690,7 +1693,8 @@ impl Utility {
                 );
                 // Status sits above the footer buttons (DialogServerBrowser StatusLabel).
                 let status_text = match self.page {
-                    0 => "Internet games require a master server.",
+                    0 if self.browser.refreshing() => "Refreshing internet servers…",
+                    0 => "Internet (cstrike masters)",
                     1 => "Favorite servers",
                     2 => "Recently joined servers",
                     _ => "Local area network",
@@ -2352,11 +2356,11 @@ mod tests {
         click(&mut ui, OPTION_TABS + PAGE_KEYBOARD);
         click(&mut ui, EDIT_KEY);
         assert!(ui.binding_key());
-        ui.bind("KeyZ");
-        assert_eq!(client.borrow().binding("KeyZ"), None);
+        ui.bind("KeyH");
+        assert_eq!(client.borrow().binding("KeyH"), None);
         click(&mut ui, OK);
         assert_eq!(client.borrow().get("crosshair_color"), "250 50 50");
-        assert_eq!(client.borrow().binding("KeyZ"), Some("+forward"));
+        assert_eq!(client.borrow().binding("KeyH"), Some("+forward"));
         assert_eq!(client.borrow().binding("KeyW"), None);
 
         ui.open(Kind::Options);
@@ -2368,7 +2372,7 @@ mod tests {
         click(&mut ui, APPLY);
         assert_eq!(
             client.borrow().keys_for("+forward").collect::<Vec<_>>(),
-            ["keyz", "arrowup"],
+            ["keyh", "arrowup"],
         );
 
         ui.open(Kind::Loading);

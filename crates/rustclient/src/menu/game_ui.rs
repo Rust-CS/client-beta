@@ -1,5 +1,8 @@
 //! In-game CS VGUI pages loaded from `resource/UI/*.res`.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use gui::{
     input::{Input, Target},
     keyvalues::Value,
@@ -15,6 +18,7 @@ use crate::{
     game_files::GameFiles,
     gui_renderer::{Draw, Face, Paint},
     settings::Effect,
+    tga::Tga,
 };
 
 const FLAGS: &[&str] = &["LINUX", "POSIX"];
@@ -56,6 +60,7 @@ pub struct GameUi {
     area: Rect,
     face: Option<Face>,
     title_face: Option<Face>,
+    images: HashMap<String, Arc<Tga>>,
 }
 
 impl GameUi {
@@ -102,16 +107,7 @@ impl GameUi {
 
     fn open(files: &GameFiles, path: &str, team: Team, fonts: &mut super::Fonts) -> Self {
         let files = files.clone();
-        let mut language = Localization::default();
-        for name in [
-            "cstrike_english.txt",
-            "gameui_english.txt",
-            "valve_english.txt",
-        ] {
-            if let Some(value) = load_resource(&files, name) {
-                language.import(&value);
-            }
-        }
+        let language = crate::localization::load_game_tokens(&files);
         let mut scheme = Scheme::default();
         if let Some(value) = load_resource(&files, "ClientScheme.res") {
             scheme.import(&value);
@@ -137,6 +133,7 @@ impl GameUi {
             area: Rect::default(),
             face,
             title_face,
+            images: HashMap::new(),
         };
         ui.load_page(path);
         ui
@@ -187,6 +184,11 @@ impl GameUi {
                 .or_else(|| child.text("Cost"))
                 .and_then(|value| value.parse().ok());
             self.costs.push(cost);
+            if let Some(name) = panel.image.clone()
+                && let Some(image) = Self::load_image(&self.files, &name)
+            {
+                self.images.insert(name, image);
+            }
             self.controls.push(panel);
         }
     }
@@ -329,6 +331,30 @@ impl GameUi {
                             clip,
                             paint: Paint::Rect(bounds, color),
                         });
+                    } else if panel.paint_background {
+                        let bg = panel.fill.unwrap_or(PANEL);
+                        if bg[3] != 0 {
+                            out.push(Draw {
+                                clip,
+                                paint: Paint::Rect(bounds, bg),
+                            });
+                        }
+                    }
+                }
+                PanelKind::ImagePanel => {
+                    if let Some(name) = panel.image.as_ref()
+                        && let Some(image) = self.images.get(name)
+                    {
+                        out.push(Draw {
+                            clip,
+                            paint: Paint::Image(bounds, name.clone(), image.clone()),
+                        });
+                    } else if panel.paint_background {
+                        let bg = panel.fill.unwrap_or([0, 0, 0, 120]);
+                        out.push(Draw {
+                            clip,
+                            paint: Paint::Rect(bounds, bg),
+                        });
                     }
                 }
                 _ => {}
@@ -446,6 +472,45 @@ impl GameUi {
             return Some(Action::Command(Effect::Forward(command.into())));
         }
         Some(Action::Command(Effect::Forward(command.into())))
+    }
+}
+
+impl GameUi {
+    fn load_image(files: &GameFiles, name: &str) -> Option<Arc<Tga>> {
+        let trimmed = name.trim().trim_matches('"').replace('\\', "/");
+        let stem = trimmed
+            .rsplit_once('.')
+            .map_or(trimmed.as_str(), |(stem, _)| stem);
+        let file_name = stem.rsplit('/').next().unwrap_or(stem);
+        let candidates = [
+            trimmed.clone(),
+            format!("{stem}.tga"),
+            format!("resource/{trimmed}"),
+            format!("resource/{stem}.tga"),
+            format!("resource/UI/{file_name}.tga"),
+            format!("resource/ui/{file_name}.tga"),
+            format!("gfx/{trimmed}"),
+            format!("gfx/{stem}.tga"),
+            format!("gfx/vgui/{file_name}.tga"),
+            format!("sprites/{file_name}.tga"),
+        ];
+        for relative in candidates {
+            let relative = relative.trim_start_matches('/');
+            let Some(path) = files
+                .find(relative)
+                .or_else(|| files.platform_resource(relative))
+            else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(tga) = crate::tga::Tga::parse(&bytes) else {
+                continue;
+            };
+            return Some(Arc::new(tga));
+        }
+        None
     }
 }
 

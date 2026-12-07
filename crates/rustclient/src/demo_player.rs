@@ -476,6 +476,13 @@ impl DemoPlayer {
         self.server_time + (seconds - self.message_time).max(0.0)
     }
 
+    /// Where player `number` was a moment ago (`ex_interp`), for a camera
+    /// that should track the same pose the model is drawn at.
+    pub fn player_pose(&self, number: u16, seconds: f32) -> Option<(Vec3, Vec3)> {
+        let time = self.client_time(seconds) - INTERPOLATION_DELAY;
+        self.tracks.player(number, time)
+    }
+
     /// The view the recording client drew at `seconds`, blended between
     /// the frames on either side so it moves smoothly at any frame rate.
     pub fn camera(&self, seconds: f32) -> Option<Camera> {
@@ -649,6 +656,7 @@ impl DemoPlayer {
                         transition: None,
                         number: Some(number),
                         view_model: false,
+                        render,
                     };
                     if is_player {
                         let animation = self.players.entry(number).or_default();
@@ -684,6 +692,13 @@ impl DemoPlayer {
             Some(NetModel::Sprite(model)) => Some(*model),
             _ => None,
         };
+        let studio_model = |index: i32| match usize::try_from(index)
+            .ok()
+            .and_then(|index| models.get(index))
+        {
+            Some(NetModel::Studio(model)) => Some(*model),
+            _ => None,
+        };
         for (at, te) in self.new_temp_entities.drain(..) {
             effects.blood(&te, at);
             if matches!(
@@ -711,6 +726,20 @@ impl DemoPlayer {
                     brushes,
                 );
             }
+            if te.kind == kind::MODEL
+                && let Some(model) = studio_model(te.model)
+            {
+                effects.temp_model(
+                    model,
+                    Vec3::from_array(te.origin),
+                    Vec3::from_array(te.end),
+                    te.angles[1],
+                    te.life,
+                    te.flags,
+                    at,
+                );
+            }
+            effects.temp_lights(&te, at);
             self.temp_entities
                 .spawn(&te, at, sprite, sprites, &self.palette);
             self.beams.spawn(&te, at, sprite);

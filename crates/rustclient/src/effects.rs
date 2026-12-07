@@ -6,6 +6,7 @@ use protocol::temp_entity::{TempEntity, kind};
 use studio::pose::estimate_frame;
 
 use crate::decals::Decals;
+use crate::dlights::Dlights;
 use crate::game_files::GameFiles;
 use crate::impacts::{Impacts, Material, Materials, WALL_PUFFS};
 use crate::particles::{ParticleVertex, Particles};
@@ -21,8 +22,12 @@ use crate::temp_models::TempModels;
 use crate::weapon_events::{EventArgs, PlayerBox, ShellModel};
 use crate::world_trace::WorldTrace;
 
+/// `TE_EXPLFLAG_NODLIGHTS`.
+const EXPLOSION_NO_DLIGHTS: i32 = 1 << 1;
+
 pub struct Effects {
     temp_models: TempModels,
+    pub dlights: Dlights,
     pub decals: Decals,
     impacts: Impacts,
     materials: Materials,
@@ -191,6 +196,7 @@ impl Effects {
             eye: Vec3::ZERO,
             sound: None,
             temp_models: TempModels::default(),
+            dlights: Dlights::default(),
             decals: Decals::load(files, sprites),
             impacts: Impacts::default(),
             materials,
@@ -294,6 +300,73 @@ impl Effects {
         }
     }
 
+    /// `TE_MODEL` / `R_TempModel`: a bouncing studio tempent.
+    pub fn temp_model(
+        &mut self,
+        model: usize,
+        origin: Vec3,
+        velocity: Vec3,
+        yaw: f32,
+        life: f32,
+        bounce: i32,
+        time: f32,
+    ) {
+        self.temp_models
+            .spawn(model, origin, velocity, yaw, life, bounce, time);
+    }
+
+    /// Spawns lights from `TE_DYNAMIC_LIGHT`, `TE_ENTITY_LIGHT` and
+    /// explosion flashes.
+    pub fn temp_lights(&mut self, te: &TempEntity, time: f32) {
+        match te.kind {
+            kind::DYNAMIC_LIGHT => {
+                self.dlights.alloc_dynamic(
+                    0,
+                    Vec3::from_array(te.origin),
+                    te.scale,
+                    [te.color[0], te.color[1], te.color[2]],
+                    time + te.life,
+                    te.speed,
+                );
+            }
+            kind::ENTITY_LIGHT => {
+                let decay = if te.life != 0.0 {
+                    te.speed / te.life
+                } else {
+                    te.speed
+                };
+                self.dlights.alloc_entity(
+                    te.start_entity,
+                    Vec3::from_array(te.origin),
+                    te.scale,
+                    [te.color[0], te.color[1], te.color[2]],
+                    time + te.life,
+                    decay,
+                );
+            }
+            kind::EXPLOSION if te.flags & EXPLOSION_NO_DLIGHTS == 0 => {
+                let origin = Vec3::from_array(te.origin);
+                self.dlights.alloc_dynamic(
+                    0,
+                    origin,
+                    200.0,
+                    [250, 250, 150],
+                    time + 0.01,
+                    800.0,
+                );
+                self.dlights.alloc_dynamic(
+                    0,
+                    origin,
+                    150.0,
+                    [255, 190, 40],
+                    time + 1.0,
+                    200.0,
+                );
+            }
+            _ => {}
+        }
+    }
+
     /// Moves everything on to `time` and puts it into the scenes' lists of
     /// this frame.
     pub fn place(
@@ -308,6 +381,7 @@ impl Effects {
         self.particles.step(time, gravity);
         self.temp_models.step(time, gravity, world);
         self.temp_models.place(studio);
+        self.dlights.decay(time);
     }
 
     /// A footstep on the surface under `feet`: the material of the
@@ -444,7 +518,7 @@ impl Effects {
                     && let Some(&point) = attached.points.get(slot)
                 {
                     let kind = crate::c_parse::atoi(&event.options);
-                    self.muzzle_flash(point, kind, sprites);
+                    self.muzzle_flash(point, kind, time, sprites);
                 } else if event.event == SOUND_EVENT
                     && let Some(sound) = &mut self.sound
                 {
@@ -474,7 +548,7 @@ impl Effects {
 
     /// `R_MuzzleFlash`: a flash of kind `kind` at `point`, for one frame.
     /// The kind's ones digit picks the sprite and its tens the scale.
-    fn muzzle_flash(&mut self, point: Vec3, kind: i32, sprites: &mut SpriteScene) {
+    fn muzzle_flash(&mut self, point: Vec3, kind: i32, time: f32, sprites: &mut SpriteScene) {
         let index = (kind % 10 % 3) as usize;
         let Some(model) = self.muzzle_flashes[index] else {
             return;
@@ -490,6 +564,15 @@ impl Effects {
         } else {
             self.random.long(0, 359)
         } as f32;
+        // A short elight at the flash, as the client library leaves one.
+        self.dlights.alloc_entity(
+            0,
+            point,
+            40.0 + scale * 40.0,
+            [255, 192, 64],
+            time + 0.05,
+            200.0,
+        );
         sprites.transient.push(SpriteEntity::network(
             0,
             model,

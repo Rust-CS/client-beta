@@ -510,6 +510,7 @@ impl Weapons {
             transition,
             number: None,
             view_model: true,
+            render: Default::default(),
         })
     }
 }

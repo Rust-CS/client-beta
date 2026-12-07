@@ -1,7 +1,8 @@
 //! Beams a server asks for with `svc_temp_entity`: straight or noisy
-//! beams between points and entities, trails behind entities and growing
-//! cylinders. Made as the engine's `cl_efx.c` makes them and drawn as its
-//! `gl_beams.c` draws them, as quads through the sprite renderer.
+//! beams between points and entities, trails behind entities, growing
+//! cylinders, toruses, disks and rings. Made as the engine's `cl_efx.c`
+//! makes them and drawn as its `gl_beams.c` draws them, as quads through
+//! the sprite renderer.
 
 use std::f32::consts::TAU;
 
@@ -39,8 +40,14 @@ enum Shape {
     Segments,
     /// A trail of points left behind the start entity.
     Follow,
-    /// A ring that grows out from `source`.
+    /// A vertical band that grows out from `source`.
     Cylinder,
+    /// A horizontal ribbon ring that grows out from `source`.
+    Torus,
+    /// A filled disk that grows out from `source`.
+    Disk,
+    /// A ribbon ring whose diameter is the span of two entities.
+    Ring,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +108,9 @@ impl Beams {
             kind::BEAM_ENTS => (Shape::Segments, START_ENTITY | END_ENTITY),
             kind::BEAM_FOLLOW => (Shape::Follow, START_ENTITY),
             kind::BEAM_CYLINDER => (Shape::Cylinder, 0),
+            kind::BEAM_TORUS => (Shape::Torus, 0),
+            kind::BEAM_DISK => (Shape::Disk, 0),
+            kind::BEAM_RING => (Shape::Ring, START_ENTITY | END_ENTITY),
             _ => return,
         };
         let Some(model) = sprite(te.model) else {
@@ -195,7 +205,10 @@ impl Beams {
         let mut draws = Vec::new();
         for beam in &mut self.list {
             beam.freq += frame_time;
-            if frame_time != 0.0 && beam.amplitude != 0.0 && beam.shape == Shape::Segments {
+            if frame_time != 0.0
+                && beam.amplitude != 0.0
+                && matches!(beam.shape, Shape::Segments | Shape::Torus | Shape::Ring)
+            {
                 beam.noise = [0.0; NOISE_DIVISIONS + 1];
                 fractal_noise(&mut beam.noise, &mut self.random);
             }
@@ -270,6 +283,27 @@ impl Beam {
                     quads.mode,
                 ));
                 self.draw_cylinder(&mut quads);
+            }
+            Shape::Torus => {
+                quads.sort = Some(SortKey::new(
+                    (view.eye - self.source).length_squared(),
+                    quads.mode,
+                ));
+                self.draw_torus(view, &mut quads);
+            }
+            Shape::Disk => {
+                quads.sort = Some(SortKey::new(
+                    (view.eye - self.source).length_squared(),
+                    quads.mode,
+                ));
+                self.draw_disk(&mut quads);
+            }
+            Shape::Ring => {
+                quads.sort = Some(SortKey::new(
+                    (view.eye - (self.source + self.target) * 0.5).length_squared(),
+                    quads.mode,
+                ));
+                self.draw_ring(view, &mut quads);
             }
         }
     }
@@ -504,6 +538,170 @@ impl Beam {
             );
         }
     }
+
+    /// `R_DrawTorus`: a horizontal ribbon whose radius grows with `freq`.
+    fn draw_torus(&self, view: &View, quads: &mut Quads) {
+        let delta = self.target - self.source;
+        let segments = self.segments.clamp(2, NOISE_DIVISIONS);
+        let div = 1.0 / (segments - 1) as f32;
+        let length = (delta.length() * 0.01).max(0.5);
+        let v_step = length * div;
+        let mut v = (self.freq * self.speed).rem_euclid(1.0);
+        let scale = self.amplitude * length;
+        let radius = self.freq * delta.z;
+        let noise_step = ((NOISE_DIVISIONS - 1) as f32 * div * 65536.0) as usize;
+
+        let points: Vec<Vec3> = (0..segments)
+            .map(|index| {
+                let fraction = index as f32 * div;
+                let (sin, cos) = (fraction * TAU).sin_cos();
+                let mut point = self.source + Vec3::new(sin * radius, cos * radius, 0.0);
+                if scale != 0.0 {
+                    let noise_index = ((index * noise_step) >> 16).min(NOISE_DIVISIONS);
+                    let noise = self.noise[noise_index];
+                    point += view.up * (noise * scale);
+                    point += view.right * (noise * scale * (fraction * std::f32::consts::PI * 3.0
+                        + self.freq)
+                        .cos());
+                }
+                point
+            })
+            .collect();
+
+        let mut last_normal = Vec3::ZERO;
+        for index in 0..segments.saturating_sub(1) {
+            let near = points[index];
+            let far = points[index + 1];
+            let normal = screen_across(view, near, far);
+            if index == 0 {
+                last_normal = normal;
+            }
+            v += v_step;
+            let near_side = last_normal * self.width;
+            let far_side = normal * self.width;
+            quads.push(
+                [
+                    near - near_side,
+                    near + near_side,
+                    far + far_side,
+                    far - far_side,
+                ],
+                [[1.0, v], [0.0, v], [0.0, v], [1.0, v]],
+                [1.0; 4],
+            );
+            last_normal = normal;
+        }
+    }
+
+    /// `R_DrawDisk`: a filled fan from `source` to a growing rim.
+    fn draw_disk(&self, quads: &mut Quads) {
+        let delta = self.target - self.source;
+        let segments = self.segments.clamp(2, NOISE_DIVISIONS);
+        let div = 1.0 / (segments - 1) as f32;
+        let length = (delta.length() * 0.01).max(0.5);
+        let v_step = length * div;
+        let mut v = (self.freq * self.speed).rem_euclid(1.0);
+        let radius = self.freq.rem_euclid(self.width * 0.1) * delta.z;
+
+        let rim: Vec<Vec3> = (0..segments)
+            .map(|index| {
+                let (sin, cos) = (index as f32 * div * TAU).sin_cos();
+                self.source + Vec3::new(sin * radius, cos * radius, 0.0)
+            })
+            .collect();
+        for pair in rim.windows(2) {
+            let near = pair[0];
+            let far = pair[1];
+            quads.push(
+                [self.source, near, far, self.source],
+                [[1.0, v], [0.0, v], [0.0, v + v_step], [1.0, v + v_step]],
+                [1.0; 4],
+            );
+            v += v_step;
+        }
+    }
+
+    /// `R_DrawRing`: a ribbon circle whose diameter is the span between
+    /// the two entity endpoints.
+    fn draw_ring(&self, view: &View, quads: &mut Quads) {
+        let mut delta = self.target - self.source;
+        let mut segments = ((self.segments as f32) * std::f32::consts::PI) as usize;
+        segments = segments.clamp(2, MAX_CIRCLE_SEGMENTS);
+        let div = 1.0 / (segments - 1) as f32;
+        let length = (delta.length() * 0.01 * std::f32::consts::PI).max(0.5);
+        let v_step = length * div / 8.0;
+        let mut v = (self.freq * self.speed).rem_euclid(1.0);
+        let scale = self.amplitude * length / 8.0;
+        delta *= 0.5;
+        let center = self.source + delta;
+        let x_axis = delta;
+        let radius = x_axis.length();
+        if radius < MIN_LENGTH {
+            return;
+        }
+        let y_axis = Vec3::new(x_axis.y, -x_axis.x, 0.0).normalize_or_zero() * radius;
+        let noise_step = (((NOISE_DIVISIONS - 1) as f32 * div * 65536.0) as usize).saturating_mul(8);
+
+        let points: Vec<Vec3> = (0..=segments)
+            .map(|index| {
+                let fraction = index as f32 * div;
+                let (x, y) = (fraction * TAU).sin_cos();
+                let mut point = x_axis * x + y_axis * y + center;
+                let noise =
+                    self.noise[((index * noise_step) >> 16) & (NOISE_DIVISIONS - 1)];
+                point += view.up * (noise * scale);
+                point += view.right
+                    * (noise
+                        * scale
+                        * (fraction * std::f32::consts::PI * 24.0 + self.freq).cos());
+                point
+            })
+            .collect();
+
+        let mut last_normal = Vec3::ZERO;
+        for index in 0..segments {
+            let near = points[index];
+            let far = points[index + 1];
+            let normal = screen_across(view, near, far);
+            if index == 0 {
+                last_normal = normal;
+            }
+            v += v_step;
+            let near_side = last_normal * self.width;
+            let far_side = normal * self.width;
+            // Xash's ring strip uses (+width, -width) with the opposite
+            // screen normal sign from torus; match that orientation.
+            quads.push(
+                [
+                    near + near_side,
+                    near - near_side,
+                    far - far_side,
+                    far + far_side,
+                ],
+                [[1.0, v], [0.0, v], [0.0, v], [1.0, v]],
+                [1.0; 4],
+            );
+            last_normal = normal;
+        }
+    }
+}
+
+/// World-space direction across a screen-space segment of a ribbon.
+fn screen_across(view: &View, from: Vec3, to: Vec3) -> Vec3 {
+    let screen = |at: Vec3| {
+        let to_eye = at - view.eye;
+        let depth = to_eye.dot(view.forward).max(0.001);
+        (to_eye.dot(view.right) / depth, to_eye.dot(view.up) / depth)
+    };
+    let (x0, y0) = screen(from);
+    let (x1, y1) = screen(to);
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let length = (dx * dx + dy * dy).sqrt();
+    if length == 0.0 {
+        return Vec3::ZERO;
+    }
+    // Torus builds the normal as `-dx * up + dy * right`.
+    view.up * (-dx / length) + view.right * (dy / length)
 }
 
 /// Collects one beam's quads.
@@ -592,5 +790,30 @@ mod tests {
         assert_eq!(beams.list[0].flags & START_ENTITY, 0);
         assert_eq!(beams.list[1].die, 3.0);
         assert_eq!(beams.list[1].flags & START_ENTITY, 0);
+    }
+
+    #[test]
+    fn circle_and_ring_kinds_spawn() {
+        let mut beams = Beams::default();
+        let te = |kind| TempEntity {
+            kind,
+            model: 1,
+            origin: [0.0, 0.0, 0.0],
+            end: [0.0, 0.0, 100.0],
+            start_entity: 2,
+            end_entity: 3,
+            life: 1.0,
+            width: 10.0,
+            ..TempEntity::default()
+        };
+        beams.spawn(&te(kind::BEAM_TORUS), 0.0, |_| Some(0));
+        beams.spawn(&te(kind::BEAM_DISK), 0.0, |_| Some(0));
+        beams.spawn(&te(kind::BEAM_RING), 0.0, |_| Some(0));
+
+        assert_eq!(beams.list.len(), 3);
+        assert_eq!(beams.list[0].shape, Shape::Torus);
+        assert_eq!(beams.list[1].shape, Shape::Disk);
+        assert_eq!(beams.list[2].shape, Shape::Ring);
+        assert_eq!(beams.list[2].flags & (START_ENTITY | END_ENTITY), START_ENTITY | END_ENTITY);
     }
 }

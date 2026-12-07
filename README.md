@@ -19,9 +19,10 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Model lighting as the engine does it: floor light with its gradient, sky light from `light_environment`, Lambert shading through `lightgamma`
 - [x] Map models: hostages, `armoury_entity` weapons, `cycler` and `cycler_sprite` models; `--dump-models` prints them with pose and light
 - [x] Sprites: `env_sprite`, `env_glow` and `cycler_sprite` with all five orientations, the four palette formats, frame groups, render modes and glow fading through walls
-- [ ] Chrome skins, model render modes and effects
+- [x] Chrome skins, model render modes and effects
 - [x] Alternate texture frames (`+a`..`+j`) on entities whose `frame` is set, random tiling of `-0`..`-9` textures by face position
-- [ ] Dynamic lights, entity motion (needs a server or demo)
+- [x] Dynamic / entity lights on studio models (TE_DLIGHT / TE_ELIGHT, explosions, muzzle flashes); world lightmap dlights still open
+- [x] Entity motion from demos and the live server
 - [x] Player movement as `pm_shared` does it: the clipping hulls of the world and solid brush entities, gravity, friction, ground and air acceleration, sliding, steps, jumping and ducking
 - [x] Guns in the hands: the view model mirrored into the right hand and kept in front of walls, its draw, shoot and reload animations, Counter-Strike's fire rates, spread and recoil, shots played as weapon events; a crosshair and the rounds left
 - [x] Demo files (`.dem`): segments and every frame kind
@@ -36,14 +37,15 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Client studio events: muzzle flashes on the attachments of view and player models, sparks
 - [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
 - [x] Sound: the game's WAV files mixed and placed in space, sent to the system through `pacat`, `pw-cat` or `aplay`; gunshots (including silenced USP/M4A1), knife slash and deploy, dryfire, the view model's reload sounds, footsteps by material plus ladder/swim/wade, and a demo's sounds
-- [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on, resource checks and netchan file downloads
-- [x] Live game view and controls with server-authoritative movement with local prediction, a weapon view model, health, HUD messages, chat, scores and command-based buying
+- [x] Protocol 48 live client: Steam `InitiateGameConnection` tickets for public servers (plus LAN placeholder when Steam is unavailable), reliable UDP channel, fragmented sign-on, FastDL (`sv_downloadurl`) HTTP/.bz2 downloads, resource checks and netchan file downloads
+- [x] Live game view and controls with server-authoritative movement with local prediction, a weapon view model, classic CS HUD (health/armor/helmet/money blink+delta/timer/ammo/weapon, team scores, status icons, flash fade, radar with bomb/hostage, scope, plant/bot bar, NVG, StatusText ID, ScreenShake, flashlight), interactive ShowMenu team/class/radio with SendAudio/ReloadSound/pickups, ClCorpse bodies, spectator HUD, MOTD, chat/team chat, scores and VGUI buy/team menus
 - [x] Bullet marks and server decals from the installed decal WAD, blood stream particles and blood spray sprites
-- [x] Startup menu and Esc overlay, classic olive utility windows, console and persistent options, and a LAN and favourites server browser
+- [x] Startup menu and Esc overlay, classic olive utility windows, console and persistent options, and Internet / LAN / favourites server browser
 - [x] Retained GUI panels, VGUI resource and localization imports, and a clipped wgpu image and glyph layer
 - [x] In-game buy, team, class, MOTD and spectator chrome from installed `resource/UI/*.res` (B / M / `motd` / `spec_menu`); buy hover shows name/price; Player List reads the live scoreboard
 - [ ] VGUI bitmap font rendering (no bitmap fonts ship with the CS install; TrueType schemes are used)
-- [ ] Other temp entities (models, rings and disks), rotated brush decals and custom sprays
+- [x] Other temp entities (models, rings and disks)
+- [ ] Rotated brush decals and custom sprays
 
 ## Run
 
@@ -76,7 +78,7 @@ The utility dialogs use VGUI-style frames and take geometry from installed `.res
 - **Options** opens on Multiplayer, followed by Keyboard, Mouse, Audio, Video, Voice, and Misc. Apply saves edits and keeps the dialog open. OK saves and closes it. Cancel or Esc discards edits made since the last Apply. Keyboard reads action names from the installed game's `gfx/shell/kb_act.lst` and localization resources. Select a row, choose Edit key (or click the ALTERNATE column), and press a key, mouse button, or wheel direction. Clear Key removes the action's bindings. Use Defaults restores the RustClient bindings. Arrow-marked buttons advance to the next choice.
 - **Applied settings** include player name, network rate, crosshair, FOV, mouse look, mouse filtering, sensitivity, reverse mouse, raw input, sound effects volume, window mode, resolution, VSync, and the initial server browser tab. Gamma, brightness, and texture filtering apply on the next map load. With raw input off, RustClient uses pointer motion where the window system supports recentering and falls back to device motion otherwise.
 - **Saved preferences without a gameplay or system effect** include the Admin/VIP password, spray image and color (preview only), radar, minimum models, automatic weapon switching, joystick, joystick look, auto-aim, HEV and music volumes, sound quality, alternate renderer, aspect ratio, shader toggle, voice settings, UI color scheme, and automatic server browser opening. Apply logs the setting names. Microphone testing and metering are unavailable.
-- **Find Servers** opens Internet, Favourites, History and LAN. Internet is present for CS layout parity; master-server queries are unavailable. History keeps recent connects for the session. Add Server accepts a numeric IPv4 or IPv6 address, optionally with a port. With no port it uses 27015. Refresh queries favourites directly or discovers LAN servers with IPv4 A2S_INFO broadcasts on ports 27015–27020 and 27999. Select a row and click Connect. Click a column heading to sort, or click it again to reverse the order.
+- **Find Servers** opens Internet, Favourites, History and LAN. Internet queries community GoldSrc masters for `\gamedir\cstrike` (Valve's old hl1master DNS is gone), then A2S_INFO each address. History keeps recent connects for the session. Add Server accepts a numeric IPv4 or IPv6 address, optionally with a port. With no port it uses 27015. Refresh re-queries the active tab; LAN uses IPv4 A2S_INFO broadcasts on ports 27015–27020 and 27999. Select a row and click Connect. Click a column heading to sort, or click it again to reverse the order.
 - **Create Server** opens from New Game and lets you select an installed map. Start writes a message to the console because local hosting is unavailable.
 - **Loading** displays connection, resource download, and sign-on progress. Cancel or Esc stops the pending connection. The `--window loading` screenshot uses sample progress.
 - **Quit** asks for confirmation before exiting.
@@ -95,6 +97,7 @@ unbind w
 exec practice.cfg
 writeconfig
 connect 127.0.0.1:27015
+reconnect
 disconnect
 ```
 
@@ -110,22 +113,22 @@ Click the gameplay view to capture the mouse. Esc opens the menu and releases it
 
 `--check` renders 120 frames into a texture without opening a window and quits; a wgpu validation error aborts it. `--shot` saves its last frame as a PPM image, and `--view` puts the camera somewhere other than the spawn point. `--dump-models` prints the placed studio models and quits. Given a `.dem` file instead of a map, it plays the demo on its map, found in the game directory the demo lies in; `--at` starts the map or the demo that many seconds in.
 
-### LAN play
+### Live play
 
-    cargo run --release -- --connect 127.0.0.1:27999
-    cargo run --release -- --connect 127.0.0.1:27999 --check --shot target/lan.ppm
+    cargo run --release -- --connect 127.0.0.1:27015
+    cargo run --release -- --connect 127.0.0.1:27015 --check --shot target/lan.ppm
 
-The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client dismisses the briefing and joins CT automatically for interactive play.
+Keep the Steam client running and logged in. RustClient loads a 64-bit `libsteam_api.so` (Half-Life’s own copy is 32-bit) from Counter-Strike Source under the same Steam library, or from `RUSTCLIENT_STEAM_API`. Public servers that reject “no-steam p48” clients need a real Steam ticket; pure `sv_lan 1` servers still accept the LAN placeholder when Steam is unavailable. Game files come from `~/.steam/steam/steamapps/common/Half-Life/cstrike` (override with `--game-dir`). The client dismisses the briefing and joins CT automatically for interactive play.
 
-- W/A/S/D move, Space jumps, Ctrl ducks, Shift walks, E uses, left click fires and R reloads. Keys 1–5 select weapon slots.
-- T opens public chat. Enter sends the message, Backspace edits it and Esc cancels. Hold Tab for teams, kills and deaths.
-- F2 requests an M4A1, F3 an AK-47, F4 primary ammo and F5 secondary ammo. These keys send server console commands. The server decides what you can buy based on your team, balance, buy time and buy zone.
+- W/A/S/D move, Space jumps, Ctrl ducks, Shift walks, E uses, left click fires and R reloads. Keys 1–5 select weapon slots; Q is lastinv. Mouse2 is secondary attack (scope/silencer/burst).
+- Z/X/C open radio menus, N toggles night vision, F flashlight, G drop, Y team chat, T public chat. Enter sends chat, Esc cancels. Hold Tab for the scoreboard.
+- B opens buy, M chooses team. F2–F5 still send quick-buy console commands; the server decides what you can buy.
 
 The headless LAN check joins Terrorist so it can request an AK-47 through the F3 handler as soon as the server reports a playable spawn. The purchase requires an active buy window, a buy zone and at least $2,500. The check logs server purchase feedback and confirms ownership from clientdata. It saves the spawn view with `--shot`, then scripts forward movement, strafe, jump, duck and fire. The report includes the maximum predicted-origin error and the number of acknowledged usercmds compared.
 
 Interactive movement and prediction sample feet, waist and eye contents for swimming and underwater tint. Look up or down to steer in water and on ladders. The camera and weapon model bob with movement, and jumping, landing and hard falls use local player sounds. Viewmodel sequences blend over 0.2 s the way world players do. Prediction starts from the latest server player state and replays outstanding commands. Moving brush support estimates translation from consecutive snapshots. Rotating brush collisions and contacts with other players still need prediction support.
 
-Missing maps and supported assets advertised during sign-on are requested one at a time with `dlfile`. The client reassembles the reliable file stream, reads uncompressed and bzip2 payloads, and saves completed files under the sibling `<game>_downloads` directory. ReHLDS advances file fragments through netchan acknowledgments. Automatic map changes, HTTP FastDL and full spectator camera controls are pending. Buy (B), team (M), class, MOTD (`motd`) and spectator chrome (`spec_menu`) load from `resource/UI`. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads and can extend past face edges.
+Missing maps and supported assets advertised during sign-on are fetched from FastDL (`svc_resourcelocation` / `sv_downloadurl`, plain or `.bz2`) when the server provides a URL, otherwise one at a time with `dlfile`. Completed files are saved under the sibling `<game>_downloads` directory. Mid-session map changes reconnect automatically to load the new BSP. Spectator modes follow server `iuser1` (jump / fire / altfire while dead). Buy (B), team (M), class, MOTD (`motd`) and spectator chrome (`spec_menu`) load from `resource/UI`. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads and can extend past face edges.
 
 ## Sources
 

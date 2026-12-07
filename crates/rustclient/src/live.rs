@@ -1,8 +1,8 @@
-//! A LAN session, from the connectionless challenge to regular player commands.
+//! A live session, from the connectionless challenge to regular player commands.
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -53,6 +53,7 @@ pub mod button {
     pub const USE: u16 = 32;
     pub const LEFT: u16 = 512;
     pub const RIGHT: u16 = 1024;
+    pub const ATTACK2: u16 = 2048;
     pub const RELOAD: u16 = 8192;
 }
 
@@ -84,27 +85,37 @@ struct WeaponSlot {
     name: String,
     slot: u8,
     position: u8,
+    ammo_type: Option<u8>,
 }
 
 pub struct Live {
     settings: SettingsClient,
     userinfo: [String; 2],
+    address: SocketAddr,
     socket: UdpSocket,
     channel: Channel,
     stage: Stage,
     handshake: Vec<u8>,
+    /// Set once a Steam ticket was attached to the connect packet.
+    steam_ticket: bool,
     received_at: Instant,
     sent_at: Option<Instant>,
-    files: GameFiles,
+    pub files: GameFiles,
     map: Option<PathBuf>,
     map_name: String,
     download_total: usize,
     download_queue: std::collections::VecDeque<String>,
     download_progress: Instant,
+    /// FastDL base URL from `svc_resourcelocation`.
+    download_url: Option<String>,
     spawn_count: Option<i32>,
     join: Join,
     backup: Vec<Fields>,
     weapons: BTreeMap<u8, WeaponSlot>,
+    /// Previous weapon id for `lastinv` / Q.
+    last_weapon: Option<u8>,
+    /// `svc_setview` entity, when the server overrides the camera target.
+    pub view_entity: Option<u16>,
     pub hud: LiveHud,
     pub angle: Option<Vec3>,
     pub data_serial: u64,
@@ -118,6 +129,8 @@ pub struct Live {
     buy_zone: bool,
     pub bought_ak: bool,
     pub weapon_anim: (u8, u8, f32),
+    /// Set when the server sends a mid-session `ServerInfo` (map change).
+    needs_reconnect: bool,
 }
 
 impl Live {
@@ -137,10 +150,12 @@ impl Live {
         Ok(Self {
             settings,
             userinfo: Default::default(),
+            address,
             socket,
             channel: Channel::default(),
             stage: Stage::Challenge,
             handshake: b"getchallenge steam\n".to_vec(),
+            steam_ticket: false,
             received_at: Instant::now(),
             sent_at: None,
             hud: LiveHud::new(&files),
@@ -150,10 +165,13 @@ impl Live {
             download_total: 0,
             download_queue: std::collections::VecDeque::new(),
             download_progress: Instant::now(),
+            download_url: None,
             spawn_count: None,
             join: Join::Briefing,
             backup: Vec::new(),
             weapons: BTreeMap::new(),
+            last_weapon: None,
+            view_entity: None,
             angle: None,
             data_serial: 0,
             shots: 0,
@@ -166,7 +184,16 @@ impl Live {
             buy_zone: false,
             bought_ak: false,
             weapon_anim: (0, 0, 0.0),
+            needs_reconnect: false,
         })
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    pub fn needs_reconnect(&self) -> bool {
+        self.needs_reconnect
     }
 
     pub fn connected(&self) -> bool {
@@ -212,6 +239,9 @@ impl Live {
         if text.contains('\0') || text.len() > 1024 {
             return Err("invalid server command".into());
         }
+        if text.eq_ignore_ascii_case("nightvision") {
+            self.hud.toggle_nightvision();
+        }
 
         let mut message = vec![3];
         message.extend_from_slice(text.as_bytes());
@@ -245,18 +275,90 @@ impl Live {
             .filter(|&entry| active.is_none_or(|active| order(entry) > active))
             .min_by_key(|&entry| order(entry))
             .or_else(|| available().min_by_key(|&entry| order(entry)));
-        let command = weapon.map_or_else(
-            || format!("slot{}", slot + 1),
-            |(_, weapon)| weapon.name.clone(),
-        );
-        self.command(&command)
+        if let Some((&id, weapon)) = weapon {
+            if id != current {
+                self.last_weapon = Some(current);
+            }
+            self.command(&weapon.name.clone())
+        } else {
+            self.command(&format!("slot{}", slot + 1))
+        }
+    }
+
+    /// Cycle owned weapons (`invnext` / `invprev`).
+    pub fn cycle_weapon(
+        &mut self,
+        player: &DemoPlayer,
+        next: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let owned = player
+            .client()
+            .client_data()
+            .map_or(0, |data| data.i32("weapons") as u32);
+        let current = player
+            .client()
+            .client_data()
+            .map_or(0, |data| data.i32("m_iId") as u8);
+        let mut order: Vec<(u8, u8, u8)> = self
+            .weapons
+            .iter()
+            .filter(|&(id, _)| owned & (1 << id) != 0)
+            .map(|(&id, weapon)| (weapon.slot, weapon.position, id))
+            .collect();
+        order.sort_unstable();
+        if order.is_empty() {
+            return Ok(());
+        }
+        let index = order
+            .iter()
+            .position(|&(_, _, id)| id == current)
+            .unwrap_or(0);
+        let pick = if next {
+            (index + 1) % order.len()
+        } else {
+            index.checked_sub(1).unwrap_or(order.len() - 1)
+        };
+        let id = order[pick].2;
+        if id == current {
+            return Ok(());
+        }
+        let Some(weapon) = self.weapons.get(&id) else {
+            return Ok(());
+        };
+        let name = weapon.name.clone();
+        self.last_weapon = Some(current);
+        self.command(&name)
+    }
+
+    /// Switch back to the previous weapon (`lastinv` / Q).
+    pub fn last_inv(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
+        let owned = player
+            .client()
+            .client_data()
+            .map_or(0, |data| data.i32("weapons") as u32);
+        let current = player
+            .client()
+            .client_data()
+            .map_or(0, |data| data.i32("m_iId") as u8);
+        let Some(previous) = self.last_weapon.filter(|&id| id != current) else {
+            return Ok(());
+        };
+        if owned & (1 << previous) == 0 {
+            return Ok(());
+        }
+        let Some(weapon) = self.weapons.get(&previous) else {
+            return Ok(());
+        };
+        let name = weapon.name.clone();
+        self.last_weapon = Some(current);
+        self.command(&name)
     }
 
     fn weapon_list(&mut self, data: &[u8]) {
         let Some(end) = data.iter().position(|&byte| byte == 0) else {
             return;
         };
-        let [_, _, _, _, slot, position, id, _] = data[end + 1..] else {
+        let [ammo1, _, _, _, slot, position, id, _] = data[end + 1..] else {
             return;
         };
         let name = &data[..end];
@@ -266,15 +368,36 @@ impl Live {
                 .iter()
                 .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
         {
+            let ammo_type = (ammo1 != 0xFF).then_some(ammo1);
+            let weapon_name = String::from_utf8_lossy(name).into_owned();
+            self.hud
+                .set_weapon_meta(id, &weapon_name, ammo_type);
             self.weapons.insert(
                 id,
                 WeaponSlot {
-                    name: String::from_utf8_lossy(name).into_owned(),
+                    name: weapon_name,
                     slot,
                     position,
+                    ammo_type,
                 },
             );
         }
+    }
+
+    /// `menuselect N` for the active GoldSrc text menu.
+    pub fn menuselect(&mut self, digit: u8) -> Result<(), Box<dyn Error>> {
+        if !self.hud.menu_accepts(digit) {
+            return Ok(());
+        }
+        self.command(&format!("menuselect {digit}"))?;
+        if digit == 0 {
+            self.hud.clear_menu();
+        } else if self.join == Join::Briefing {
+            self.join = Join::TeamRequested;
+        } else if self.join == Join::TeamRequested {
+            self.join = Join::ClassRequested;
+        }
+        Ok(())
     }
 
     /// Drain incoming packets, then send a command or an acknowledgement
@@ -405,30 +528,58 @@ impl Live {
         let text = String::from_utf8_lossy(reply);
         match (reply.first(), self.stage) {
             (Some(b'A'), Stage::Challenge) => {
-                let challenge: u32 = text
-                    .split_whitespace()
-                    .nth(1)
-                    .ok_or("missing challenge")?
-                    .parse()?;
-                println!("LAN challenge received");
+                let challenge = crate::steam::Challenge::parse(&text).ok_or("missing challenge")?;
+                println!(
+                    "Challenge received (auth {}, secure {})",
+                    challenge.auth, challenge.secure
+                );
                 self.userinfo = self.userinfo_values();
                 let [name, rate] = &self.userinfo;
                 self.handshake = format!(
-                    "connect 48 {challenge} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{USERINFO}\"\n"
-                ).into_bytes();
-                self.handshake.extend([0; 16]);
+                    "connect 48 {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{USERINFO}\"\n",
+                    challenge.number
+                )
+                .into_bytes();
+                let ticket = if challenge.server_steam_id == 0 && !challenge.secure {
+                    // Classic LAN / non-Steam challenge: 16 zero bytes, no Steam session.
+                    vec![0; 16]
+                } else {
+                    match crate::steam::game_connection_ticket(
+                        self.files.game_dir(),
+                        self.address,
+                        challenge.server_steam_id,
+                        challenge.secure,
+                    ) {
+                        Ok(ticket) => {
+                            self.steam_ticket = true;
+                            println!("Steam ticket ready ({} bytes)", ticket.len());
+                            ticket
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit libsteam_api.so is findable (or set RUSTCLIENT_STEAM_API)."
+                            )
+                            .into());
+                        }
+                    }
+                };
+                self.handshake.extend(ticket);
                 self.stage = Stage::Connect;
                 self.sent_at = None;
             }
             (Some(b'B'), Stage::Connect) => {
-                println!("LAN connection accepted");
+                println!("Connection accepted");
                 self.stage = Stage::ServerInfo;
                 self.sent_at = None;
                 self.command("new")?;
             }
             (Some(b'9' | b'l'), Stage::Challenge | Stage::Connect) => {
+                if self.steam_ticket {
+                    crate::steam::terminate_connection(self.address);
+                    self.steam_ticket = false;
+                }
                 return Err(format!(
-                    "LAN connection rejected: {}",
+                    "Connection rejected: {}",
                     text[1..].trim_matches(char::from(0)).trim()
                 )
                 .into());
@@ -455,10 +606,14 @@ impl Live {
                         .ok_or("missing server info")?;
                     let map = server.map.strip_prefix("maps/").unwrap_or(&server.map);
                     let name = map.strip_suffix(".bsp").unwrap_or(map);
+                    // Public servers (e.g. IGRAI18) ship maps like `$2000$.bsp`.
                     if name.is_empty()
-                        || !name
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-%".contains(&byte))
+                        || name.contains('/')
+                        || name.contains('\\')
+                        || name.contains("..")
+                        || !name.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || b"_-.%$".contains(&byte)
+                        })
                     {
                         return Err(format!("invalid LAN map name {name:?}").into());
                     }
@@ -469,11 +624,29 @@ impl Live {
                     self.stage = Stage::Resources;
                     println!("LAN server info received on {name}");
                 }
-                Event::ServerInfo => return Err("LAN map changed; reconnect to load it".into()),
+                Event::ServerInfo => {
+                    let map = player
+                        .client()
+                        .server
+                        .as_ref()
+                        .map(|server| server.map.clone())
+                        .unwrap_or_default();
+                    println!("LAN map changed to {map} — reconnecting…");
+                    self.needs_reconnect = true;
+                    return Err("mapchange".into());
+                }
                 Event::ResourceRequest(count) if self.stage == Stage::Resources => {
                     self.spawn_count = Some(count)
                 }
+                Event::ResourceLocation(url) => {
+                    let url = normalize_download_url(&url);
+                    println!("LAN FastDL {url}");
+                    self.download_url = Some(url);
+                }
                 Event::Resources if self.stage == Stage::Resources => {
+                    if self.download_url.is_none() {
+                        self.download_url = player.client().download_url.clone();
+                    }
                     self.begin_downloads(player)?;
                 }
                 Event::FileTransferFailed(name)
@@ -521,72 +694,72 @@ impl Live {
                     }
                 }
                 Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
+                Event::SetView(entity) => self.view_entity = Some(entity),
                 Event::UserMessage { name, data } if name == "WeaponList" => {
                     self.weapon_list(&data)
                 }
                 Event::UserMessage { name, data } => {
-                    if name == "ShowMenu" {
+                    // Automated LAN buy-check still auto-picks team/class.
+                    let mut auto_menu = false;
+                    if self.check_buy && name == "ShowMenu" {
                         match data.get(4..) {
                             Some(b"#Team_Select\0" | b"#Team_Select_Spect\0")
                                 if self.join == Join::Briefing =>
                             {
-                                self.command(if self.check_buy {
-                                    "jointeam 1"
-                                } else {
-                                    "jointeam 2"
-                                })?;
+                                self.command("jointeam 1")?;
                                 self.join = Join::TeamRequested;
-                                println!(
-                                    "LAN requested {}",
-                                    if self.check_buy { "Terrorist" } else { "CT" }
-                                );
+                                auto_menu = true;
+                                println!("LAN requested Terrorist");
                             }
                             Some(b"#CT_Select\0" | b"#Terrorist_Select\0")
                                 if self.join != Join::ClassRequested =>
                             {
                                 self.command("joinclass 1")?;
                                 self.join = Join::ClassRequested;
+                                auto_menu = true;
                                 println!("LAN requested class 1");
                             }
                             _ => {}
                         }
                     }
+                    self.hud.user_message(&name, &data, player.client());
+                    if auto_menu {
+                        self.hud.clear_menu();
+                    }
+                    if name == "CurWeapon"
+                        && let [1, id, ..] = data.as_slice()
+                        && let Some(weapon) = self.weapons.get(id)
+                    {
+                        self.hud
+                            .set_weapon_meta(*id, &weapon.name, weapon.ammo_type);
+                    }
                     if self.check_buy {
-                        match (name.as_str(), data.as_slice()) {
-                            ("Money", [a, b, c, d, ..]) => {
-                                self.money = u32::from_le_bytes([*a, *b, *c, *d])
-                            }
-                            ("StatusIcon", [status, rest @ ..])
-                                if rest.starts_with(b"buyzone\0") =>
+                        self.money = self.hud.money().max(0) as u32;
+                        self.buy_zone = self.hud.buy_zone();
+                        if self.buy_zone
+                            && self.purchase_sent
+                            && !self.purchase_retried
+                            && !self.bought_ak
+                        {
+                            self.quick_buy_ak()?;
+                            self.purchase_retried = true;
+                            println!(
+                                "LAN retried F3 purchase on buy-zone entry (money {})",
+                                self.money
+                            );
+                        }
+                        if name == "TextMsg" && self.purchase_sent {
+                            if let Some(text) = data.get(1..).and_then(|rest| {
+                                rest.split(|&byte| byte == 0).next()
+                            }) && text.starts_with(b"#")
                             {
-                                self.buy_zone = *status != 0;
-                                if self.buy_zone
-                                    && self.purchase_sent
-                                    && !self.purchase_retried
-                                    && !self.bought_ak
-                                {
-                                    self.quick_buy_ak()?;
-                                    self.purchase_retried = true;
-                                    println!(
-                                        "LAN retried F3 purchase on buy-zone entry (money {})",
-                                        self.money
-                                    );
-                                }
+                                println!(
+                                    "LAN server message: {}",
+                                    String::from_utf8_lossy(text)
+                                );
                             }
-                            ("TextMsg", [_, rest @ ..]) if self.purchase_sent => {
-                                if let Some(text) = rest.split(|&byte| byte == 0).next()
-                                    && text.starts_with(b"#")
-                                {
-                                    println!(
-                                        "LAN server message: {}",
-                                        String::from_utf8_lossy(text)
-                                    );
-                                }
-                            }
-                            _ => {}
                         }
                     }
-                    self.hud.user_message(&name, &data, player.client());
                 }
                 Event::ClientData => {
                     self.data_serial += 1;
@@ -642,44 +815,69 @@ impl Live {
     }
 
     fn begin_downloads(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
-        use protocol::client::ResourceKind;
         if self.map.is_none() {
-            self.download_queue.push_back(self.map_name.clone());
+            self.queue_download(self.map_name.clone());
         }
         for resource in &player.client().resources {
-            let name = match resource.kind {
-                ResourceKind::Sound => format!("sound/{}", resource.name),
-                ResourceKind::Model
-                | ResourceKind::Skin
-                | ResourceKind::Generic
-                | ResourceKind::EventScript
-                | ResourceKind::World => resource.name.clone(),
-                _ => continue,
+            if let Some(name) = resource_download_name(resource) {
+                self.queue_download(name);
+            }
+        }
+        // Consistency runs at spawn; make sure those files are fetched even when
+        // the resource kind would otherwise be skipped.
+        for &index in &player.client().consistency {
+            let Some(resource) = player.client().resources.get(index) else {
+                continue;
             };
-            if GameFiles::downloadable(&name)
-                && self.files.find(&name).is_none()
-                && !self
-                    .download_queue
-                    .iter()
-                    .any(|queued| queued.eq_ignore_ascii_case(&name))
-            {
-                self.download_queue.push_back(name);
+            if let Some(name) = resource_download_name(resource) {
+                self.queue_download(name);
             }
         }
         self.download_total = self.download_queue.len();
         self.next_download(player)
     }
 
+    fn queue_download(&mut self, name: String) {
+        if GameFiles::downloadable(&name)
+            && self.files.find(&name).is_none()
+            && !self
+                .download_queue
+                .iter()
+                .any(|queued| queued.eq_ignore_ascii_case(&name))
+        {
+            self.download_queue.push_back(name);
+        }
+    }
+
     fn next_download(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
-        if let Some(name) = self.download_queue.front() {
+        while let Some(name) = self.download_queue.front().cloned() {
+            if self.files.find(&name).is_some() {
+                self.download_queue.pop_front();
+                continue;
+            }
+            self.stage = Stage::Downloading;
+            self.download_progress = Instant::now();
+            if let Some(url) = self.download_url.clone() {
+                if let Some(bytes) = fastdl_fetch(&url, &name)? {
+                    self.download_queue.pop_front();
+                    self.files.save_download(&name, &bytes)?;
+                    println!("LAN FastDL downloaded {name} ({} bytes)", bytes.len());
+                    continue;
+                }
+                // FastDL 404: skip optional resources. Consistency will send an
+                // empty digest (stock MD5_Hash_File miss). Keep trying dlfile
+                // only for the BSP — without it we cannot spawn.
+                if !name.eq_ignore_ascii_case(&self.map_name) {
+                    self.download_queue.pop_front();
+                    continue;
+                }
+            }
             println!("LAN requesting download {name}");
             self.command(&format!("dlfile \"{name}\""))?;
-            self.download_progress = Instant::now();
-            self.stage = Stage::Downloading;
-        } else {
-            self.map = self.files.find(&self.map_name);
-            self.spawn(player)?;
+            return Ok(());
         }
+        self.map = self.files.find(&self.map_name);
+        self.spawn(player)?;
         Ok(())
     }
 
@@ -798,6 +996,124 @@ impl Live {
     }
 }
 
+fn resource_download_name(resource: &protocol::client::Resource) -> Option<String> {
+    use protocol::client::ResourceKind;
+    let name = match resource.kind {
+        ResourceKind::Sound => format!("sound/{}", resource.name),
+        ResourceKind::Model
+        | ResourceKind::Skin
+        | ResourceKind::Decal
+        | ResourceKind::Generic
+        | ResourceKind::EventScript
+        | ResourceKind::World => resource.name.clone(),
+        ResourceKind::Other(_) => {
+            // Still fetch unknown kinds when the name looks like a game file.
+            resource.name.clone()
+        }
+    };
+    // GoldSrc advertises `../valve/…`; downloads and FastDL need the gamedir-relative form.
+    // Paths with `..` also fail server-side IsSafeFileToDownload (extra dots from `..`).
+    let name = GameFiles::local_resource_path(&name).unwrap_or(name);
+    if !GameFiles::downloadable(&name) {
+        return None;
+    }
+    // Anti-cheat / host binaries are consistency-checked, never FastDL targets.
+    let extension = name.rsplit_once('.').map(|(_, extension)| extension)?;
+    if matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "dll" | "exe" | "so" | "dylib" | "bat" | "cmd" | "com" | "vbs"
+    ) {
+        return None;
+    }
+    Some(name)
+}
+
+fn normalize_download_url(url: &str) -> String {
+    let url = url.trim();
+    if url.ends_with('/') {
+        url.to_string()
+    } else {
+        format!("{url}/")
+    }
+}
+
+/// Encode a gamedir-relative path for FastDL (`$2000$.bsp` → `%242000%24.bsp`).
+fn fastdl_encode_path(path: &str) -> String {
+    path.split('/')
+        .map(|part| {
+            let mut out = String::with_capacity(part.len());
+            for byte in part.bytes() {
+                match byte {
+                    b'A'..=b'Z'
+                    | b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'-'
+                    | b'_'
+                    | b'.'
+                    | b'~' => out.push(byte as char),
+                    _ => out.push_str(&format!("%{byte:02X}")),
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Tries plain and `.bz2` FastDL URLs for a resource name.
+fn fastdl_fetch(base: &str, name: &str) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+    let relative = GameFiles::local_resource_path(name).unwrap_or_else(|| {
+        name.replace('\\', "/").trim_start_matches('/').to_string()
+    });
+    let mut candidates = vec![relative.clone()];
+    let original = name.replace('\\', "/");
+    if !original.eq_ignore_ascii_case(&relative) && !original.contains("..") {
+        candidates.push(original.trim_start_matches('/').to_string());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(30))
+        .user_agent("Valve/Steam HTTP Client 1.0 (10)")
+        .build();
+    let mut last_status = None;
+    for path in &candidates {
+        let encoded = fastdl_encode_path(path);
+        for compressed in [false, true] {
+            let url = if compressed {
+                format!("{base}{encoded}.bz2")
+            } else {
+                format!("{base}{encoded}")
+            };
+            match agent.get(&url).call() {
+                Ok(response) if (200..300).contains(&response.status()) => {
+                    let mut bytes = Vec::new();
+                    response.into_reader().read_to_end(&mut bytes)?;
+                    let bytes = if compressed {
+                        let mut decoded = Vec::new();
+                        bzip2::read::BzDecoder::new(std::io::Cursor::new(bytes))
+                            .read_to_end(&mut decoded)?;
+                        decoded
+                    } else {
+                        bytes
+                    };
+                    if !bytes.is_empty() {
+                        return Ok(Some(bytes));
+                    }
+                }
+                Ok(response) => last_status = Some(response.status()),
+                Err(ureq::Error::Status(code, _)) => last_status = Some(code),
+                Err(_) => {}
+            }
+        }
+    }
+    if let Some(status) = last_status {
+        println!("LAN FastDL miss {relative} (HTTP {status})");
+    } else {
+        println!("LAN FastDL miss {relative}");
+    }
+    Ok(None)
+}
+
 /// Reply using the installed game files and local model geometry.
 fn consistency_response(
     client: &Client,
@@ -805,15 +1121,10 @@ fn consistency_response(
     count: i32,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut writer = BitWriter::default();
+    let mut missing = 0usize;
     for &index in &client.consistency {
         let resource = &client.resources[index];
-        let name = resource.name.replace('\\', "/").to_ascii_lowercase();
-        if name
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains(':'))
-        {
-            return Err(format!("invalid consistency resource path {name:?}").into());
-        }
+        let name = resource.name.replace('\\', "/");
         let path = if resource.kind == ResourceKind::Sound {
             format!("sound/{name}")
         } else {
@@ -824,24 +1135,42 @@ fn consistency_response(
         if let Some(mut rule) = resource.reserved {
             Munge::Move.decode(&mut rule, count as u32);
             let bounds = match rule[0] {
-                3 if files.find(&path).is_none() => [[-1.0; 3]; 2],
-                1..=3 => crate::studio_models::read_model(files, &path)
-                    .map_err(|error| format!("consistency model {path}: {error}"))?
-                    .consistency_bounds(),
-                kind => return Err(format!("unknown consistency rule {kind} for {path}").into()),
+                3 if files.find(&path).is_none() => {
+                    missing += 1;
+                    [[-1.0; 3]; 2]
+                }
+                1..=3 => match crate::studio_models::read_model(files, &path) {
+                    Ok(model) => model.consistency_bounds(),
+                    Err(_) => {
+                        missing += 1;
+                        [[-1.0; 3]; 2]
+                    }
+                },
+                _ => {
+                    missing += 1;
+                    [[-1.0; 3]; 2]
+                }
             };
             for axis in bounds.into_iter().flatten() {
                 writer.bits(axis.to_bits(), 32);
             }
-        } else {
-            let path = files
-                .find(&path)
-                .ok_or_else(|| format!("consistency file {path} is missing locally"))?;
+        } else if let Some(path) = files.find(&path) {
             let digest = md5::compute(std::fs::read(path)?);
             for &byte in &digest.0[..4] {
                 writer.bits(u32::from(byte), 8);
             }
+        } else {
+            // Same as a failed MD5_Hash_File on the stock client: send a zero
+            // digest and let the server accept or kick (pfnInconsistentFile).
+            missing += 1;
+            writer.bits(0, 32);
         }
+    }
+    if missing > 0 {
+        println!(
+            "LAN consistency: {missing} of {} resources missing locally (empty digests)",
+            client.consistency.len()
+        );
     }
     writer.bits(0, 1);
     let mut payload = writer.into_bytes();
@@ -856,6 +1185,10 @@ impl Drop for Live {
     fn drop(&mut self) {
         if !matches!(self.stage, Stage::Challenge | Stage::Connect) {
             let _ = self.socket.send(&self.channel.encode(b"\x03drop\0"));
+        }
+        if self.steam_ticket {
+            crate::steam::terminate_connection(self.address);
+            self.steam_ticket = false;
         }
     }
 }
@@ -1018,5 +1351,13 @@ mod tests {
     ) -> Result<Vec<u8>, protocol::ProtocolError> {
         channel.queue(message)?;
         Ok(channel.encode(&[]))
+    }
+
+    #[test]
+    fn fastdl_encodes_dollar_map_names() {
+        assert_eq!(
+            fastdl_encode_path("maps/$2000$.bsp"),
+            "maps/%242000%24.bsp"
+        );
     }
 }

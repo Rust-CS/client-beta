@@ -34,6 +34,11 @@ impl GameFiles {
         GameFiles { dirs, downloads }
     }
 
+    /// The primary game directory (for example `…/cstrike`).
+    pub fn game_dir(&self) -> Option<&Path> {
+        self.dirs.first().map(PathBuf::as_path)
+    }
+
     pub fn installed(&self) -> Self {
         Self {
             dirs: self
@@ -97,14 +102,16 @@ impl GameFiles {
     pub fn save_download(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::{Error, Write};
 
-        if !Self::downloadable(name) {
+        let name = Self::local_resource_path(name)
+            .ok_or_else(|| Error::other("unsafe download path"))?;
+        if !Self::downloadable(&name) {
             return Err(Error::other("unsafe download path"));
         }
         let mut path = self
             .downloads
             .clone()
             .ok_or_else(|| Error::other("no downloads directory"))?;
-        let (parent, filename) = name.rsplit_once('/').unwrap_or(("", name));
+        let (parent, filename) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
         for component in
             std::iter::once("").chain(parent.split('/').filter(|part| !part.is_empty()))
         {
@@ -134,13 +141,16 @@ impl GameFiles {
     }
 
     pub fn downloadable(name: &str) -> bool {
+        let Some(name) = Self::local_resource_path(name) else {
+            return false;
+        };
         name.len() <= 255
             && name.split('/').all(|part| {
                 !part.is_empty()
                     && !part.starts_with('.')
                     && part
                         .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b" _-.%".contains(&byte))
+                        .all(|byte| byte.is_ascii_alphanumeric() || b" _-.%$".contains(&byte))
             })
             && name.rsplit_once('.').is_some_and(|(_, extension)| {
                 matches!(
@@ -161,21 +171,134 @@ impl GameFiles {
             })
     }
 
+    /// Turns a server resource name into a path relative to a game directory.
+    /// GoldSrc often advertises sibling dirs as `../valve/sprites/foo.spr`.
+    /// Anti-cheat lists use `../opengl32.dll` (file next to the gamedir).
+    pub fn local_resource_path(name: &str) -> Option<String> {
+        let name = name.replace('\\', "/").to_ascii_lowercase();
+        let mut parts = Vec::new();
+        for part in name.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        parts.push("..");
+                    }
+                }
+                part if part.starts_with('.') || part.contains(':') => return None,
+                part => {
+                    // Servers sometimes send `leet.mdl.` with a trailing dot.
+                    let part = part.trim_end_matches('.');
+                    if part.is_empty() {
+                        return None;
+                    }
+                    if !part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b" _-.%$".contains(&byte))
+                    {
+                        return None;
+                    }
+                    parts.push(part);
+                }
+            }
+        }
+        // `../valve/sprites/x.spr` → `sprites/x.spr` across game dirs.
+        // `../sprites/x.spr` → keep `sprites/x.spr` (content root, not a gamedir).
+        // `../opengl32.dll` → `opengl32.dll` (Half-Life install root).
+        while parts.first().is_some_and(|part| *part == "..") {
+            parts.remove(0);
+            if parts.is_empty() {
+                return None;
+            }
+            if is_content_root(parts[0]) || parts.len() == 1 {
+                break;
+            }
+            parts.remove(0); // sibling game directory name
+        }
+        if parts.is_empty() || parts.iter().any(|part| *part == "..") {
+            return None;
+        }
+        Some(parts.join("/"))
+    }
+
     /// Finds a file by a `/`-separated path relative to a game directory,
     /// ignoring ASCII case in every component: the game was made for Windows,
     /// and maps name files with whatever case the mapper typed.
+    /// Paths may use `../valve/...` to reach a sibling game directory.
     pub fn find(&self, relative: &str) -> Option<PathBuf> {
-        if relative
-            .split('/')
-            .any(|part| part.is_empty() || matches!(part, "." | ".."))
-            || relative.contains(['\\', ':'])
-        {
-            return None;
+        let normalized = relative.replace('\\', "/");
+        if let Some((gamedir, rest)) = parent_gamedir_path(&normalized) {
+            let root = self.dirs.first()?.parent()?;
+            let sibling = root.join(gamedir);
+            if sibling.is_dir()
+                && let Some(path) = find_ignoring_case(&sibling, rest)
+            {
+                return Some(path);
+            }
         }
-        self.dirs
+        let relative = Self::local_resource_path(&normalized)?;
+        if let Some(path) = self
+            .dirs
             .iter()
-            .find_map(|dir| find_ignoring_case(dir, relative))
+            .find_map(|dir| find_ignoring_case(dir, &relative))
+        {
+            return Some(path);
+        }
+        // `../opengl32.dll` lives next to `cstrike/`, not inside it.
+        if !relative.contains('/')
+            && let Some(root) = self.dirs.first().and_then(|dir| dir.parent())
+        {
+            return find_ignoring_case(root, &relative);
+        }
+        None
     }
+}
+
+/// True for first-level folders that live inside a gamedir (`sprites/`, …),
+/// as opposed to sibling gamedirs reached via `../valve/…`.
+fn is_content_root(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sprites"
+            | "models"
+            | "sound"
+            | "maps"
+            | "gfx"
+            | "resource"
+            | "logos"
+            | "media"
+            | "overviews"
+            | "scripts"
+            | "materials"
+            | "particles"
+            | "addons"
+            | "cfg"
+            | "cl_dlls"
+            | "dlls"
+            | "platform"
+            | "delta"
+            | "recon"
+            | "errorlogs"
+            | "save"
+            | "valvehost"
+    )
+}
+
+/// `../valve/sprites/foo.spr` → `("valve", "sprites/foo.spr")`.
+fn parent_gamedir_path(name: &str) -> Option<(&str, &str)> {
+    let trimmed = name.trim_start_matches('/');
+    let rest = trimmed.strip_prefix("../").or_else(|| trimmed.strip_prefix("..\\"))?;
+    let (gamedir, rest) = rest.split_once(['/', '\\'])?;
+    if gamedir.is_empty()
+        || gamedir == "."
+        || gamedir == ".."
+        || gamedir.starts_with('.')
+        || is_content_root(gamedir)
+        || rest.is_empty()
+    {
+        return None;
+    }
+    Some((gamedir, rest))
 }
 
 fn find_ignoring_case(dir: &Path, relative: &str) -> Option<PathBuf> {
@@ -230,5 +353,47 @@ mod tests {
 
         assert_eq!(found, Some(game.join("gfx/env/Desbk.tga")));
         assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn accepts_dollar_map_names() {
+        assert_eq!(
+            GameFiles::local_resource_path("maps/$2000$.bsp").as_deref(),
+            Some("maps/$2000$.bsp")
+        );
+        assert!(GameFiles::downloadable("maps/$2000$.bsp"));
+    }
+
+    #[test]
+    fn resolves_parent_valve_resource_paths() {
+        assert_eq!(
+            GameFiles::local_resource_path(r"..\valve\sprites\muzzieflash5.spr").as_deref(),
+            Some("sprites/muzzieflash5.spr")
+        );
+        assert_eq!(
+            GameFiles::local_resource_path("../sprites/gas_puff_01.spr").as_deref(),
+            Some("sprites/gas_puff_01.spr")
+        );
+        assert_eq!(
+            GameFiles::local_resource_path("../opengl32.dll").as_deref(),
+            Some("opengl32.dll")
+        );
+        assert_eq!(
+            GameFiles::local_resource_path("models/player/leet/leet.mdl.").as_deref(),
+            Some("models/player/leet/leet.mdl")
+        );
+        let root = std::env::temp_dir().join(format!("rustclient-valve-{}", std::process::id()));
+        let game = root.join("cstrike");
+        let valve = root.join("valve/sprites");
+        std::fs::create_dir_all(game.join("sprites")).unwrap();
+        std::fs::create_dir_all(&valve).unwrap();
+        std::fs::write(valve.join("muzzieflash5.spr"), b"spr").unwrap();
+        std::fs::write(game.join("sprites/gas_puff_01.spr"), b"gas").unwrap();
+        let files = GameFiles::for_game_dir(&game);
+        let found_valve = files.find("../valve/sprites/muzzieflash5.spr");
+        let found_sprites = files.find("../sprites/gas_puff_01.spr");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found_valve, Some(valve.join("muzzieflash5.spr")));
+        assert_eq!(found_sprites, Some(game.join("sprites/gas_puff_01.spr")));
     }
 }

@@ -1,8 +1,11 @@
 // Studio models: vertices bound rigidly to bones, lit per vertex the way
-// the engine's R_StudioLighting does, then the light gamma table.
+// the engine's R_StudioLighting does, then the light gamma table. Chrome
+// skins get view-dependent UVs the way R_StudioSetupChrome does.
 
 struct Frame {
     view_projection: mat4x4<f32>,
+    view_origin: vec4<f32>,
+    view_right: vec4<f32>,
 }
 
 struct Instance {
@@ -18,6 +21,7 @@ struct Instance {
 
 // Match studio::texture_flags.
 const FLAT_SHADE: u32 = 0x0001u;
+const CHROME: u32 = 0x0002u;
 const FULL_BRIGHT: u32 = 0x0004u;
 const MAX_ILLUMINATION: f32 = 255.0;
 const MASK_THRESHOLD: f32 = 0.5;
@@ -39,9 +43,50 @@ struct VertexOut {
     @location(1) color: vec3<f32>,
 }
 
+fn bone_at(bone: u32) -> u32 {
+    return (instance.bone_base.x + bone) * 3u;
+}
+
 fn bone_transform(bone: u32, point: vec4<f32>) -> vec3<f32> {
-    let at = (instance.bone_base.x + bone) * 3u;
+    let at = bone_at(bone);
     return vec3<f32>(dot(bones[at], point), dot(bones[at + 1u], point), dot(bones[at + 2u], point));
+}
+
+fn bone_origin(bone: u32) -> vec3<f32> {
+    let at = bone_at(bone);
+    return vec3<f32>(bones[at].w, bones[at + 1u].w, bones[at + 2u].w);
+}
+
+// Inverse-rotate a world vector into the bone's local space.
+fn bone_irotate(bone: u32, v: vec3<f32>) -> vec3<f32> {
+    let at = bone_at(bone);
+    return vec3<f32>(
+        bones[at].x * v.x + bones[at + 1u].x * v.y + bones[at + 2u].x * v.z,
+        bones[at].y * v.x + bones[at + 1u].y * v.y + bones[at + 2u].y * v.z,
+        bones[at].z * v.x + bones[at + 1u].z * v.y + bones[at + 2u].z * v.z,
+    );
+}
+
+fn chrome_texel(normal_bone: u32, normal: vec3<f32>) -> vec2<f32> {
+    var tmp = bone_origin(normal_bone) - frame.view_origin.xyz;
+    let length = max(length(tmp), 0.0001);
+    tmp = tmp / length;
+
+    var chromeup = cross(tmp, frame.view_right.xyz);
+    let up_length = max(length(chromeup), 0.0001);
+    chromeup = chromeup / up_length;
+
+    var chromeright = cross(chromeup, tmp);
+    let right_length = max(length(chromeright), 0.0001);
+    chromeright = chromeright / right_length;
+
+    let chromeup_bone = bone_irotate(normal_bone, chromeup);
+    let chromeright_bone = bone_irotate(normal_bone, chromeright);
+
+    return vec2<f32>(
+        (dot(normal, chromeright_bone) + 1.0) * 32.0,
+        (dot(normal, chromeup_bone) + 1.0) * 32.0,
+    );
 }
 
 fn illumination(normal: vec3<f32>, flags: u32) -> f32 {
@@ -84,7 +129,11 @@ fn vs_main(
 
     var out: VertexOut;
     out.position = frame.view_projection * vec4<f32>(world, 1.0);
-    out.texel = texel;
+    if (flags & CHROME) != 0u {
+        out.texel = chrome_texel(bone_of.y, normal);
+    } else {
+        out.texel = texel;
+    }
     out.color = instance.light_color.rgb * illumination(world_normal, flags);
     return out;
 }

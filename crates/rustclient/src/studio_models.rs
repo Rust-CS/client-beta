@@ -12,8 +12,10 @@ use studio::pose::{
 };
 
 use crate::c_parse::{atof, atoi, vector};
+use crate::dlights::{self, ActiveLight};
 use crate::game_files::GameFiles;
 use crate::light_styles::STYLE_COUNT;
+use crate::render_fx::{FxRandom, Render, RenderMode};
 use crate::world_light::{ModelLight, WorldLight};
 
 /// The model a hostage gets when the map names none.
@@ -66,6 +68,7 @@ pub struct ModelEntity {
     /// The gun in the player's hands: mirrored into the right hand, as
     /// `cl_righthand` does, and drawn in front of the world.
     pub view_model: bool,
+    pub render: Render,
 }
 
 /// One model to draw this frame.
@@ -78,6 +81,11 @@ pub struct StudioDraw {
     /// Drawn mirrored and in front of everything, see
     /// `ModelEntity::view_model`.
     pub view_model: bool,
+    pub mode: RenderMode,
+    /// Opacity 0..=1 from `CL_FxBlend`.
+    pub blend: f32,
+    /// RGB tint for `TransColor`; otherwise the light color.
+    pub tint: [f32; 3],
 }
 
 /// Where the attachments of a model are this frame. `draws` lists one
@@ -95,6 +103,7 @@ pub struct StudioScene {
     pub transient: Vec<ModelEntity>,
     /// Indices into `models` by path, `None` for a model that failed.
     loaded: HashMap<String, Option<usize>>,
+    random: FxRandom,
 }
 
 impl StudioScene {
@@ -116,6 +125,7 @@ impl StudioScene {
             entities: spawned,
             transient: Vec::new(),
             loaded: loader.loaded,
+            random: FxRandom::default(),
         }
     }
 
@@ -136,14 +146,55 @@ impl StudioScene {
     /// The models to draw this frame, and the attachment points of the
     /// server's entities among them.
     pub fn draws(
-        &self,
+        &mut self,
         seconds: f32,
         world: &WorldLight,
         styles: &[u32; STYLE_COUNT],
+        eye: Vec3,
+        forward: Vec3,
+        lights: &[ActiveLight],
     ) -> (Vec<StudioDraw>, Vec<Attachments>) {
-        let mut draws = Vec::with_capacity(self.entities.len());
+        let entity_count = self.entities.len();
+        let total = entity_count + self.transient.len();
+        let mut appearance = Vec::with_capacity(total);
+        for index in 0..total {
+            let random = self.random.next();
+            let entity = if index < entity_count {
+                &mut self.entities[index]
+            } else {
+                &mut self.transient[index - entity_count]
+            };
+            let number = entity.number.unwrap_or(index);
+            let blend_byte =
+                entity
+                    .render
+                    .blend(number, entity.origin, seconds, eye, forward, random);
+            let skip = entity.render.mode != RenderMode::Normal && blend_byte <= 0;
+            let blend = if entity.render.mode == RenderMode::Normal {
+                1.0
+            } else {
+                blend_byte as f32 / 255.0
+            };
+            let mode = entity.render.mode;
+            let tint = match mode {
+                RenderMode::TransColor => entity.render.color.map(|c| c as f32 / 255.0),
+                _ => [1.0, 1.0, 1.0],
+            };
+            appearance.push((skip, blend, mode, tint));
+        }
+
+        let mut draws = Vec::with_capacity(total);
         let mut attachments = Vec::new();
-        for entity in self.entities.iter().chain(&self.transient) {
+        for index in 0..total {
+            let (skip, blend, mode, tint) = appearance[index];
+            if skip {
+                continue;
+            }
+            let entity = if index < entity_count {
+                &self.entities[index]
+            } else {
+                &self.transient[index - entity_count]
+            };
             let model = &self.models[entity.model];
             let mut root = entity_matrix(entity.origin.to_array(), entity.angles.to_array());
             if entity.view_model {
@@ -171,7 +222,14 @@ impl StudioScene {
                     &root,
                 ),
             };
-            let light = world.model_light(entity.origin, styles);
+            let mut light = world.model_light(entity.origin, styles);
+            dlights::light_model(
+                &mut light.ambient,
+                &mut light.shade,
+                &mut light.color,
+                entity.origin,
+                lights,
+            );
             let mut points = attachment_points(model, &bones);
 
             if let Some(carried) = entity.carried {
@@ -196,6 +254,9 @@ impl StudioScene {
                     bones: carried_bones,
                     light,
                     view_model: entity.view_model,
+                    mode,
+                    blend,
+                    tint,
                 });
             }
             draws.push(StudioDraw {
@@ -205,6 +266,9 @@ impl StudioScene {
                 bones,
                 light,
                 view_model: entity.view_model,
+                mode,
+                blend,
+                tint,
             });
             attachments.push(Attachments {
                 number: entity.number,
@@ -218,8 +282,9 @@ impl StudioScene {
 impl StudioScene {
     /// Prints every placed model with its pose at the map's start and the
     /// light it gets.
-    pub fn dump(&self, world: &WorldLight, styles: &[u32; STYLE_COUNT]) {
-        for (draw, entity) in self.draws(0.0, world, styles).0.iter().zip(&self.entities) {
+    pub fn dump(&mut self, world: &WorldLight, styles: &[u32; STYLE_COUNT]) {
+        let draws = self.draws(0.0, world, styles, Vec3::ZERO, Vec3::X, &[]).0;
+        for (draw, entity) in draws.iter().zip(&self.entities) {
             let model = &self.models[draw.model];
             let sequence = model
                 .sequences
@@ -399,6 +464,7 @@ fn spawn_one(
         transition: None,
         number: None,
         view_model: false,
+        render: Render::from_entity(entity),
     })
 }
 

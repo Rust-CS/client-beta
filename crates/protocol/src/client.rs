@@ -184,6 +184,8 @@ pub struct Sound {
 pub enum Event {
     ServerInfo,
     FileTransferFailed(String),
+    /// FastDL base URL from `svc_resourcelocation` (`sv_downloadurl`).
+    ResourceLocation(String),
     Disconnect(String),
     Time(f32),
     SetView(u16),
@@ -266,6 +268,8 @@ pub struct Client {
     pub server: Option<ServerInfo>,
     pub resources: Vec<Resource>,
     pub consistency: Vec<usize>,
+    /// HTTP FastDL base from `svc_resourcelocation`, when the server sets one.
+    pub download_url: Option<String>,
     pub move_vars: MoveVars,
     /// The last server time, which time windows in deltas count back from.
     pub time: f32,
@@ -294,6 +298,7 @@ impl Default for Client {
             server: None,
             resources: Vec::new(),
             consistency: Vec::new(),
+            download_url: None,
             move_vars: MoveVars::default(),
             time: 0.0,
             user_info: HashMap::new(),
@@ -577,7 +582,11 @@ impl Client {
             }),
             svc::FILE_TRANSFER_FAILED => events.push(Event::FileTransferFailed(reader.string()?)),
             svc::RESOURCE_LOCATION => {
-                let _text = reader.string()?;
+                let url = reader.string()?;
+                if !url.is_empty() {
+                    self.download_url = Some(url.clone());
+                    events.push(Event::ResourceLocation(url));
+                }
             }
             svc::HLTV => match reader.u8()? {
                 HLTV_ACTIVE => self.spectator = true,
