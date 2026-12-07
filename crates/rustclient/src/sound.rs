@@ -15,6 +15,8 @@ use crate::game_files::GameFiles;
 
 /// The rate the mix runs at; the game's sounds are 11025 or 22050 Hz.
 const OUTPUT_RATE: u32 = 22050;
+/// How far the mix may run ahead of the clock.
+const AHEAD: std::time::Duration = std::time::Duration::from_millis(50);
 /// Frames mixed at a time.
 const CHUNK: usize = 256;
 /// `sound_nominal_clip_dist`: the distance at which an attenuation of 1
@@ -227,7 +229,17 @@ fn spawn_output() -> Option<Child> {
 fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
     let mut mix = vec![0.0f32; CHUNK * 2];
     let mut bytes = vec![0u8; CHUNK * 4];
+    // The pipe holds far more than a player should wait for, so the mix
+    // is kept only `AHEAD` of the clock instead of filling it: a sound
+    // then starts within that time of the shot that caused it.
+    let start = std::time::Instant::now();
+    let mut mixed = 0u64;
     loop {
+        let due = std::time::Duration::from_secs_f64(mixed as f64 / f64::from(OUTPUT_RATE));
+        if let Some(wait) = due.checked_sub(start.elapsed() + AHEAD) {
+            std::thread::sleep(wait);
+        }
+        mixed += CHUNK as u64;
         mix.fill(0.0);
         if let Ok(mut shared) = shared.lock() {
             let (listener, right) = (shared.listener, shared.right);
