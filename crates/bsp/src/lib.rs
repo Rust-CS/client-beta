@@ -195,6 +195,17 @@ pub struct Node {
 
 const NODE_SIZE: usize = 24;
 
+/// A split of a clipping hull: each child is a clip node, or when
+/// negative the contents on that side, one of [`contents`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipNode {
+    pub plane: u32,
+    /// The front side, then the back side.
+    pub children: [i32; 2],
+}
+
+const CLIP_NODE_SIZE: usize = 8;
+
 /// What fills a leaf: empty space, solid, water, sky and so on.
 pub mod contents {
     pub const EMPTY: i32 = -1;
@@ -420,6 +431,27 @@ impl<'a> Bsp<'a> {
                     first_face: read_u16(r, 20),
                     face_count: read_u16(r, 22),
                 }
+            })
+            .collect())
+    }
+
+    /// The clipping trees of hulls 1 to 3, which collide boxes the size
+    /// of players and monsters; a model's trees start at its
+    /// `head_nodes[1..]`.
+    pub fn clip_nodes(&self) -> Result<Vec<ClipNode>, BspError> {
+        let records = records(
+            self.lump(LumpKind::ClipNodes),
+            CLIP_NODE_SIZE,
+            LumpKind::ClipNodes,
+        )?;
+
+        Ok(records
+            .map(|r| ClipNode {
+                plane: read_u32(r, 0),
+                children: [
+                    i32::from(read_u16(r, 4) as i16),
+                    i32::from(read_u16(r, 6) as i16),
+                ],
             })
             .collect())
     }

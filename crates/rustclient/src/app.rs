@@ -18,12 +18,14 @@ use crate::gamma::GammaTables;
 use crate::light_styles::LightStyles;
 use crate::lightmaps::LightmapAtlas;
 use crate::mesh::Mesh;
+use crate::player_move::{MoveInput, MoveVars, Player, Solids};
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
 use crate::sky::SkyBox;
 use crate::sprites::{SpriteScene, View};
 use crate::studio_models::StudioScene;
 use crate::textures::Image;
 use crate::world_light::WorldLight;
+use crate::world_trace::WorldTrace;
 
 /// Degrees per mouse count: the stock `m_yaw`/`m_pitch` of 0.022 times a
 /// `sensitivity` of 3.
@@ -49,11 +51,27 @@ pub struct MapState {
     pub studio: StudioScene,
     pub sprites: SpriteScene,
     pub world_light: WorldLight,
+    pub world_trace: WorldTrace,
     /// The demo playing, which places the entities and the camera.
     pub demo: Option<DemoPlayer>,
 }
 
 impl MapState {
+    /// The world and the solid brush entities, for movement.
+    pub fn solids(&self) -> Solids<'_> {
+        Solids {
+            world: &self.world_trace,
+            brushes: self
+                .entities
+                .list
+                .iter()
+                // Traces do not turn models, so turned ones are left out.
+                .filter(|entity| entity.solid && !entity.hidden && entity.angles == Vec3::ZERO)
+                .map(|entity| (entity.model, entity.origin))
+                .collect(),
+        }
+    }
+
     /// Moves time on to `seconds` since the map started. A demo playing
     /// reads its messages up to then and takes over the camera. Returns
     /// the time to draw at: a demo's entities animate on the server clock.
@@ -69,6 +87,7 @@ impl MapState {
         let time = demo.client_time(seconds);
         demo.place_entities(
             time,
+            &self.world_trace,
             &mut self.entities,
             &mut self.studio,
             &mut self.sprites,
@@ -196,6 +215,11 @@ pub struct App {
     start_seconds: f32,
     fps_window_start: Instant,
     fps_frames: u32,
+    /// The player walking the map; none while a demo plays.
+    player: Option<Player>,
+    /// Flies through walls instead of walking.
+    noclip: bool,
+    move_vars: MoveVars,
 }
 
 impl App {
@@ -208,6 +232,10 @@ impl App {
         vsync: bool,
     ) -> Self {
         let now = Instant::now();
+        let player = map.demo.is_none().then(|| {
+            let feet = camera.origin - Vec3::Z * (crate::player_move::VIEW_HEIGHT + 36.0);
+            Player::standing_at(feet)
+        });
 
         App {
             title,
@@ -224,6 +252,9 @@ impl App {
             start_seconds,
             fps_window_start: now,
             fps_frames: 0,
+            player,
+            noclip: false,
+            move_vars: MoveVars::default(),
         }
     }
 
@@ -247,6 +278,42 @@ impl App {
 
         window.set_cursor_visible(!captured);
         self.mouse_captured = captured;
+    }
+
+    /// Walks the player with the keys held, or flies in noclip.
+    fn move_player(&mut self, seconds: f32) {
+        let held = |key| self.held_keys.contains(&key);
+        let axis = |positive, negative| {
+            f32::from(u8::from(held(positive))) - f32::from(u8::from(held(negative)))
+        };
+        let input = MoveInput {
+            forward: axis(KeyCode::KeyW, KeyCode::KeyS),
+            side: axis(KeyCode::KeyD, KeyCode::KeyA),
+            jump: held(KeyCode::Space),
+            duck: held(KeyCode::ControlLeft),
+            walk: held(KeyCode::ShiftLeft),
+        };
+        match &mut self.player {
+            Some(player) if !self.noclip => {
+                let solids = self.map.solids();
+                player.advance(&solids, &self.move_vars, self.camera.yaw, input, seconds);
+                self.camera.origin = player.eyes();
+            }
+            _ => self.fly(seconds),
+        }
+    }
+
+    fn toggle_noclip(&mut self) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        self.noclip = !self.noclip;
+        if !self.noclip {
+            let feet = self.camera.origin - Vec3::Z * (player.view_height + 36.0);
+            let max_speed = player.max_speed;
+            *player = Player::standing_at(feet);
+            player.max_speed = max_speed;
+        }
     }
 
     fn fly(&mut self, seconds: f32) {
@@ -294,6 +361,9 @@ impl App {
             ElementState::Pressed => {
                 if code == KeyCode::Escape {
                     self.set_mouse_captured(false);
+                }
+                if code == KeyCode::KeyV && !event.repeat {
+                    self.toggle_noclip();
                 }
                 self.held_keys.insert(code);
             }
@@ -372,7 +442,7 @@ impl ApplicationHandler for App {
                 let seconds = (now - self.last_frame).as_secs_f32();
                 self.last_frame = now;
 
-                self.fly(seconds);
+                self.move_player(seconds);
 
                 if let Some(renderer) = &mut self.renderer {
                     let map_seconds = self.start_seconds + (now - self.map_start).as_secs_f32();

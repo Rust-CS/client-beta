@@ -1,14 +1,29 @@
-//! Point traces through the world, as the player movement code traces a
-//! point-sized hull: bullets and bouncing temp entities move along them.
-//! The world model's drawing tree serves as hull 0, the one for points.
+//! Traces through the world as the player movement code makes them. A
+//! hull is the world grown by the size of a box, so a box moves through
+//! it as a point: hull 0 is for points and is the drawing tree, hulls 1
+//! to 3 are the compiled clipping trees for standing players, large
+//! monsters and ducked players.
 
-use bsp::{Bsp, BspError, Child, LIGHTMAP_SCALE, LightmapExtents, Node, Outlines, Plane, TexInfo};
+use bsp::{
+    Bsp, BspError, Child, ClipNode, LIGHTMAP_SCALE, LightmapExtents, Node, Outlines, Plane, TexInfo,
+};
 use glam::Vec3;
 
 /// How far a trace stops short of the plane it hits.
 const DIST_EPSILON: f32 = 0.03125;
 /// How far back a trace steps when its end lands inside solid.
 const BACK_OFF_STEP: f32 = 0.1;
+
+/// The hulls of a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hull {
+    Point = 0,
+    Standing = 1,
+    /// Large monsters; players never use it.
+    #[allow(dead_code)]
+    Large = 2,
+    Ducked = 3,
+}
 
 /// Where a trace ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,6 +43,16 @@ impl Trace {
     pub fn hit(&self) -> bool {
         self.fraction < 1.0
     }
+
+    fn open(end: Vec3) -> Self {
+        Trace {
+            fraction: 1.0,
+            end,
+            normal: Vec3::ZERO,
+            start_solid: false,
+            all_solid: true,
+        }
+    }
 }
 
 struct TracedFace {
@@ -38,11 +63,15 @@ struct TracedFace {
 }
 
 pub struct WorldTrace {
+    /// The drawing tree, which texture lookups walk.
     nodes: Vec<Node>,
-    /// Leaf contents, see `bsp::contents`.
-    leaves: Vec<i32>,
     planes: Vec<Plane>,
-    root: Child,
+    /// Hull 0 as clip nodes, then the clip nodes of the map: one array,
+    /// so every hull walks the same way.
+    clip_nodes: Vec<ClipNode>,
+    /// Where each model's four hulls start in `clip_nodes`, or the
+    /// contents of a hull that is a single leaf.
+    heads: Vec<[i32; 4]>,
     /// Indexed by BSP face; `None` for faces outside the world model.
     faces: Vec<Option<TracedFace>>,
 }
@@ -56,13 +85,62 @@ impl WorldTrace {
         let textures = map.textures()?;
         let face_count = map.faces()?.len();
         let world = Outlines::world(map)?;
-        let root = match map.models()?.first().map(|model| model.head_nodes[0]) {
-            Some(head) => match usize::try_from(head) {
-                Ok(node) => Child::Node(node),
-                Err(_) => Child::Leaf((-1 - head) as usize),
-            },
-            None => return Err(BspError::BadModel(0)),
-        };
+        let models = map.models()?;
+        let bad = BspError::BadLumpSize(bsp::LumpKind::Nodes);
+
+        // `Mod_MakeHull0`: the drawing tree with leaves turned into their
+        // contents. The map's clip nodes follow it.
+        let leaf_contents = |leaf: usize| leaves.get(leaf).copied().ok_or(bad.clone());
+        let mut clip_nodes = Vec::with_capacity(nodes.len());
+        for node in &nodes {
+            let mut children = [0; 2];
+            for (slot, child) in children.iter_mut().zip(node.children) {
+                *slot = match child {
+                    Child::Node(index) => i32::try_from(index).map_err(|_| bad.clone())?,
+                    Child::Leaf(leaf) => leaf_contents(leaf)?,
+                };
+            }
+            clip_nodes.push(ClipNode {
+                plane: node.plane,
+                children,
+            });
+        }
+        let clip_base = clip_nodes.len() as i32;
+        for node in map.clip_nodes()? {
+            let children = node
+                .children
+                .map(|child| if child >= 0 { child + clip_base } else { child });
+            clip_nodes.push(ClipNode {
+                plane: node.plane,
+                children,
+            });
+        }
+
+        let mut heads = Vec::with_capacity(models.len());
+        for model in &models {
+            let [head0, head1, head2, head3] = model.head_nodes;
+            let hull0 = if head0 >= 0 {
+                head0
+            } else {
+                leaf_contents((-1 - head0) as usize)?
+            };
+            let clip = |head: i32| if head >= 0 { head + clip_base } else { head };
+            heads.push([hull0, clip(head1), clip(head2), clip(head3)]);
+        }
+        if heads.is_empty() {
+            return Err(BspError::BadModel(0));
+        }
+
+        // Walking the trees indexes freely, so trees pointing outside
+        // themselves are refused here.
+        let node_ok = |child: i32| child < 0 || (child as usize) < clip_nodes.len();
+        let planes_ok = clip_nodes.iter().all(|node| {
+            (node.plane as usize) < planes.len()
+                && node.children.iter().all(|&child| node_ok(child))
+        });
+        if !planes_ok || !heads.iter().flatten().all(|&head| node_ok(head)) {
+            return Err(bad);
+        }
 
         let mut faces: Vec<Option<TracedFace>> = (0..face_count).map(|_| None).collect();
         for span in &world.faces {
@@ -79,103 +157,108 @@ impl WorldTrace {
                 texture,
             });
         }
-
-        // Walking the tree indexes freely, so a tree pointing outside
-        // itself is refused here.
-        let bad = BspError::BadLumpSize(bsp::LumpKind::Nodes);
-        let child_ok = |child: Child| match child {
-            Child::Node(node) => node < nodes.len(),
-            Child::Leaf(leaf) => leaf < leaves.len(),
-        };
-        if !child_ok(root) {
-            return Err(bad);
-        }
         for node in &nodes {
             let faces_end = usize::from(node.first_face) + usize::from(node.face_count);
-            if node.plane as usize >= planes.len()
-                || !node.children.iter().all(|&child| child_ok(child))
-                || faces_end > faces.len()
-            {
-                return Err(bad);
+            let children_ok = node.children.iter().all(|&child| match child {
+                Child::Node(index) => index < nodes.len(),
+                Child::Leaf(leaf) => leaf < leaves.len(),
+            });
+            if faces_end > faces.len() || !children_ok {
+                return Err(BspError::BadLumpSize(bsp::LumpKind::Nodes));
             }
         }
 
         Ok(WorldTrace {
             nodes,
-            leaves,
             planes,
-            root,
+            clip_nodes,
+            heads,
             faces,
         })
     }
 
     /// What fills the world at `point`, one of `bsp::contents`.
     pub fn point_contents(&self, point: Vec3) -> i32 {
-        self.contents_from(self.root, point)
+        self.hull_contents(self.heads[0][0], point)
     }
 
-    fn contents_from(&self, mut child: Child, point: Vec3) -> i32 {
-        loop {
-            match child {
-                Child::Leaf(leaf) => return self.leaves[leaf],
-                Child::Node(index) => {
-                    let node = &self.nodes[index];
-                    let side = usize::from(self.distance(node, point) < 0.0);
-                    child = node.children[side];
-                }
-            }
+    fn hull_contents(&self, mut node: i32, point: Vec3) -> i32 {
+        while node >= 0 {
+            let clip = &self.clip_nodes[node as usize];
+            let side = usize::from(self.distance(clip.plane, point) < 0.0);
+            node = clip.children[side];
         }
+        node
     }
 
     /// Moves a point from `start` towards `end` until it would enter solid.
     pub fn trace(&self, start: Vec3, end: Vec3) -> Trace {
-        let mut trace = Trace {
-            fraction: 1.0,
-            end,
-            normal: Vec3::ZERO,
-            start_solid: false,
-            all_solid: true,
+        self.trace_hull(Hull::Point, start, end)
+    }
+
+    /// Moves a box of `hull`'s size, by its center, through the world.
+    pub fn trace_hull(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
+        self.trace_model(0, hull, Vec3::ZERO, start, end)
+    }
+
+    /// The same through brush model `model` placed at `origin`, unturned.
+    pub fn trace_model(
+        &self,
+        model: usize,
+        hull: Hull,
+        origin: Vec3,
+        start: Vec3,
+        end: Vec3,
+    ) -> Trace {
+        let Some(heads) = self.heads.get(model) else {
+            return Trace {
+                all_solid: false,
+                ..Trace::open(end)
+            };
         };
-        self.hull_check(self.root, 0.0, 1.0, start, end, &mut trace);
+        let head = heads[hull as usize];
+        let (local_start, local_end) = (start - origin, end - origin);
+        let mut trace = Trace::open(end);
+        self.hull_check(head, head, 0.0, 1.0, local_start, local_end, &mut trace);
         if trace.all_solid {
             trace.start_solid = true;
         }
         if trace.fraction == 1.0 {
             trace.end = end;
-        } else if !trace.start_solid {
+        } else {
             trace.end = start.lerp(end, trace.fraction);
         }
         trace
     }
 
     /// `PM_RecursiveHullCheck`: false once the trace has stopped.
+    #[allow(clippy::too_many_arguments)]
     fn hull_check(
         &self,
-        child: Child,
+        head: i32,
+        node: i32,
         start_fraction: f32,
         end_fraction: f32,
         start: Vec3,
         end: Vec3,
         trace: &mut Trace,
     ) -> bool {
-        let index = match child {
-            Child::Leaf(leaf) => {
-                if self.leaves[leaf] == bsp::contents::SOLID {
-                    trace.start_solid = true;
-                } else {
-                    trace.all_solid = false;
-                }
-                return true;
+        if node < 0 {
+            if node == bsp::contents::SOLID {
+                trace.start_solid = true;
+            } else {
+                trace.all_solid = false;
             }
-            Child::Node(index) => index,
-        };
+            return true;
+        }
 
-        let node = &self.nodes[index];
-        let front = self.distance(node, start);
-        let back = self.distance(node, end);
+        let clip = &self.clip_nodes[node as usize];
+        let front = self.distance(clip.plane, start);
+        let back = self.distance(clip.plane, end);
         if front >= 0.0 && back >= 0.0 {
             return self.hull_check(
-                node.children[0],
+                head,
+                clip.children[0],
                 start_fraction,
                 end_fraction,
                 start,
@@ -185,7 +268,8 @@ impl WorldTrace {
         }
         if front < 0.0 && back < 0.0 {
             return self.hull_check(
-                node.children[1],
+                head,
+                clip.children[1],
                 start_fraction,
                 end_fraction,
                 start,
@@ -195,7 +279,7 @@ impl WorldTrace {
         }
 
         // Stop a little short of the plane, on the near side.
-        let fraction = if front < 0.0 {
+        let mut fraction = if front < 0.0 {
             (front + DIST_EPSILON) / (front - back)
         } else {
             (front - DIST_EPSILON) / (front - back)
@@ -206,7 +290,8 @@ impl WorldTrace {
         let side = usize::from(front < 0.0);
 
         if !self.hull_check(
-            node.children[side],
+            head,
+            clip.children[side],
             start_fraction,
             mid_fraction,
             start,
@@ -215,9 +300,10 @@ impl WorldTrace {
         ) {
             return false;
         }
-        if self.contents_from(node.children[1 - side], mid) != bsp::contents::SOLID {
+        if self.hull_contents(clip.children[1 - side], mid) != bsp::contents::SOLID {
             return self.hull_check(
-                node.children[1 - side],
+                head,
+                clip.children[1 - side],
                 mid_fraction,
                 end_fraction,
                 mid,
@@ -229,31 +315,32 @@ impl WorldTrace {
             return false;
         }
 
-        let normal = Vec3::from_array(self.planes[node.plane as usize].normal);
+        let normal = Vec3::from_array(self.planes[clip.plane as usize].normal);
         trace.normal = if side == 0 { normal } else { -normal };
 
         // Float error can leave the stopping point inside solid; step back
         // until it is out.
-        let mut fraction = fraction;
-        while self.point_contents(mid) == bsp::contents::SOLID {
+        while self.hull_contents(head, mid) == bsp::contents::SOLID {
             fraction -= BACK_OFF_STEP;
             if fraction < 0.0 {
                 trace.fraction = mid_fraction;
-                trace.end = mid;
                 return false;
             }
             mid_fraction = start_fraction + (end_fraction - start_fraction) * fraction;
             mid = start + (end - start) * fraction;
         }
         trace.fraction = mid_fraction;
-        trace.end = mid;
         false
     }
 
     /// `PM_TraceTexture`: the texture of the first face the segment
     /// crosses, in lower case.
     pub fn texture(&self, start: Vec3, end: Vec3) -> Option<&str> {
-        self.surface_at(self.root, start, end)
+        let root = match self.heads[0][0] {
+            head if head >= 0 => Child::Node(head as usize),
+            _ => return None,
+        };
+        self.surface_at(root, start, end)
             .and_then(|face| self.faces[face].as_ref())
             .map(|face| face.texture.as_str())
     }
@@ -263,8 +350,8 @@ impl WorldTrace {
             return None;
         };
         let node = &self.nodes[index];
-        let front = self.distance(node, start);
-        let back = self.distance(node, end);
+        let front = self.distance(node.plane, start);
+        let back = self.distance(node.plane, end);
         let side = usize::from(front < 0.0);
         if (back < 0.0) == (front < 0.0) {
             return self.surface_at(node.children[side], start, end);
@@ -283,8 +370,8 @@ impl WorldTrace {
         hit.or_else(|| self.surface_at(node.children[1 - side], mid, end))
     }
 
-    fn distance(&self, node: &Node, point: Vec3) -> f32 {
-        let plane = &self.planes[node.plane as usize];
+    fn distance(&self, plane: u32, point: Vec3) -> f32 {
+        let plane = &self.planes[plane as usize];
         point.dot(Vec3::from_array(plane.normal)) - plane.distance
     }
 }
@@ -303,11 +390,13 @@ fn face_contains(face: &TracedFace, point: Vec3) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    /// A floor: solid below z = 0, empty above.
-    fn floor() -> WorldTrace {
+    /// A floor at z = 0: each hull's plane sits where the center of its
+    /// box rests on it.
+    pub fn floor() -> WorldTrace {
+        let heights = [0.0, 36.0, 32.0, 18.0];
         WorldTrace {
             nodes: vec![Node {
                 plane: 0,
@@ -315,13 +404,21 @@ mod tests {
                 first_face: 0,
                 face_count: 0,
             }],
-            leaves: vec![bsp::contents::EMPTY, bsp::contents::SOLID],
-            planes: vec![Plane {
-                normal: [0.0, 0.0, 1.0],
-                distance: 0.0,
-                kind: 2,
-            }],
-            root: Child::Node(0),
+            planes: heights
+                .iter()
+                .map(|&distance| Plane {
+                    normal: [0.0, 0.0, 1.0],
+                    distance,
+                    kind: 2,
+                })
+                .collect(),
+            clip_nodes: (0..4)
+                .map(|plane| ClipNode {
+                    plane,
+                    children: [bsp::contents::EMPTY, bsp::contents::SOLID],
+                })
+                .collect(),
+            heads: vec![[0, 1, 2, 3]],
             faces: Vec::new(),
         }
     }
@@ -354,5 +451,18 @@ mod tests {
             world.point_contents(Vec3::new(0.0, 0.0, -1.0)),
             bsp::contents::SOLID
         );
+    }
+
+    #[test]
+    fn models_trace_where_they_are_placed() {
+        let world = floor();
+        let trace = world.trace_model(
+            0,
+            Hull::Standing,
+            Vec3::new(0.0, 0.0, 100.0),
+            Vec3::new(0.0, 0.0, 150.0),
+            Vec3::new(0.0, 0.0, 50.0),
+        );
+        assert!((trace.end.z - (136.0 + DIST_EPSILON)).abs() < 1e-3);
     }
 }

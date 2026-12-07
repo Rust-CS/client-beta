@@ -40,6 +40,8 @@ pub struct BrushEntity {
     pub frame: f32,
     /// Left out of the frame: a server did not send it this packet.
     pub hidden: bool,
+    /// Players collide with it.
+    pub solid: bool,
 }
 
 impl BrushEntity {
@@ -120,6 +122,7 @@ impl BrushEntities {
                 wave_height: 0.0,
                 frame: 0.0,
                 hidden: true,
+                solid: false,
             })
             .collect();
 
@@ -376,6 +379,8 @@ fn spawn_one(
             atof(key("frame"))
         },
         hidden: false,
+        // Illusions only show, and water is a volume to swim in.
+        solid: !matches!(class_name, "func_illusionary" | "func_water"),
     })
 }
 

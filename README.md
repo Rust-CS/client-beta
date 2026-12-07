@@ -22,6 +22,7 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [ ] Chrome skins, model render modes and effects
 - [x] Alternate texture frames (`+a`..`+j`) on entities whose `frame` is set, random tiling of `-0`..`-9` textures by face position
 - [ ] Dynamic lights, entity motion (needs a server or demo)
+- [x] Player movement as `pm_shared` does it: the clipping hulls of the world and solid brush entities, gravity, friction, ground and air acceleration, sliding, steps, jumping and ducking
 - [x] Demo files (`.dem`): segments and every frame kind
 - [x] Protocol 48 server messages: all `svc_*` commands, delta descriptions, baselines, packet entities with deltas, client data, events, resources, temp entities and user messages
 - [x] Demo playback (`--demo` by file extension): the recorded view, brush entities, models and sprites placed from packet entities, the watched player hidden in first-person spectating
@@ -37,7 +38,7 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 
     cargo run --release -- [--novsync] [--dump-models] [--check [--shot frame.ppm]] [--view "x y z pitch yaw"] [--at <seconds>] ~/.steam/steam/steamapps/common/Half-Life/cstrike/maps/de_dust2.bsp
 
-Click the window to capture the mouse, Esc releases it. W/A/S/D fly, Space goes up, Ctrl goes down, Shift flies three times faster.
+Click the window to capture the mouse, Esc releases it. On a map you walk as a Counter-Strike player: W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
 
 `--check` renders 120 frames into a texture without opening a window and quits; a wgpu validation error aborts it. `--shot` saves its last frame as a PPM image, and `--view` puts the camera somewhere other than the spawn point. `--dump-models` prints the placed studio models and quits. Given a `.dem` file instead of a map, it plays the demo on its map, found in the game directory the demo lies in; `--at` starts the map or the demo that many seconds in.
 

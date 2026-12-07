@@ -13,6 +13,7 @@ mod light_styles;
 mod lightmaps;
 mod mesh;
 mod player_animation;
+mod player_move;
 mod render_fx;
 mod renderer;
 mod rgba_texture;
@@ -203,13 +204,7 @@ fn run_map(
     let mut sprites = SpriteScene::spawn(spawned_entities, &files);
     let mut demo = demo;
     if let Some(demo) = &mut demo {
-        demo.load_models(
-            &files,
-            WorldTrace::build(&map)?,
-            &entities,
-            &mut studio,
-            &mut sprites,
-        );
+        demo.load_models(&files, &entities, &mut studio, &mut sprites);
     }
     println!(
         "sprites: {} entities, {} models",
@@ -256,6 +251,7 @@ fn run_map(
         studio,
         sprites,
         world_light,
+        world_trace: WorldTrace::build(&map)?,
         demo,
     };
     if options.check {

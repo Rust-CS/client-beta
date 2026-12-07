@@ -90,8 +90,6 @@ pub struct DemoPlayer {
     /// Where each entity of the last packet was placed, which beams
     /// start and end at.
     origins: HashMap<usize, Vec3>,
-    /// The world events trace through, once the map is loaded.
-    world: Option<WorldTrace>,
     /// Event scripts by event index, such as `events/ak47.sc`.
     event_scripts: HashMap<u16, String>,
     /// Events received and not yet played.
@@ -173,7 +171,6 @@ impl DemoPlayer {
                 beams: Beams::default(),
                 palette: read_palette(None),
                 origins: HashMap::new(),
-                world: None,
                 event_scripts: HashMap::new(),
                 events: Vec::new(),
                 temp_models: TempModels::default(),
@@ -198,12 +195,10 @@ impl DemoPlayer {
     pub fn load_models(
         &mut self,
         files: &GameFiles,
-        world: WorldTrace,
         brushes: &BrushEntities,
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
     ) {
-        self.world = Some(world);
         for (slot, shell) in self.shells.iter_mut().zip(ShellModel::ALL) {
             *slot = studio.load(files, shell.path());
         }
@@ -435,6 +430,7 @@ impl DemoPlayer {
     pub fn place_entities(
         &mut self,
         time: f32,
+        world: &WorldTrace,
         brushes: &mut BrushEntities,
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
@@ -595,15 +591,13 @@ impl DemoPlayer {
         }
         self.temp_entities.place(time, sprites);
 
-        self.play_events(time, local_player, watched, sprites);
+        self.play_events(time, world, local_player, watched, sprites);
         self.impacts.place(time, sprites);
-        if let Some(world) = &self.world {
-            let gravity = match self.client.move_vars.gravity {
-                0.0 => DEFAULT_GRAVITY,
-                value => value,
-            };
-            self.temp_models.step(time, gravity, world);
-        }
+        let gravity = match self.client.move_vars.gravity {
+            0.0 => DEFAULT_GRAVITY,
+            value => value,
+        };
+        self.temp_models.step(time, gravity, world);
         self.temp_models.place(studio);
     }
 
@@ -672,14 +666,11 @@ impl DemoPlayer {
     fn play_events(
         &mut self,
         time: f32,
+        world: &WorldTrace,
         local_player: Option<usize>,
         watched: Option<usize>,
         sprites: &SpriteScene,
     ) {
-        let Some(world) = &self.world else {
-            self.events.clear();
-            return;
-        };
         let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.events)
             .into_iter()
             .partition(|event| event.fire_time <= time);
