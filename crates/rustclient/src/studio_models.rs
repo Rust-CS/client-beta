@@ -80,9 +80,11 @@ pub struct StudioDraw {
     pub view_model: bool,
 }
 
-/// Where the attachments of a server's entity are this frame.
+/// Where the attachments of a model are this frame. `draws` lists one
+/// for every entity, permanent ones first, then the transient ones.
 pub struct Attachments {
-    pub number: usize,
+    /// The entity number a server gave it.
+    pub number: Option<usize>,
     pub points: Vec<Vec3>,
 }
 
@@ -204,9 +206,10 @@ impl StudioScene {
                 light,
                 view_model: entity.view_model,
             });
-            if let Some(number) = entity.number {
-                attachments.push(Attachments { number, points });
-            }
+            attachments.push(Attachments {
+                number: entity.number,
+                points,
+            });
         }
         (draws, attachments)
     }

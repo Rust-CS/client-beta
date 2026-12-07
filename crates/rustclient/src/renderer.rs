@@ -14,6 +14,7 @@ use crate::hud::{HudRect, HudRenderer};
 use crate::light_styles::STYLE_COUNT;
 use crate::lightmaps::LightmapAtlas;
 use crate::mesh::{Batch, Part, Vertex};
+use crate::particles::{ParticleRenderer, ParticleVertex};
 use crate::render_fx::RenderMode;
 use crate::sky::SkyBox;
 use crate::sprite_renderer::SpriteRenderer;
@@ -75,6 +76,7 @@ pub struct Renderer {
     studio: StudioRenderer,
     sprites: SpriteRenderer,
     hud: HudRenderer,
+    particles: ParticleRenderer,
     target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -173,6 +175,8 @@ pub struct FrameInput<'a> {
     pub sprites: &'a [SpriteDraw],
     /// Translucent brush entities and sprites, far to near.
     pub translucent: &'a [Translucent],
+    /// Drawn after the translucent things, unsorted.
+    pub particles: &'a [ParticleVertex],
     /// Drawn over everything.
     pub hud: &'a [HudRect],
 }
@@ -509,11 +513,13 @@ impl Renderer {
         );
 
         let hud = HudRenderer::new(&device, config.format, DEPTH_FORMAT);
+        let particles = ParticleRenderer::new(&device, config.format, DEPTH_FORMAT);
 
         Ok(Renderer {
             studio,
             sprites,
             hud,
+            particles,
             target,
             device,
             queue,
@@ -601,6 +607,12 @@ impl Renderer {
         );
         self.hud
             .prepare(&self.device, &self.queue, self.size(), input.hud);
+        self.particles.prepare(
+            &self.device,
+            &self.queue,
+            input.view_projection,
+            input.particles,
+        );
 
         let view = match (&frame, &self.target) {
             (Some(frame), _) => frame.texture.create_view(&Default::default()),
@@ -693,6 +705,7 @@ impl Renderer {
                     }
                 }
             }
+            self.particles.draw(&mut pass);
             self.hud.draw(&mut pass);
         }
 

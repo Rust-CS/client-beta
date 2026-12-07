@@ -186,6 +186,9 @@ impl MapState {
         let visible = self.entities.visible(seconds, eye, forward);
         let light_styles = self.light_styles.values(seconds);
         let (studio, attachments) = self.studio.draws(seconds, &self.world_light, &light_styles);
+        self.effects
+            .studio_events(&self.studio, &attachments, seconds, &mut self.sprites);
+        let particles = self.effects.particle_vertices(eye, forward, right, view.up);
         let mut sprites = self.sprites.draws(seconds, &view, &self.world_light);
         // Beams draw added, so they sort with the translucent sprites.
         if let Some(demo) = &mut self.demo {
@@ -217,6 +220,7 @@ impl MapState {
             studio: &studio,
             sprites: &sprites,
             translucent: &translucent,
+            particles: &particles,
             hud: &self.hud(renderer.size()),
         });
     }

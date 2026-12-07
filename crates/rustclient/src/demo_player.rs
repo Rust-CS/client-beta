@@ -704,7 +704,7 @@ impl DemoPlayer {
             if attachment > 0
                 && let Some(point) = attachments
                     .iter()
-                    .find(|entity| entity.number == number)
+                    .find(|entity| entity.number == Some(number))
                     .and_then(|entity| entity.points.get(attachment - 1))
             {
                 return Some(*point);

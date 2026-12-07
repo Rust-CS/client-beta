@@ -14,6 +14,7 @@ mod impacts;
 mod light_styles;
 mod lightmaps;
 mod mesh;
+mod particles;
 mod player_animation;
 mod player_move;
 mod render_fx;

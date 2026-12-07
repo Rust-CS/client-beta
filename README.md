@@ -33,7 +33,9 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Sprite temp entities: explosions, smoke, sprites, glows and blood sprays, made and aged as the engine and client library do it
 - [x] Temp entity beams: between points, entities and model attachments, with fractal noise and scrolling textures; trails behind entities, growing cylinders, `TE_KILLBEAM`
 - [x] Weapon events as Counter-Strike's client plays them: the arguments completed from the firing entity, shells that fall, spin and bounce off the world, bullets traced through the world and thin walls, wall puffs in the color of the material from `sound/materials.txt`
-- [ ] Muzzle flashes, bullet impact sparks and particles, other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text, sounds
+- [x] Client studio events: muzzle flashes on the attachments of view and player models, sparks
+- [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
+- [ ] Other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text, sounds
 
 ## Run
 

@@ -151,22 +151,25 @@ pub struct Impacts {
 
 impl Impacts {
     /// `EV_HLDM_DecalGunshot`'s puff for a bullet that struck `impact`.
-    /// `puffs` are the loaded wall puff sprites.
+    /// `puffs` are the loaded wall puff sprites. Returns the material
+    /// struck, or `None` when the bullet left no mark, as in the sky.
     pub fn strike(
         &mut self,
         impact: &Impact,
         materials: &Materials,
         puffs: &[usize],
         sprites: &SpriteScene,
-    ) {
-        let Some(texture) = impact.texture.as_deref() else {
-            return;
-        };
+    ) -> Option<Material> {
+        let texture = impact.texture.as_deref()?;
         // Bullets vanish into the sky.
-        if texture.starts_with("sky") || puffs.is_empty() {
-            return;
+        if texture.starts_with("sky") {
+            return None;
         }
-        let color = match materials.of(texture) {
+        let material = materials.of(texture);
+        if puffs.is_empty() {
+            return Some(material);
+        }
+        let color = match material {
             Material::Concrete => [65; 3],
             Material::Wood => [75, 42, 15],
             _ => [40; 3],
@@ -187,6 +190,7 @@ impl Impacts {
             wind: [0.0; 2],
             wind_sign,
         });
+        Some(material)
     }
 
     /// Moves the puffs on to `time` and puts them into `scene`.
