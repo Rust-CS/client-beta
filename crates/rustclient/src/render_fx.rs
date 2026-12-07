@@ -199,7 +199,8 @@ impl SortKey {
     }
 }
 
-/// xorshift32: the hologram flicker only needs to look random.
+/// xorshift32: the hologram flicker and client effects only need to look
+/// random.
 #[derive(Debug, Clone)]
 pub struct FxRandom(u32);
 
@@ -215,5 +216,20 @@ impl FxRandom {
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         self.0
+    }
+
+    /// `RandomFloat`: a number between `low` and `high`.
+    pub fn float(&mut self, low: f32, high: f32) -> f32 {
+        let t = (self.next() & 0xffff) as f32 / 65535.0;
+        low + (high - low) * t
+    }
+
+    /// `RandomLong`: a whole number in `low..=high`.
+    pub fn long(&mut self, low: i32, high: i32) -> i32 {
+        if high <= low {
+            return low;
+        }
+        let span = (i64::from(high) - i64::from(low) + 1) as u64;
+        (i64::from(low) + (u64::from(self.next()) % span) as i64) as i32
     }
 }

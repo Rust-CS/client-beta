@@ -343,7 +343,7 @@ impl SpriteEntity {
 
 /// `AngleVectors`: forward, right and up of pitch, yaw and roll in
 /// degrees.
-fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
+pub fn angle_vectors(angles: Vec3) -> (Vec3, Vec3, Vec3) {
     let [pitch, yaw, roll] = angles.to_array().map(f32::to_radians);
     let (sp, cp) = pitch.sin_cos();
     let (sy, cy) = yaw.sin_cos();

@@ -107,7 +107,8 @@ impl Beams {
             return;
         };
 
-        let color = [te.color[0], te.color[1], te.color[2]].map(|channel| f32::from(channel) / 255.0);
+        let color =
+            [te.color[0], te.color[1], te.color[2]].map(|channel| f32::from(channel) / 255.0);
         let brightness = f32::from(te.color[3]) / 255.0;
         let source = if flags & START_ENTITY != 0 {
             Vec3::ZERO
@@ -177,7 +178,9 @@ impl Beams {
         models: &[Sprite],
         point: impl Fn(i32) -> Option<Vec3>,
     ) -> Vec<SpriteDraw> {
-        let frame_time = self.drawn_at.map_or(0.0, |drawn_at| (time - drawn_at).max(0.0));
+        let frame_time = self
+            .drawn_at
+            .map_or(0.0, |drawn_at| (time - drawn_at).max(0.0));
         self.drawn_at = Some(time);
 
         for beam in &mut self.list {
@@ -220,7 +223,11 @@ impl Beam {
 
         let alpha = if self.flags & (FADE_IN | FADE_OUT) != 0 {
             let left = self.freq + (self.die - time);
-            let t = if left != 0.0 { 1.0 - self.freq / left } else { 0.0 };
+            let t = if left != 0.0 {
+                1.0 - self.freq / left
+            } else {
+                0.0
+            };
             if self.flags & FADE_IN != 0 {
                 t * self.brightness
             } else {
@@ -357,7 +364,12 @@ impl Beam {
             let near_side = normals[index] * self.width;
             let far_side = normals[index + 1] * self.width;
             quads.push(
-                [near - near_side, near + near_side, far + far_side, far - far_side],
+                [
+                    near - near_side,
+                    near + near_side,
+                    far + far_side,
+                    far - far_side,
+                ],
                 [[1.0, near_v], [0.0, near_v], [0.0, far_v], [1.0, far_v]],
                 [near_shade, near_shade, far_shade, far_shade],
             );
@@ -398,7 +410,11 @@ impl Beam {
 
         // The entity, then its points; the oldest has faded out.
         let mut points = Vec::with_capacity(self.trail.len() + 1);
-        if self.trail.first().is_none_or(|head| head.origin != self.source) {
+        if self
+            .trail
+            .first()
+            .is_none_or(|head| head.origin != self.source)
+        {
             points.push((self.source, (self.die - time) / life));
         }
         let last = self.trail.len().saturating_sub(1);

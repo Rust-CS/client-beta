@@ -8,6 +8,7 @@ mod demo_player;
 mod entity_tracks;
 mod game_files;
 mod gamma;
+mod impacts;
 mod light_styles;
 mod lightmaps;
 mod mesh;
@@ -21,9 +22,12 @@ mod sprites;
 mod studio_models;
 mod studio_renderer;
 mod temp_entities;
+mod temp_models;
 mod textures;
 mod tga;
+mod weapon_events;
 mod world_light;
+mod world_trace;
 
 use std::error::Error;
 use std::path::Path;
@@ -47,6 +51,7 @@ use crate::sprites::SpriteScene;
 use crate::studio_models::StudioScene;
 use crate::textures::Image;
 use crate::world_light::WorldLight;
+use crate::world_trace::WorldTrace;
 
 /// Frames `--check` renders: 12 seconds of map time.
 const CHECK_FRAMES: u32 = 120;
@@ -198,7 +203,13 @@ fn run_map(
     let mut sprites = SpriteScene::spawn(spawned_entities, &files);
     let mut demo = demo;
     if let Some(demo) = &mut demo {
-        demo.load_models(&files, &entities, &mut studio, &mut sprites);
+        demo.load_models(
+            &files,
+            WorldTrace::build(&map)?,
+            &entities,
+            &mut studio,
+            &mut sprites,
+        );
     }
     println!(
         "sprites: {} entities, {} models",

@@ -383,9 +383,9 @@ fn attachment_points(model: &StudioModel, bones: &[Matrix3x4]) -> Vec<Vec3> {
         .filter_map(|attachment| {
             let matrix = bones.get(attachment.bone)?;
             let [x, y, z] = attachment.origin;
-            Some(Vec3::from_array(matrix.map(|row| {
-                row[0] * x + row[1] * y + row[2] * z + row[3]
-            })))
+            Some(Vec3::from_array(
+                matrix.map(|row| row[0] * x + row[1] * y + row[2] * z + row[3]),
+            ))
         })
         .collect()
 }

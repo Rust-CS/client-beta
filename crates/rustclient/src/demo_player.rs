@@ -7,7 +7,7 @@ use std::error::Error;
 use demo::{Frame, FrameData, SegmentKind};
 use glam::Vec3;
 use protocol::client::{Client, Event, ResourceKind};
-use protocol::state::{ENTITY_BEAM, EntityState};
+use protocol::state::{ENTITY_BEAM, EntityState, Fields};
 use protocol::temp_entity::TempEntity;
 
 use crate::beams::Beams;
@@ -15,11 +15,15 @@ use crate::brush_entities::BrushEntities;
 use crate::camera::Camera;
 use crate::entity_tracks::{EntityTracks, INTERPOLATION_DELAY, model_lerps};
 use crate::game_files::GameFiles;
+use crate::impacts::{Impacts, Materials, WALL_PUFFS};
 use crate::player_animation::PlayerAnimation;
-use crate::render_fx::{Render, RenderMode};
+use crate::render_fx::{FxRandom, Render, RenderMode};
 use crate::sprites::{SpriteDraw, SpriteEntity, SpriteScene, View};
 use crate::studio_models::{Attachments, ModelEntity, StudioScene};
 use crate::temp_entities::{Palette, TempEntities, read_palette};
+use crate::temp_models::TempModels;
+use crate::weapon_events::{EventArgs, PlayerBox, ShellModel};
+use crate::world_trace::WorldTrace;
 use studio::pose::{AnimationState, Transition, sequence_frame};
 
 /// `OBS_IN_EYE`: a spectator looking through the eyes of the player
@@ -31,6 +35,10 @@ const SEQUENCE_BLEND_TIME: f32 = 0.2;
 
 /// `sv_maxvelocity` when the server has not said.
 const DEFAULT_MAX_VELOCITY: f32 = 2000.0;
+/// `sv_gravity` when the server has not said.
+const DEFAULT_GRAVITY: f32 = 800.0;
+/// The span a player's speed is measured over.
+const VELOCITY_SPAN: f32 = 0.05;
 
 /// What a model index of the server stands for here.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +90,27 @@ pub struct DemoPlayer {
     /// Where each entity of the last packet was placed, which beams
     /// start and end at.
     origins: HashMap<usize, Vec3>,
+    /// The world events trace through, once the map is loaded.
+    world: Option<WorldTrace>,
+    /// Event scripts by event index, such as `events/ak47.sc`.
+    event_scripts: HashMap<u16, String>,
+    /// Events received and not yet played.
+    events: Vec<QueuedEvent>,
+    temp_models: TempModels,
+    /// The loaded shell models, in `ShellModel::ALL` order.
+    shells: [Option<usize>; 3],
+    random: FxRandom,
+    impacts: Impacts,
+    materials: Materials,
+    /// The loaded wall puff sprites.
+    wall_puffs: Vec<usize>,
+}
+
+/// An event waiting for its time to play.
+struct QueuedEvent {
+    fire_time: f32,
+    index: u16,
+    args: EventArgs,
 }
 
 /// A demo opened: its player, and the map it was recorded on.
@@ -144,6 +173,15 @@ impl DemoPlayer {
                 beams: Beams::default(),
                 palette: read_palette(None),
                 origins: HashMap::new(),
+                world: None,
+                event_scripts: HashMap::new(),
+                events: Vec::new(),
+                temp_models: TempModels::default(),
+                shells: [None; 3],
+                random: FxRandom::default(),
+                impacts: Impacts::default(),
+                materials: Materials::default(),
+                wall_puffs: Vec::new(),
             },
             map: demo.header.map_name,
             game_dir: demo.header.game_dir,
@@ -160,16 +198,35 @@ impl DemoPlayer {
     pub fn load_models(
         &mut self,
         files: &GameFiles,
+        world: WorldTrace,
         brushes: &BrushEntities,
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
     ) {
+        self.world = Some(world);
+        for (slot, shell) in self.shells.iter_mut().zip(ShellModel::ALL) {
+            *slot = studio.load(files, shell.path());
+        }
+        self.wall_puffs = WALL_PUFFS
+            .iter()
+            .filter_map(|path| sprites.load(files, path))
+            .collect();
+        if let Some(text) = files
+            .find("sound/materials.txt")
+            .and_then(|path| std::fs::read(path).ok())
+        {
+            self.materials = Materials::parse(&String::from_utf8_lossy(&text));
+        }
         self.palette = read_palette(
             files
                 .find("gfx/palette.lmp")
                 .and_then(|path| std::fs::read(path).ok()),
         );
         for resource in &self.client.resources {
+            if resource.kind == ResourceKind::EventScript {
+                self.event_scripts
+                    .insert(resource.index, resource.name.to_ascii_lowercase());
+            }
             if !matches!(resource.kind, ResourceKind::Model | ResourceKind::World) {
                 continue;
             }
@@ -229,6 +286,30 @@ impl DemoPlayer {
         {
             let frame = &self.frames[self.next];
             self.next += 1;
+            // The recording client's own events, which it predicted
+            // instead of getting them from the server.
+            if let FrameData::Event {
+                index, delay, args, ..
+            } = &frame.data
+            {
+                if let Ok(index) = u16::try_from(*index) {
+                    self.events.push(QueuedEvent {
+                        fire_time: self.server_time + delay.max(0.0),
+                        index,
+                        args: EventArgs {
+                            entity: usize::try_from(args.entity).unwrap_or(0),
+                            origin: Vec3::from_array(args.origin),
+                            angles: Vec3::from_array(args.angles),
+                            velocity: Vec3::from_array(args.velocity),
+                            ducking: args.ducking == 1,
+                            float_params: args.float_params,
+                            int_params: args.int_params,
+                            bool_params: args.bool_params.map(|value| value != 0),
+                        },
+                    });
+                }
+                continue;
+            }
             let FrameData::Message {
                 info,
                 incoming_sequence,
@@ -251,6 +332,31 @@ impl DemoPlayer {
                             }
                             Event::TempEntity(te) => {
                                 self.new_temp_entities.push((self.server_time, te));
+                            }
+                            Event::PlaybackEvent {
+                                index,
+                                packet_index,
+                                args,
+                                delay,
+                            } => {
+                                if let Some(args) = self.complete_event(packet_index, args.as_ref())
+                                {
+                                    self.events.push(QueuedEvent {
+                                        fire_time: self.server_time + delay,
+                                        index,
+                                        args,
+                                    });
+                                }
+                            }
+                            Event::ReliableEvent { index, args, delay } => {
+                                let args = self.complete_event(None, Some(&args));
+                                if let Some(args) = args {
+                                    self.events.push(QueuedEvent {
+                                        fire_time: self.server_time + delay,
+                                        index,
+                                        args,
+                                    });
+                                }
                             }
                             Event::PacketEntities => {
                                 let max_velocity = match self.client.move_vars.max_velocity {
@@ -475,15 +581,159 @@ impl DemoPlayer {
         }
 
         let models = &self.models;
-        let sprite = |index: i32| match usize::try_from(index).ok().and_then(|index| models.get(index)) {
+        let sprite = |index: i32| match usize::try_from(index)
+            .ok()
+            .and_then(|index| models.get(index))
+        {
             Some(NetModel::Sprite(model)) => Some(*model),
             _ => None,
         };
         for (at, te) in self.new_temp_entities.drain(..) {
-            self.temp_entities.spawn(&te, at, sprite, sprites, &self.palette);
+            self.temp_entities
+                .spawn(&te, at, sprite, sprites, &self.palette);
             self.beams.spawn(&te, at, sprite);
         }
         self.temp_entities.place(time, sprites);
+
+        self.play_events(time, local_player, watched, sprites);
+        self.impacts.place(time, sprites);
+        if let Some(world) = &self.world {
+            let gravity = match self.client.move_vars.gravity {
+                0.0 => DEFAULT_GRAVITY,
+                value => value,
+            };
+            self.temp_models.step(time, gravity, world);
+        }
+        self.temp_models.place(studio);
+    }
+
+    /// `CL_ParseEvent`: fills in what the server left out of an event's
+    /// arguments from the entity of the packet that fired it. The server
+    /// sends a player's model angles, whose pitch is a third of the
+    /// view's and turned the other way.
+    fn complete_event(
+        &self,
+        packet_index: Option<u16>,
+        args: Option<&Fields>,
+    ) -> Option<EventArgs> {
+        let fields = |name: &str| args.map_or(0.0, |args| args.f32(name));
+        let vector = |name: &str| args.map_or(Vec3::ZERO, |args| Vec3::from_array(args.vec3(name)));
+        let mut event = EventArgs {
+            entity: args.map_or(0, |args| usize::try_from(args.i32("entindex")).unwrap_or(0)),
+            origin: vector("origin"),
+            angles: vector("angles"),
+            velocity: vector("velocity"),
+            ducking: args.is_some_and(|args| args.i32("ducking") == 1),
+            float_params: [fields("fparam1"), fields("fparam2")],
+            int_params: [
+                args.map_or(0, |args| args.i32("iparam1")),
+                args.map_or(0, |args| args.i32("iparam2")),
+            ],
+            bool_params: [
+                args.is_some_and(|args| args.i32("bparam1") != 0),
+                args.is_some_and(|args| args.i32("bparam2") != 0),
+            ],
+        };
+
+        // A packet index past the packet's end names an entity the client
+        // was not sent; the arguments then carry all.
+        let state = packet_index.and_then(|index| self.client.entities().nth(usize::from(index)));
+        if let Some(state) = state {
+            event.entity = usize::from(state.number);
+            if event.origin == Vec3::ZERO {
+                event.origin = Vec3::from_array(state.origin);
+            }
+            if event.angles == Vec3::ZERO {
+                event.angles = Vec3::from_array(state.angles);
+            }
+            event.ducking = state.use_hull == 1;
+        }
+        event.angles = event
+            .angles
+            .map(|angle| (angle + 180.0).rem_euclid(360.0) - 180.0);
+        if (1..=self.client.max_clients()).contains(&event.entity) {
+            event.angles.x *= -3.0;
+            event.velocity = self.player_velocity(event.entity).unwrap_or(event.velocity);
+        }
+        Some(event)
+    }
+
+    /// A player's speed over the last moment of its track.
+    fn player_velocity(&self, number: usize) -> Option<Vec3> {
+        let number = u16::try_from(number).ok()?;
+        let (now, _) = self.tracks.player(number, self.server_time)?;
+        let (before, _) = self
+            .tracks
+            .player(number, self.server_time - VELOCITY_SPAN)?;
+        Some((now - before) / VELOCITY_SPAN)
+    }
+
+    /// Plays the events whose time has come.
+    fn play_events(
+        &mut self,
+        time: f32,
+        local_player: Option<usize>,
+        watched: Option<usize>,
+        sprites: &SpriteScene,
+    ) {
+        let Some(world) = &self.world else {
+            self.events.clear();
+            return;
+        };
+        let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.events)
+            .into_iter()
+            .partition(|event| event.fire_time <= time);
+        self.events = waiting;
+        if due.is_empty() {
+            return;
+        }
+
+        let max_clients = self.client.max_clients();
+        let players: Vec<PlayerBox> = self
+            .client
+            .entities()
+            .filter(|state| (1..=max_clients).contains(&usize::from(state.number)))
+            .map(|state| {
+                let number = usize::from(state.number);
+                let origin = self.origins.get(&number).copied();
+                PlayerBox::at(
+                    number,
+                    origin.unwrap_or(Vec3::from_array(state.origin)),
+                    state.use_hull == 1,
+                )
+            })
+            .collect();
+
+        for event in due {
+            let Some(script) = self.event_scripts.get(&event.index) else {
+                continue;
+            };
+            let local =
+                Some(event.args.entity) == local_player || Some(event.args.entity) == watched;
+            let Some(shot) = crate::weapon_events::fire(
+                script,
+                &event.args,
+                local,
+                world,
+                &players,
+                &mut self.random,
+            ) else {
+                continue;
+            };
+            for impact in &shot.impacts {
+                self.impacts
+                    .strike(impact, &self.materials, &self.wall_puffs, sprites);
+            }
+            if let Some(shell) = shot.shell {
+                let slot = ShellModel::ALL
+                    .iter()
+                    .position(|&model| model == shell.model);
+                if let Some(model) = slot.and_then(|slot| self.shells[slot]) {
+                    self.temp_models
+                        .shell(model, shell.origin, shell.velocity, shell.yaw, time);
+                }
+            }
+        }
     }
 }
 
