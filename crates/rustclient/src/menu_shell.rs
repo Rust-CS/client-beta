@@ -59,7 +59,7 @@ impl MenuOutput {
         crate::renderer::set_vsync(&self.target, &self.device, &mut self.config, enabled);
     }
 
-    fn render(&mut self, menu: &mut Menu) {
+    fn render(&mut self, menu: &mut Menu, dpi: f32) {
         let Ok(frame) = acquire(&self.target, &self.device, &self.config) else {
             return;
         };
@@ -70,7 +70,7 @@ impl MenuOutput {
         };
         let view = texture.create_view(&Default::default());
         let size = [self.config.width as f32, self.config.height as f32];
-        let paints = menu.paint_overlay(size, Session::default(), true);
+        let paints = menu.paint_overlay(size, dpi, Session::default(), true);
         self.gui.prepare(&self.device, &self.queue, size, &paints);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.gui
@@ -100,7 +100,7 @@ pub fn check(
             menu.open_utility(kind);
         }
     }
-    output.render(&mut menu);
+    output.render(&mut menu, options.ui_scale.unwrap_or(1.0));
     output.device.poll(wgpu::PollType::wait_indefinitely())?;
     if let Some(path) = &options.shot {
         let (pixels, size) = read_offscreen(
@@ -285,11 +285,6 @@ impl<'a> Shell<'a> {
                 self.pending = None;
                 self.menu.reset();
             }
-            Action::Minimize => {
-                if let Some(window) = &self.window {
-                    window.set_minimized(true);
-                }
-            }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
             Action::Command(Effect::Disconnect) => self.leave_game()?,
@@ -343,6 +338,15 @@ impl ApplicationHandler for Shell<'_> {
             } else {
                 self.start_menu_output(window.clone())?;
             }
+            let size = window.inner_size();
+            self.menu.paint_overlay(
+                [size.width as f32, size.height as f32],
+                window.scale_factor() as f32,
+                self.app
+                    .as_ref()
+                    .map_or_else(Session::default, App::session),
+                self.menu_open,
+            );
             self.window = Some(window);
             if let Some(address) = self.initial_connection.take() {
                 self.connect(address)?;
@@ -364,6 +368,34 @@ impl ApplicationHandler for Shell<'_> {
             return;
         }
         let had_overlay = self.menu_open || self.menu.utility_open();
+        let dpi = self
+            .window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor()) as f32;
+        let geometry = match &event {
+            WindowEvent::Resized(size) => Some((*size, dpi)),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => self
+                .window
+                .as_ref()
+                .map(|window| (window.inner_size(), *scale_factor as f32)),
+            _ => None,
+        };
+        if had_overlay
+            && let Some((size, dpi)) = geometry
+            && size.width > 0
+            && size.height > 0
+        {
+            let session = self
+                .app
+                .as_ref()
+                .map_or_else(Session::default, App::session);
+            self.menu.paint_overlay(
+                [size.width as f32, size.height as f32],
+                dpi,
+                session,
+                self.menu_open,
+            );
+        }
         if had_overlay
             || matches!(
                 event,
@@ -399,7 +431,7 @@ impl ApplicationHandler for Shell<'_> {
         if let Some(app) = &mut self.app {
             if matches!(event, WindowEvent::RedrawRequested) {
                 let overlay = self.menu_open || self.menu.utility_open();
-                app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open);
+                app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open, dpi);
             }
             if (!had_overlay && !self.menu_open && !self.menu.utility_open())
                 || matches!(
@@ -416,7 +448,7 @@ impl ApplicationHandler for Shell<'_> {
                 WindowEvent::RedrawRequested => {
                     if let Some(output) = &mut self.menu_output {
                         output.set_vsync(self.options.settings.borrow().vsync());
-                        output.render(&mut self.menu);
+                        output.render(&mut self.menu, dpi);
                     }
                 }
                 WindowEvent::Resized(size) => {

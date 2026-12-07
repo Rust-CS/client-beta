@@ -86,6 +86,7 @@ fn main() -> ExitCode {
         settings: Default::default(),
         window: None,
         menu_size: None,
+        ui_scale: None,
         dump_models: false,
         check: false,
         shot: None,
@@ -126,6 +127,15 @@ fn main() -> ExitCode {
                 });
                 bad |= options.menu_size.is_none();
             }
+            "--ui-scale" => {
+                options.ui_scale = args.next().and_then(|value| {
+                    value
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|scale| (0.25..=8.0).contains(scale))
+                });
+                bad |= options.ui_scale.is_none();
+            }
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
             "--fire" => options.fire = true,
@@ -146,7 +156,7 @@ fn main() -> ExitCode {
         }
     }
 
-    bad |= (options.window.is_some() || options.menu_size.is_some())
+    bad |= (options.window.is_some() || options.menu_size.is_some() || options.ui_scale.is_some())
         && (!options.check || path.is_some() || connect.is_some());
     options.settings = settings::Settings::load(no_vsync);
     let result = match (bad, path, connect) {
@@ -159,7 +169,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--window console|options|servers|create|loading|quit|about] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -227,6 +237,7 @@ struct Options {
     settings: settings::Client,
     window: Option<menu::UtilityKind>,
     menu_size: Option<[u32; 2]>,
+    ui_scale: Option<f32>,
     /// Print the placed studio models with their pose and light, then quit.
     dump_models: bool,
     /// Render frames without a window, then quit.

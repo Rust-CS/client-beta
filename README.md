@@ -48,7 +48,7 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 
     cargo run --release -- --menu
     cargo run --release -- --check --menu --shot target/menu.ppm
-    cargo run --release -- --check --menu --size 1920x1080 --hover 1 --shot target/menu-hover.ppm
+    cargo run --release -- --check --menu --size 1920x1080 --ui-scale 1.5 --hover 1 --shot target/menu-hover.ppm
     cargo run --release -- --check --menu --window console --shot target/console.ppm
     cargo run --release -- --check --menu --window options --shot target/options.ppm
     cargo run --release -- --check --menu --window servers --shot target/servers.ppm
@@ -57,11 +57,13 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
     cargo run --release -- --check --menu --window quit --shot target/quit.ppm
     cargo run --release -- --check --menu --window about --shot target/about.ppm
 
-With no map, demo, or server argument, RustClient opens a classic menu over the installed game's full-screen artwork. The amber labels and their descriptions scale with the window. During a session, the menu dims the game view and adds Resume game and Disconnect above the regular items. Fontconfig selects a bold Trebuchet MS, Noto Sans, or fallback face on Linux.
+With no map, demo, or server argument, RustClient opens a menu with New Game, Find Servers, Options, and Quit. New Game opens Create Server, and Find Servers opens the server browser. During a session, the menu dims the game view and adds Resume Game and Disconnect above the regular items.
 
-Use the mouse, Tab, or the up/down arrows to navigate. Enter activates the focused item. The underlined letters open Console (C), Create game (G), Configuration (F), Multiplayer (M), About (A), and Quit (Q). Resume game (R) and Disconnect (D) are available during a session. Esc closes a dialog or toggles the in-game menu and releases the mouse. The upper-right buttons minimize the window and open the quit confirmation. The lower-right line shows the release version and Git revision.
+The installed game's background tiles follow the placements in `resource/BackgroundLayout.txt`. The assembled image fills the window with a centered crop that preserves its aspect ratio. Menu labels are 18 logical pixels. The menu and dialogs follow the window's DPI scale and shrink to fit when space is tight.
 
-Headless menu previews default to 1280×720. Pass `--size WIDTHxHEIGHT` to change the output size, or `--hover N` to highlight the zero-based visible menu item. `--game-dir DIR` overrides the default installation path.
+Use the mouse, Tab, or the up/down arrows to navigate. Enter activates the focused item. The underlined letters are N, F, O, and Q for the main items, plus R and D during a session. The backquote/tilde key opens the console by default. Esc closes a dialog or toggles the in-game menu and releases the mouse.
+
+Headless menu previews default to 1280×720 at UI scale 1. Pass `--size WIDTHxHEIGHT` for the output dimensions in pixels, `--ui-scale SCALE` to simulate a DPI scale from 0.25 to 8, or `--hover N` to highlight the zero-based visible menu item. `--game-dir DIR` overrides the default installation path.
 
 The utility dialogs use VGUI-style frames and take geometry from installed `.res` files where it matches an available control. Drag the title bar to move a window. Console and Servers can also be resized from the lower-right corner. Tab and Shift+Tab move between controls.
 

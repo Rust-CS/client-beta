@@ -10,7 +10,7 @@ use wgpu::util::DeviceExt;
 
 use crate::tga::Tga;
 
-const ATLAS_SIZE: u32 = 2048;
+pub(crate) const ATLAS_SIZE: u32 = 2048;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Face {

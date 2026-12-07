@@ -17,6 +17,8 @@ use crate::{
     settings::{BINDS, Client, Effect, Settings, parse_address},
 };
 
+const SCHEME_HEIGHT: u32 = 480;
+
 const CLOSE: usize = 1;
 const DRAG: usize = 2;
 const RESIZE: usize = 3;
@@ -105,7 +107,12 @@ impl ResourceLayout {
         self.0
             .get(&name.to_ascii_lowercase())
             .filter(|panel| panel.visible)
-            .map(|panel| panel.layout.resolve(parent, parent.h).intersect(parent))
+            .map(|panel| {
+                panel
+                    .layout
+                    .resolve(parent, SCHEME_HEIGHT as f32)
+                    .intersect(parent)
+            })
             .filter(|bounds| bounds.w > 0.0 && bounds.h > 0.0)
             .unwrap_or(fallback)
     }
@@ -128,7 +135,8 @@ pub struct Utility {
     hover: (Option<usize>, Instant),
     field: TextEntry,
     field_bounds: Option<Rect>,
-    screen_height: u32,
+    scale: f32,
+    pointer_pixels: [f32; 2],
     history: Vec<String>,
     wrapped_log: Scrollback,
     history_index: Option<usize>,
@@ -192,7 +200,8 @@ impl Utility {
             hover: (None, Instant::now()),
             field: TextEntry::new(512),
             field_bounds: None,
-            screen_height: 720,
+            scale: 1.0,
+            pointer_pixels: [0.0; 2],
             history: Vec::new(),
             wrapped_log: Scrollback::default(),
             history_index: None,
@@ -572,7 +581,10 @@ impl Utility {
     pub fn track(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::CursorMoved { position, .. } => {
-                self.point = [position.x as f32, position.y as f32];
+                self.pointer_pixels = [position.x as f32, position.y as f32];
+                self.point = self
+                    .pointer_pixels
+                    .map(|coordinate| coordinate / self.scale);
                 self.pointer = true;
             }
             WindowEvent::CursorLeft { .. } => self.pointer = false,
@@ -858,11 +870,13 @@ impl Utility {
     fn move_caret(&mut self, extend: bool) {
         use ab_glyph::{Font, PxScale, ScaleFont};
         let Some(r) = self.field_bounds else { return };
-        let Some(face) = self.font(Role::Normal, self.screen_height) else {
+        let Some(face) = self.font(Role::Normal) else {
             return;
         };
         let Some(font) = face_font(&face) else { return };
-        let font = font.as_scaled(PxScale::from(f32::from(face.pixels)));
+        let font = font.as_scaled(PxScale::from(
+            f32::from(scaled_pixels(face.pixels, self.scale)) / self.scale,
+        ));
         let mut previous = None;
         let mut pen = 0.0;
         let glyphs: Vec<_> = self
@@ -894,10 +908,10 @@ impl Utility {
         self.caret = Instant::now();
     }
 
-    fn font(&mut self, role: Role, height: u32) -> Option<Face> {
-        let (name, size) = self.theme.font(role, height);
+    fn font(&mut self, role: Role) -> Option<Face> {
+        let (name, size) = self.theme.font(role, SCHEME_HEIGHT);
         if (!matches!(role, Role::Console) || self.theme.0.fonts.contains_key("consoletext"))
-            && let Some(face) = self.fonts.scheme(&self.theme.0, name, height)
+            && let Some(face) = self.fonts.scheme(&self.theme.0, name, SCHEME_HEIGHT)
         {
             return Some(Face {
                 pixels: size,
@@ -915,15 +929,16 @@ impl Utility {
         }
     }
 
-    pub fn paint(&mut self, screen: Rect, out: &mut Vec<Draw>) {
+    pub fn paint(&mut self, size: [f32; 2], dpi: f32, out: &mut Vec<Draw>) {
         let Some(kind) = self.kind else { return };
+        let reference = rect(0.0, 0.0, 1280.0, 720.0);
         let dimensions = match kind {
             Kind::Console => [560.0, 400.0],
             Kind::Options => [540.0, 430.0],
             Kind::Servers => {
                 let frame = self.server_layout.bounds(
                     "CServerBrowserDialog",
-                    screen,
+                    reference,
                     rect(0.0, 0.0, 604.0, 384.0),
                 );
                 [frame.w, frame.h]
@@ -932,7 +947,7 @@ impl Utility {
             Kind::Loading => {
                 let frame = self.loading_layout.bounds(
                     "LoadingDialog",
-                    screen,
+                    reference,
                     rect(0.0, 0.0, 380.0, 112.0),
                 );
                 [frame.w, frame.h]
@@ -946,18 +961,26 @@ impl Utility {
             Kind::Servers => [460.0, 260.0],
             _ => dimensions,
         };
+        let scale = fit_scale(size, dpi, minimum.map(|dimension| dimension + 16.0));
+        if self.scale != scale {
+            self.end_drag();
+            self.input.pressed = None;
+            self.scale = scale;
+            self.point = self.pointer_pixels.map(|coordinate| coordinate / scale);
+        }
+        let screen = rect(0.0, 0.0, size[0] / scale, size[1] / scale);
         let bounds = self.frame.bounds(screen, dimensions, minimum);
+        let first_draw = out.len();
         let now = Instant::now();
         let fade = self
             .frame
             .fade(self.focused, now.duration_since(self.last).as_secs_f32());
         self.last = now;
-        self.screen_height = screen.h as u32;
-        let default_row = f32::from(self.theme.font(Role::Normal, self.screen_height).1) + 9.0;
+        let default_row = f32::from(self.theme.font(Role::Normal, SCHEME_HEIGHT).1) + 9.0;
         let row = self
             .theme
             .metric("ListPanel.RowHeight", default_row, 18.0, 34.0);
-        let console_row = f32::from(self.theme.font(Role::Console, self.screen_height).1) + 3.0;
+        let console_row = f32::from(self.theme.font(Role::Console, SCHEME_HEIGHT).1) + 3.0;
         if !self.input.pressed.is_some_and(|id| id >= ROWS) {
             self.browser.poll();
         }
@@ -1474,9 +1497,9 @@ impl Utility {
             self.input.sync(&self.targets);
         }
 
-        let regular = self.font(Role::Normal, self.screen_height);
-        let title = self.font(Role::Title, self.screen_height);
-        let console = self.font(Role::Console, self.screen_height);
+        let regular = self.font(Role::Normal);
+        let title = self.font(Role::Title);
+        let console = self.font(Role::Console);
         for paint in paints {
             match paint {
                 WidgetPaint::Fill(bounds, color) => solid(out, screen, bounds, color),
@@ -1532,6 +1555,24 @@ impl Utility {
                     None,
                 ),
             });
+        }
+        let to_pixels = |bounds: Rect| {
+            rect(
+                bounds.x * scale,
+                bounds.y * scale,
+                bounds.w * scale,
+                bounds.h * scale,
+            )
+        };
+        for draw in &mut out[first_draw..] {
+            draw.clip = to_pixels(draw.clip);
+            match &mut draw.paint {
+                Paint::Rect(bounds, _) | Paint::Image(bounds, ..) => *bounds = to_pixels(*bounds),
+                Paint::Text(bounds, _, face, ..) => {
+                    *bounds = to_pixels(*bounds);
+                    face.pixels = scaled_pixels(face.pixels, scale);
+                }
+            }
         }
     }
 }
@@ -1737,8 +1778,8 @@ mod tests {
     use super::*;
 
     fn click(ui: &mut Utility, id: usize) -> Option<Action> {
-        let screen = rect(0.0, 0.0, 1280.0, 720.0);
-        ui.paint(screen, &mut Vec::new());
+        let size = [1280.0, 720.0];
+        ui.paint(size, 1.5, &mut Vec::new());
         let r = ui
             .targets
             .iter()
@@ -1748,7 +1789,10 @@ mod tests {
         let device_id = DeviceId::dummy();
         let event = WindowEvent::CursorMoved {
             device_id,
-            position: PhysicalPosition::new(f64::from(r.x + r.w * 0.5), f64::from(r.y + r.h * 0.5)),
+            position: PhysicalPosition::new(
+                f64::from((r.x + r.w * 0.5) * ui.scale),
+                f64::from((r.y + r.h * 0.5) * ui.scale),
+            ),
         };
         ui.track(&event);
         ui.event(&event);
@@ -1762,6 +1806,34 @@ mod tests {
             state: ElementState::Released,
             button: MouseButton::Left,
         })
+    }
+
+    #[test]
+    fn dialog_rechecks_stationary_pointer_when_scale_changes() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
+        let mut ui = Utility::new(&files, Client::default());
+        ui.open(Kind::Quit);
+        let size = [1280.0, 720.0];
+        ui.paint(size, 1.0, &mut Vec::new());
+        let close = ui
+            .targets
+            .iter()
+            .find(|target| target.id == CLOSE)
+            .unwrap()
+            .clip;
+        let event = WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(close.x + close.w * 0.5, close.y + close.h * 0.5)
+                .cast::<f64>(),
+        };
+        ui.track(&event);
+        ui.event(&event);
+        assert_eq!(ui.input.hover, Some(CLOSE));
+        ui.paint(size, 1.5, &mut Vec::new());
+        assert_ne!(ui.input.hover, Some(CLOSE));
+        click(&mut ui, CLOSE);
+        assert!(ui.kind.is_none());
     }
 
     #[test]

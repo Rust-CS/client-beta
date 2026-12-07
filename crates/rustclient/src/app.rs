@@ -811,11 +811,11 @@ impl App {
         self.set_mouse_captured(false);
     }
 
-    pub fn paint_menu(&mut self, menu: Option<&mut crate::menu::Menu>, show_menu: bool) {
+    pub fn paint_menu(&mut self, menu: Option<&mut crate::menu::Menu>, show_menu: bool, dpi: f32) {
         let session = self.session();
         if let Some(renderer) = &mut self.renderer {
             let draws = menu.map_or_else(Vec::new, |menu| {
-                menu.paint_overlay(renderer.size(), session, show_menu)
+                menu.paint_overlay(renderer.size(), dpi, session, show_menu)
             });
             renderer.prepare_gui(&draws);
         }

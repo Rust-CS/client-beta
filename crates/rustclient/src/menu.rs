@@ -25,8 +25,6 @@ const FLAGS: &[&str] = &["LINUX", "POSIX"];
 const MUTED: Color = [151, 173, 190, 255];
 const GOLD: Color = [239, 214, 151, 255];
 const HIGHLIGHT: Color = [255, 237, 177, 255];
-const CLOSE: usize = usize::MAX;
-const MINIMIZE: usize = CLOSE - 1;
 const VERSION: &str = concat!(
     "RustClient ",
     env!("CARGO_PKG_VERSION"),
@@ -44,7 +42,6 @@ pub enum Action {
     Disconnect,
     CancelLoading,
     Command(crate::settings::Effect),
-    Minimize,
     Quit,
 }
 
@@ -57,70 +54,26 @@ enum Route {
 
 struct Entry {
     label: &'static str,
-    description: &'static str,
     hotkey: char,
     route: Route,
 }
 
 use Route::Utility;
-use UtilityKind::{About, Console, Create, Options, Quit, Servers};
+use UtilityKind::{Create, Options, Quit, Servers};
 
-const ENTRIES: [Entry; 8] = [
-    Entry::new(
-        "Resume game",
-        "Return to the current game",
-        'r',
-        Route::Resume,
-    ),
-    Entry::new(
-        "Disconnect",
-        "Leave the current game",
-        'd',
-        Route::Disconnect,
-    ),
-    Entry::new(
-        "Console",
-        "Open the developer console",
-        'c',
-        Utility(Console),
-    ),
-    Entry::new(
-        "Create game",
-        "Choose a map and server settings",
-        'g',
-        Utility(Create),
-    ),
-    Entry::new(
-        "Configuration",
-        "Change game settings and controls",
-        'f',
-        Utility(Options),
-    ),
-    Entry::new(
-        "Multiplayer",
-        "Browse and join game servers",
-        'm',
-        Utility(Servers),
-    ),
-    Entry::new(
-        "About",
-        "View version and license information",
-        'a',
-        Utility(About),
-    ),
-    Entry::new("Quit", "Exit RustClient", 'q', Utility(Quit)),
+const ENTRIES: [Entry; 6] = [
+    Entry::new("Resume Game", 'r', Route::Resume),
+    Entry::new("Disconnect", 'd', Route::Disconnect),
+    Entry::new("New Game", 'n', Utility(Create)),
+    Entry::new("Find Servers", 'f', Utility(Servers)),
+    Entry::new("Options", 'o', Utility(Options)),
+    Entry::new("Quit", 'q', Utility(Quit)),
 ];
 
 impl Entry {
-    const fn new(
-        label: &'static str,
-        description: &'static str,
-        hotkey: char,
-        route: Route,
-    ) -> Self {
+    const fn new(label: &'static str, hotkey: char, route: Route) -> Self {
         Self {
             label,
-            description,
             hotkey,
             route,
         }
@@ -132,100 +85,131 @@ impl Entry {
     }
 }
 
-struct Tile {
-    path: String,
-    image: Arc<Tga>,
-    x: f32,
-    y: f32,
-}
-
-struct Artwork {
-    extent: [f32; 2],
-    tiles: Vec<Tile>,
-}
+struct Artwork(Option<Arc<Tga>>);
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect { x, y, w, h }
 }
 
-fn image(files: &GameFiles, path: &str) -> Option<Arc<Tga>> {
-    Some(Arc::new(
-        Tga::parse(&fs::read(files.find(path)?).ok()?).ok()?,
-    ))
+fn image(files: &GameFiles, path: &str) -> Option<Tga> {
+    Tga::parse(&fs::read(files.find(path)?).ok()?).ok()
+}
+
+fn cover(area: Rect, [width, height]: [f32; 2]) -> Rect {
+    let scale = (area.w / width).max(area.h / height);
+    let (w, h) = (width * scale, height * scale);
+    rect(
+        area.x + (area.w - w) * 0.5,
+        area.y + (area.h - h) * 0.5,
+        w,
+        h,
+    )
 }
 
 impl Artwork {
     fn load(files: &GameFiles) -> Self {
-        let mut extent = [800.0, 600.0];
+        Self(
+            files
+                .find("resource/BackgroundLayout.txt")
+                .and_then(|path| fs::read(path).ok())
+                .and_then(|layout| Self::compose(files, &keyvalues::decode(&layout)))
+                .or_else(|| {
+                    ["resource/background.tga", "gfx/vgui/background.tga"]
+                        .into_iter()
+                        .find_map(|path| image(files, path))
+                })
+                .filter(|image| image.width > 0 && image.height > 0)
+                .map(Arc::new),
+        )
+    }
+
+    fn compose(files: &GameFiles, layout: &str) -> Option<Tga> {
+        let mut lines = layout.lines().map(|line| {
+            line.split("//")
+                .next()
+                .unwrap_or("")
+                .split_ascii_whitespace()
+        });
+        let (width, height) = lines.find_map(|mut words| {
+            if words.next()? != "resolution" {
+                return None;
+            }
+            Some((
+                words.next()?.parse::<u16>().ok()?,
+                words.next()?.parse::<u16>().ok()?,
+            ))
+        })?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (width, height) = (usize::from(width), usize::from(height));
         let mut tiles = Vec::new();
-        if let Some(layout) = files
-            .find("resource/BackgroundLayout.txt")
-            .and_then(|path| fs::read(path).ok())
+        for mut words in lines {
+            let (Some(path), Some("fit"), Some(x), Some(y)) =
+                (words.next(), words.next(), words.next(), words.next())
+            else {
+                continue;
+            };
+            let tile = image(files, &path.replace('\\', "/"))?;
+            tiles.push((tile, x.parse::<usize>().ok()?, y.parse::<usize>().ok()?));
+        }
+        if tiles.is_empty()
+            || width >= crate::gui_renderer::ATLAS_SIZE as usize
+            || height >= crate::gui_renderer::ATLAS_SIZE as usize
         {
-            for line in keyvalues::decode(&layout).lines() {
-                let words: Vec<_> = line
-                    .split("//")
-                    .next()
-                    .unwrap_or("")
-                    .split_ascii_whitespace()
-                    .collect();
-                match words.as_slice() {
-                    ["resolution", w, h] => {
-                        if let (Ok(w), Ok(h)) = (w.parse::<u16>(), h.parse::<u16>())
-                            && w != 0
-                            && h != 0
-                        {
-                            extent = [f32::from(w), f32::from(h)];
-                        }
-                    }
-                    [path, _, x, y] => {
-                        let path = path.replace('\\', "/");
-                        if let (Some(image), Ok(x), Ok(y)) =
-                            (image(files, &path), x.parse(), y.parse())
-                        {
-                            tiles.push(Tile { path, image, x, y });
-                        }
-                    }
-                    _ => {}
-                }
+            return None;
+        }
+        // Assemble source pixels before scaling so tile boundaries share one texture.
+        let mut rgba = vec![0; width * height * 4];
+        for (tile, x, y) in tiles {
+            if x >= width || y >= height || tile.width == 0 {
+                continue;
+            }
+            let stride = tile.width as usize * 4;
+            let bytes = stride.min((width - x) * 4);
+            for (row, source) in tile.rgba.chunks_exact(stride).take(height - y).enumerate() {
+                let start = ((y + row) * width + x) * 4;
+                rgba[start..start + bytes].copy_from_slice(&source[..bytes]);
             }
         }
-        if tiles.is_empty() {
-            for path in ["resource/background.tga", "gfx/vgui/background.tga"] {
-                if let Some(image) = image(files, path) {
-                    extent = [image.width as f32, image.height as f32];
-                    tiles.push(Tile {
-                        path: path.into(),
-                        image,
-                        x: 0.0,
-                        y: 0.0,
-                    });
-                    break;
-                }
-            }
-        }
-        Self { extent, tiles }
+        Some(Tga {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        })
     }
 
     fn paint(&self, area: Rect, out: &mut Vec<Draw>) {
-        let scale = (area.w / self.extent[0]).max(area.h / self.extent[1]);
-        let left = area.x + (area.w - self.extent[0] * scale) * 0.5;
-        for tile in &self.tiles {
+        if let Some(image) = &self.0 {
             out.push(Draw {
                 clip: area,
                 paint: Paint::Image(
-                    rect(
-                        left + tile.x * scale,
-                        area.y + tile.y * scale,
-                        tile.image.width as f32 * scale,
-                        tile.image.height as f32 * scale,
-                    ),
-                    tile.path.clone(),
-                    tile.image.clone(),
+                    cover(area, [image.width as f32, image.height as f32]),
+                    "menu background".into(),
+                    image.clone(),
                 ),
             });
         }
     }
+}
+
+fn fit_scale(size: [f32; 2], dpi: f32, minimum: [f32; 2]) -> f32 {
+    dpi.min(size[0] / minimum[0]).min(size[1] / minimum[1])
+}
+
+fn menu_scale(size: [f32; 2], dpi: f32) -> f32 {
+    fit_scale(size, dpi, [260.0, 200.0])
+}
+
+fn row_bounds(size: [f32; 2], scale: f32, id: usize) -> Rect {
+    let row_height = 24.0 * scale;
+    let first_regular_y = (size[1] * 0.52).clamp(60.0 * scale, size[1] - 112.0 * scale);
+    rect(
+        (size[0] * 0.055).max(12.0 * scale),
+        first_regular_y + (id as f32 - 2.0) * row_height,
+        150.0 * scale,
+        row_height,
+    )
 }
 
 fn resource(files: &GameFiles, name: &str) -> Option<Value> {
@@ -431,19 +415,15 @@ impl Menu {
     }
 
     fn activate(&mut self, id: usize) -> Option<Action> {
-        match id {
-            MINIMIZE => return Some(Action::Minimize),
-            CLOSE => self.open_utility(Quit),
-            _ => match ENTRIES.get(id)?.route {
-                Route::Resume => return Some(Action::Resume),
-                Route::Disconnect => return Some(Action::Disconnect),
-                Utility(kind) => {
-                    self.open_utility(kind);
-                    if matches!(kind, Servers) {
-                        self.utility.refresh();
-                    }
+        match ENTRIES.get(id)?.route {
+            Route::Resume => return Some(Action::Resume),
+            Route::Disconnect => return Some(Action::Disconnect),
+            Utility(kind) => {
+                self.open_utility(kind);
+                if matches!(kind, Servers) {
+                    self.utility.refresh();
                 }
-            },
+            }
         }
         None
     }
@@ -522,20 +502,20 @@ impl Menu {
     pub fn paint_overlay(
         &mut self,
         size: [f32; 2],
+        dpi: f32,
         session: Session,
         show_menu: bool,
     ) -> Vec<Draw> {
         let mut out = if show_menu {
-            self.paint(size, session)
+            self.paint(size, dpi, session)
         } else {
             Vec::new()
         };
-        self.utility
-            .paint(rect(0.0, 0.0, size[0], size[1]), &mut out);
+        self.utility.paint(size, dpi, &mut out);
         out
     }
 
-    fn paint(&mut self, size: [f32; 2], session: Session) -> Vec<Draw> {
+    fn paint(&mut self, size: [f32; 2], dpi: f32, session: Session) -> Vec<Draw> {
         let screen = rect(0.0, 0.0, size[0], size[1]);
         let mut out = Vec::new();
         if session.active {
@@ -544,39 +524,14 @@ impl Menu {
             solid(&mut out, screen, screen, [29, 35, 29, 255]);
             self.artwork.paint(screen, &mut out);
         }
-        let scale = (size[0] / 1280.0).min(size[1] / 720.0);
-        let x = size[0] * 0.055;
-        let description_x = size[0] * 0.264;
-        let row_height = size[1] * 0.065;
-        let console_y = size[1] * 0.52;
+        let scale = menu_scale(size, dpi);
         let first = Self::first_entry(session);
         let menu_enabled = !self.utility_open();
-        let button_size = 28.0 * scale;
-        let buttons = [
-            (
-                MINIMIZE,
-                rect(
-                    size[0] - 65.0 * scale,
-                    12.0 * scale,
-                    button_size,
-                    button_size,
-                ),
-            ),
-            (
-                CLOSE,
-                rect(
-                    size[0] - 32.0 * scale,
-                    12.0 * scale,
-                    button_size,
-                    button_size,
-                ),
-            ),
-        ];
-        let rows = ENTRIES.iter().enumerate().skip(first).map(|(id, entry)| {
-            let center = console_y + (id as f32 - 2.0) * row_height;
-            let bounds = rect(x, center - row_height * 0.5, description_x - x, row_height);
-            (id, entry, bounds)
-        });
+        let rows = ENTRIES
+            .iter()
+            .enumerate()
+            .skip(first)
+            .map(|(id, entry)| (id, entry, row_bounds(size, scale, id)));
         self.targets.clear();
         if menu_enabled {
             self.targets
@@ -586,21 +541,14 @@ impl Menu {
                     tab: (id + 1) as i32,
                     enabled: true,
                 }));
-            self.targets.extend(buttons.map(|(id, bounds)| Target {
-                id,
-                clip: screen.intersect(bounds),
-                tab: 0,
-                enabled: true,
-            }));
         }
         self.input.sync(&self.targets);
         let highlighted = self.input.hover.or(self.input.focus).or(self
             .synthetic_hover
             .filter(|index| *index < ENTRIES.len() - first)
             .map(|index| first + index));
-        let regular = self.fonts.menu((32.0 * scale).round().max(1.0) as u16, 700);
-        let description = self.fonts.menu((27.0 * scale).round().max(1.0) as u16, 700);
-        let footer = self.fonts.menu((21.0 * scale).round().max(1.0) as u16, 700);
+        let regular = self.fonts.menu(scaled_pixels(18, scale), 700);
+        let footer = self.fonts.menu(scaled_pixels(12, scale), 700);
         for (id, entry, bounds) in rows {
             let active = menu_enabled && highlighted == Some(id);
             shadowed_text(
@@ -612,78 +560,9 @@ impl Menu {
                 Align::Left,
                 entry.underline(),
             );
-            let hint = rect(
-                description_x,
-                bounds.y,
-                size[0] - description_x - x,
-                bounds.h,
-            );
-            let color = if active {
-                HIGHLIGHT
-            } else {
-                [194, 176, 131, 140]
-            };
-            shadowed_text(
-                &mut out,
-                hint,
-                entry.description,
-                description.clone(),
-                color,
-                Align::Left,
-                None,
-            );
         }
-        for (id, bounds) in buttons {
-            let active = menu_enabled && highlighted == Some(id);
-            let edge = if active {
-                [222, 169, 87, 255]
-            } else {
-                [136, 123, 94, 255]
-            };
-            solid(&mut out, screen, bounds, edge);
-            let inset = 2.0 * scale;
-            solid(
-                &mut out,
-                screen,
-                rect(
-                    bounds.x + inset,
-                    bounds.y + inset,
-                    bounds.w - 2.0 * inset,
-                    bounds.h - 2.0 * inset,
-                ),
-                [16, 15, 14, 255],
-            );
-            let orange = [255, 187, 77, 255];
-            if id == CLOSE {
-                text(
-                    &mut out,
-                    screen,
-                    bounds,
-                    "×",
-                    regular.clone(),
-                    orange,
-                    Align::Center,
-                );
-            } else {
-                solid(
-                    &mut out,
-                    screen,
-                    rect(
-                        bounds.x + 7.0 * scale,
-                        bounds.y + 17.0 * scale,
-                        14.0 * scale,
-                        3.0 * scale,
-                    ),
-                    orange,
-                );
-            }
-        }
-        let footer_bounds = rect(
-            x,
-            size[1] - 24.0 * scale,
-            size[0] - x - 14.0 * scale,
-            22.0 * scale,
-        );
+        let x = 12.0 * scale;
+        let footer_bounds = rect(x, size[1] - 19.0 * scale, size[0] - 2.0 * x, 17.0 * scale);
         shadowed_text(
             &mut out,
             footer_bounds,
@@ -706,6 +585,10 @@ impl Menu {
         }
         out
     }
+}
+
+fn scaled_pixels(pixels: u16, scale: f32) -> u16 {
+    (f32::from(pixels) * scale).round().max(1.0) as u16
 }
 
 fn shadowed_text(
@@ -772,19 +655,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn background_cover_is_uniform_centered_and_fills_viewport() {
+        for [width, height] in [
+            [640.0, 480.0],
+            [1280.0, 720.0],
+            [1920.0, 1080.0],
+            [2560.0, 1080.0],
+            [1024.0, 1280.0],
+        ] {
+            let area = rect(13.0, 17.0, width, height);
+            let image = cover(area, [800.0, 600.0]);
+            assert!((image.w / 800.0 - image.h / 600.0).abs() < 0.001);
+            assert!((image.x + image.w * 0.5 - (area.x + width * 0.5)).abs() < 0.001);
+            assert!((image.y + image.h * 0.5 - (area.y + height * 0.5)).abs() < 0.001);
+            assert!(image.w >= width - 0.001 && image.h >= height - 0.001);
+            assert!((image.w - width).abs() < 0.001 || (image.h - height).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn menu_hit_testing_tracks_dpi_and_resize() {
+        let files = GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-gui-tests/cstrike"));
+        let mut menu = Menu::load(files, None, Default::default());
+        let session = Session::default();
+        let find = Menu::hotkey("f", session).unwrap();
+        menu.paint_overlay([1280.0, 720.0], 1.0, session, true);
+        let bounds = menu.targets[1].clip;
+        let point = [bounds.x + 20.0, bounds.y + bounds.h * 0.5];
+        menu.input.motion(point, &menu.targets);
+        assert_eq!(menu.input.hover, Some(find));
+
+        menu.paint_overlay([1280.0, 720.0], 2.0, session, true);
+        assert_ne!(menu.input.hover, Some(find));
+        let scaled = menu.targets[1].clip;
+        assert_eq!(scaled.h, bounds.h * 2.0);
+        menu.input
+            .motion([scaled.x + 40.0, scaled.y + scaled.h * 0.5], &menu.targets);
+        menu.input.button(true);
+        assert_eq!(menu.input.button(false), Some(find));
+
+        menu.paint_overlay([2560.0, 1080.0], 2.0, session, true);
+        assert_eq!(menu.targets[1].clip.h, scaled.h);
+        assert_eq!(menu.input.hover, None);
+
+        menu.paint_overlay([130.0, 100.0], 2.0, session, true);
+        assert_eq!(menu.targets[1].clip.h, bounds.h * 0.5);
+    }
+
+    #[test]
     fn menu_routes_create_resume_and_disconnect() {
         let files = GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-gui-tests/cstrike"));
         let mut menu = Menu::load(files, None, Default::default());
-        menu.paint([1280.0, 720.0], Session::default());
-        assert_eq!(menu.targets.len(), 8);
+        menu.paint([1280.0, 720.0], 1.0, Session::default());
+        assert_eq!(menu.targets.len(), 4);
         assert_eq!(Menu::hotkey("r", Session::default()), None);
-        let new_game = Menu::hotkey("G", Session::default()).unwrap();
+        let new_game = Menu::hotkey("N", Session::default()).unwrap();
         menu.activate(new_game);
         assert!(matches!(menu.utility.kind, Some(UtilityKind::Create)));
         menu.reset();
+        menu.activate(Menu::hotkey("f", Session::default()).unwrap());
+        assert!(matches!(menu.utility.kind, Some(UtilityKind::Servers)));
+        menu.reset();
         let active = Session { active: true };
-        menu.paint([1280.0, 720.0], active);
-        assert_eq!(menu.targets.len(), 10);
+        menu.paint([1280.0, 720.0], 1.0, active);
+        assert_eq!(menu.targets.len(), 6);
         assert_eq!(Menu::hotkey("r", active), Some(menu.targets[0].id));
         assert_eq!(Menu::hotkey("d", active), Some(menu.targets[1].id));
         assert!(matches!(
@@ -795,8 +729,7 @@ mod tests {
             menu.activate(menu.targets[1].id),
             Some(Action::Disconnect)
         ));
-        assert!(matches!(menu.activate(MINIMIZE), Some(Action::Minimize)));
-        menu.activate(CLOSE);
+        menu.activate(Menu::hotkey("q", active).unwrap());
         assert!(matches!(menu.utility.kind, Some(UtilityKind::Quit)));
     }
 }
