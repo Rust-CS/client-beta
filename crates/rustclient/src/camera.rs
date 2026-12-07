@@ -1,8 +1,6 @@
 use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
 
-/// Horizontal field of view, the stock `default_fov`.
-const HORIZONTAL_FOV_DEGREES: f32 = 90.0;
 const NEAR: f32 = 4.0;
 const FAR: f32 = 16384.0;
 const PITCH_LIMIT: f32 = 89.0;
@@ -35,10 +33,10 @@ impl Camera {
         self.yaw = (self.yaw + yaw_delta).rem_euclid(360.0);
     }
 
-    pub fn view_projection(&self, aspect: f32) -> Mat4 {
+    pub fn view_projection(&self, aspect: f32, horizontal_fov: f32) -> Mat4 {
         // The field of view is horizontal, so a wider window shows less
         // vertically instead of more horizontally.
-        let half_horizontal = (HORIZONTAL_FOV_DEGREES * 0.5).to_radians();
+        let half_horizontal = (horizontal_fov * 0.5).to_radians();
         let vertical = 2.0 * (half_horizontal.tan() / aspect).atan();
 
         let projection = proj::directx::perspective(vertical, aspect, NEAR, FAR);

@@ -121,6 +121,24 @@ impl Particles {
         }
     }
 
+    pub fn blood(&mut self, point: Vec3, direction: Vec3, amount: i32, color: [u8; 3], time: f32) {
+        let speed = amount as f32 * 2.0;
+        for _ in 0..amount.clamp(0, 96) {
+            let scatter = Vec3::new(
+                self.random.float(-0.3, 0.3),
+                self.random.float(-0.3, 0.3),
+                self.random.float(-0.2, 0.4),
+            );
+            self.particles.push(Particle {
+                origin: point,
+                velocity: (direction + scatter) * self.random.float(speed * 0.25, speed),
+                color,
+                die: time + self.random.float(0.2, 0.65),
+                tracer: false,
+            });
+        }
+    }
+
     /// Moves everything on to `time`, falling with `gravity`.
     pub fn step(&mut self, time: f32, gravity: f32) {
         let elapsed = self

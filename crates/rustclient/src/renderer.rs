@@ -10,6 +10,7 @@ use crate::animation::TextureAnimations;
 use crate::app::{MapState, Scene};
 use crate::brush_entities::{BrushEntity, Visible};
 use crate::gamma::{GammaTables, LIGHT_TABLE_SIZE};
+use crate::gui_renderer::{Draw, GuiRenderer};
 use crate::hud::{HudRect, HudRenderer};
 use crate::light_styles::STYLE_COUNT;
 use crate::lightmaps::LightmapAtlas;
@@ -67,7 +68,7 @@ pub enum Output {
     },
 }
 
-enum Target {
+pub(crate) enum Target {
     Surface(wgpu::Surface<'static>),
     Offscreen(wgpu::Texture),
 }
@@ -76,6 +77,7 @@ pub struct Renderer {
     studio: StudioRenderer,
     sprites: SpriteRenderer,
     hud: HudRenderer,
+    gui: Option<GuiRenderer>,
     particles: ParticleRenderer,
     target: Target,
     device: wgpu::Device,
@@ -190,6 +192,177 @@ pub enum Translucent {
     Sprite(usize),
 }
 
+pub(crate) async fn open_output(
+    output: Output,
+) -> Result<
+    (
+        Target,
+        wgpu::SurfaceConfiguration,
+        wgpu::Device,
+        wgpu::Queue,
+    ),
+    Box<dyn Error>,
+> {
+    let (instance, surface) = match &output {
+        Output::Window { window, .. } => {
+            let display = Box::new(window.clone());
+            let instance = wgpu::Instance::new(
+                wgpu::InstanceDescriptor::new_with_display_handle_from_env(display),
+            );
+            let surface = instance.create_surface(window.clone())?;
+            (instance, Some(surface))
+        }
+        Output::Offscreen { .. } => (
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        ),
+    };
+
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface.as_ref(),
+            ..Default::default()
+        })
+        .await?;
+    let info = adapter.get_info();
+    println!("gpu: {} ({:?})", info.name, info.backend);
+
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("rustclient"),
+            ..Default::default()
+        })
+        .await?;
+
+    let (target, config) = match (output, surface) {
+        (Output::Window { window, vsync }, Some(surface)) => {
+            let size = window.inner_size();
+            let mut config = surface
+                .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+                .ok_or("the GPU cannot present to this window")?;
+            if let Some(linear) = surface
+                .get_capabilities(&adapter)
+                .formats
+                .into_iter()
+                .find(|format| !format.has_srgb_suffix())
+            {
+                config.format = linear;
+            }
+            config.present_mode = if vsync {
+                wgpu::PresentMode::AutoVsync
+            } else {
+                wgpu::PresentMode::AutoNoVsync
+            };
+            // One queued frame instead of the default two: less input lag.
+            config.desired_maximum_frame_latency = 1;
+            surface.configure(&device, &config);
+            (Target::Surface(surface), config)
+        }
+        (Output::Window { .. }, None) => unreachable!("a window always gets a surface"),
+        (Output::Offscreen { width, height }, _) => {
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: TEXTURE_FORMAT,
+                width: width.max(1),
+                height: height.max(1),
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 1,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+                view_formats: Vec::new(),
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("offscreen"),
+                size: wgpu::Extent3d {
+                    width: config.width,
+                    height: config.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            (Target::Offscreen(texture), config)
+        }
+    };
+    Ok((target, config, device, queue))
+}
+
+pub(crate) fn read_offscreen(
+    target: &Target,
+    config: &wgpu::SurfaceConfiguration,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<(Vec<u8>, [u32; 2]), Box<dyn Error>> {
+    let Target::Offscreen(texture) = target else {
+        return Err("the frames go to a window".into());
+    };
+    let [width, height] = [config.width, config.height];
+    let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: u64::from(row * height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(height),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely())?;
+    let mapped = buffer.slice(..).get_mapped_range()?;
+    let pixels = mapped
+        .chunks_exact(row as usize)
+        .flat_map(|line| &line[..(width * 4) as usize])
+        .copied()
+        .collect();
+
+    Ok((pixels, [width, height]))
+}
+
+pub(crate) fn acquire(
+    target: &Target,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<Option<wgpu::SurfaceTexture>, ()> {
+    let frame = match target {
+        Target::Surface(surface) => match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
+            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                surface.configure(device, config);
+                Some(frame)
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                surface.configure(device, config);
+                return Err(());
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => return Err(()),
+        },
+        Target::Offscreen(_) => None,
+    };
+    Ok(frame)
+}
+
 impl Renderer {
     pub async fn new(
         output: Output,
@@ -204,95 +377,7 @@ impl Renderer {
             gamma,
         } = scene;
 
-        let (instance, surface) = match &output {
-            Output::Window { window, .. } => {
-                let display = Box::new(window.clone());
-                let instance = wgpu::Instance::new(
-                    wgpu::InstanceDescriptor::new_with_display_handle_from_env(display),
-                );
-                let surface = instance.create_surface(window.clone())?;
-                (instance, Some(surface))
-            }
-            Output::Offscreen { .. } => (
-                wgpu::Instance::new(
-                    wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
-                ),
-                None,
-            ),
-        };
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: surface.as_ref(),
-                ..Default::default()
-            })
-            .await?;
-        let info = adapter.get_info();
-        println!("gpu: {} ({:?})", info.name, info.backend);
-
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("rustclient"),
-                ..Default::default()
-            })
-            .await?;
-
-        let (target, config) = match (output, surface) {
-            (Output::Window { window, vsync }, Some(surface)) => {
-                let size = window.inner_size();
-                let mut config = surface
-                    .get_default_config(&adapter, size.width.max(1), size.height.max(1))
-                    .ok_or("the GPU cannot present to this window")?;
-                if let Some(linear) = surface
-                    .get_capabilities(&adapter)
-                    .formats
-                    .into_iter()
-                    .find(|format| !format.has_srgb_suffix())
-                {
-                    config.format = linear;
-                }
-                config.present_mode = if vsync {
-                    wgpu::PresentMode::AutoVsync
-                } else {
-                    wgpu::PresentMode::AutoNoVsync
-                };
-                // One queued frame instead of the default two: less input lag.
-                config.desired_maximum_frame_latency = 1;
-                surface.configure(&device, &config);
-                (Target::Surface(surface), config)
-            }
-            (Output::Window { .. }, None) => unreachable!("a window always gets a surface"),
-            (Output::Offscreen { width, height }, _) => {
-                let config = wgpu::SurfaceConfiguration {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    format: TEXTURE_FORMAT,
-                    width: width.max(1),
-                    height: height.max(1),
-                    present_mode: wgpu::PresentMode::Fifo,
-                    desired_maximum_frame_latency: 1,
-                    alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-                    color_space: wgpu::SurfaceColorSpace::Auto,
-                    view_formats: Vec::new(),
-                };
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("offscreen"),
-                    size: wgpu::Extent3d {
-                        width: config.width,
-                        height: config.height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: config.format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                });
-                (Target::Offscreen(texture), config)
-            }
-        };
+        let (target, config, device, queue) = open_output(output).await?;
 
         let depth_view = create_depth_view(&device, &config);
 
@@ -354,14 +439,28 @@ impl Renderer {
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
         });
 
+        let (filter, mipmap, anisotropy_clamp) =
+            if map.settings.borrow().get("gl_texture_filter") == "1" {
+                (
+                    wgpu::FilterMode::Linear,
+                    wgpu::MipmapFilterMode::Linear,
+                    ANISOTROPY,
+                )
+            } else {
+                (
+                    wgpu::FilterMode::Nearest,
+                    wgpu::MipmapFilterMode::Nearest,
+                    1,
+                )
+            };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: ANISOTROPY,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_filter: mipmap,
+            anisotropy_clamp,
             ..Default::default()
         });
 
@@ -519,6 +618,7 @@ impl Renderer {
             studio,
             sprites,
             hud,
+            gui: None,
             particles,
             target,
             device,
@@ -552,6 +652,10 @@ impl Renderer {
         [self.config.width as f32, self.config.height as f32]
     }
 
+    pub fn set_vsync(&mut self, enabled: bool) {
+        set_vsync(&self.target, &self.device, &mut self.config, enabled);
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -565,23 +669,19 @@ impl Renderer {
         self.depth_view = create_depth_view(&self.device, &self.config);
     }
 
+    pub fn prepare_gui(&mut self, paints: &[Draw]) {
+        let size = self.size();
+        if paints.is_empty() && self.gui.is_none() {
+            return;
+        }
+        self.gui
+            .get_or_insert_with(|| GuiRenderer::new(&self.device, &self.queue, self.config.format))
+            .prepare(&self.device, &self.queue, size, paints);
+    }
+
     pub fn render(&mut self, input: &FrameInput) {
-        let frame = match &self.target {
-            Target::Surface(surface) => match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame) => Some(frame),
-                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                    surface.configure(&self.device, &self.config);
-                    Some(frame)
-                }
-                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                    surface.configure(&self.device, &self.config);
-                    return;
-                }
-                wgpu::CurrentSurfaceTexture::Timeout
-                | wgpu::CurrentSurfaceTexture::Occluded
-                | wgpu::CurrentSurfaceTexture::Validation => return,
-            },
-            Target::Offscreen(_) => None,
+        let Ok(frame) = acquire(&self.target, &self.device, &self.config) else {
+            return;
         };
 
         let uniform = FrameUniform {
@@ -709,6 +809,9 @@ impl Renderer {
             self.hud.draw(&mut pass);
         }
 
+        if let Some(gui) = &self.gui {
+            gui.draw(&mut encoder, &view, wgpu::LoadOp::Load);
+        }
         self.queue.submit([encoder.finish()]);
         if let Some(frame) = frame {
             self.queue.present(frame);
@@ -717,43 +820,7 @@ impl Renderer {
 
     /// The RGBA texels of the offscreen target, row by row from the top.
     pub fn read_offscreen(&self) -> Result<(Vec<u8>, [u32; 2]), Box<dyn Error>> {
-        let Target::Offscreen(texture) = &self.target else {
-            return Err("the frames go to a window".into());
-        };
-        let [width, height] = [self.config.width, self.config.height];
-        let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: u64::from(row * height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: Some(height),
-                },
-            },
-            texture.size(),
-        );
-        self.queue.submit([encoder.finish()]);
-
-        buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::PollType::wait_indefinitely())?;
-        let mapped = buffer.slice(..).get_mapped_range()?;
-        let pixels = mapped
-            .chunks_exact(row as usize)
-            .flat_map(|line| &line[..(width * 4) as usize])
-            .copied()
-            .collect();
-
-        Ok((pixels, [width, height]))
+        read_offscreen(&self.target, &self.config, &self.device, &self.queue)
     }
 
     /// Waits until the GPU has finished every submitted frame.
@@ -1374,4 +1441,23 @@ fn create_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+pub fn set_vsync(
+    target: &Target,
+    device: &wgpu::Device,
+    config: &mut wgpu::SurfaceConfiguration,
+    enabled: bool,
+) {
+    let mode = if enabled {
+        wgpu::PresentMode::AutoVsync
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    };
+    if let Target::Surface(surface) = target
+        && config.present_mode != mode
+    {
+        config.present_mode = mode;
+        surface.configure(device, config);
+    }
 }

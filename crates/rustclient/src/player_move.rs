@@ -12,6 +12,8 @@ use crate::world_trace::{Hull, Trace, WorldTrace};
 pub struct MoveVars {
     pub gravity: f32,
     pub friction: f32,
+    pub edge_friction: f32,
+    pub water_friction: f32,
     pub stop_speed: f32,
     pub accelerate: f32,
     pub air_accelerate: f32,
@@ -24,6 +26,8 @@ impl Default for MoveVars {
         MoveVars {
             gravity: 800.0,
             friction: 4.0,
+            edge_friction: 2.0,
+            water_friction: 1.0,
             stop_speed: 75.0,
             accelerate: 5.0,
             air_accelerate: 10.0,
@@ -51,8 +55,7 @@ const DUCK_SPEED_SCALE: f32 = 0.333;
 const WALK_SPEED_SCALE: f32 = 0.52;
 /// Air acceleration is aimed at no more than this speed.
 const AIR_WISH_SPEED: f32 = 30.0;
-/// The view moves to its new height at this many units a second.
-const VIEW_HEIGHT_SPEED: f32 = 5.0 / 0.4 * 2.0;
+const DUCK_TIME: f32 = 0.4;
 const MAX_CLIP_PLANES: usize = 5;
 const MAX_BUMPS: usize = 4;
 /// Movement runs in steps no longer than this, as at 100 frames a second.
@@ -76,6 +79,10 @@ pub struct Solids<'a> {
     pub world: &'a WorldTrace,
     /// Brush models by model index and origin.
     pub brushes: Vec<(usize, Vec3)>,
+    pub ladders: Vec<(usize, Vec3, Vec3)>,
+    pub water: Vec<(usize, Vec3)>,
+    pub friction_volumes: Vec<(usize, Vec3, f32)>,
+    pub movers: Vec<(usize, Vec3, Vec3)>,
 }
 
 impl Solids<'_> {
@@ -93,6 +100,35 @@ impl Solids<'_> {
             }
         }
         best
+    }
+
+    pub fn liquid(&self, point: Vec3) -> Option<i32> {
+        let contents = self.world.point_contents(point);
+        match contents {
+            bsp::contents::LAVA..=bsp::contents::WATER => Some(contents),
+            -14..=-9 => Some(bsp::contents::WATER),
+            bsp::contents::EMPTY
+                if self.water.iter().any(|&(model, origin)| {
+                    self.world.model_contains(model, Hull::Point, origin, point)
+                }) =>
+            {
+                Some(bsp::contents::WATER)
+            }
+            _ => None,
+        }
+    }
+
+    fn ground_motion(&self, hull: Hull, point: Vec3) -> Vec3 {
+        let end = point - Vec3::Z * 2.0;
+        let ground = self.trace(hull, point, end);
+        self.movers
+            .iter()
+            .find_map(|&(model, origin, velocity)| {
+                let hit = self.world.trace_model(model, hull, origin, point, end);
+                (hit.hit() && hit.normal.z >= GROUND_NORMAL && hit.fraction == ground.fraction)
+                    .then_some(velocity)
+            })
+            .unwrap_or(Vec3::ZERO)
     }
 
     fn is_solid(&self, hull: Hull, point: Vec3) -> bool {
@@ -113,6 +149,15 @@ pub struct Player {
     /// The jump key was down last frame: holding it does not jump again.
     jump_held: bool,
     pub max_speed: f32,
+    pub surface_friction: f32,
+    pub fall_speed: f32,
+    pub landed: f32,
+    pub jumped: bool,
+    pub water_level: u8,
+    duck_time: f32,
+    pub stamina: f32,
+    water_jump: f32,
+    pub ladder: bool,
 }
 
 impl Player {
@@ -126,6 +171,15 @@ impl Player {
             view_height: VIEW_HEIGHT,
             jump_held: false,
             max_speed: 250.0,
+            surface_friction: 1.0,
+            fall_speed: 0.0,
+            landed: 0.0,
+            jumped: false,
+            water_level: 0,
+            duck_time: 0.0,
+            stamina: 0.0,
+            water_jump: 0.0,
+            ladder: false,
         }
     }
 
@@ -141,42 +195,143 @@ impl Player {
         }
     }
 
-    /// Moves the player through `seconds` looking along `yaw`.
+    /// Moves the player through `seconds` at the given yaw and pitch.
     pub fn advance(
         &mut self,
         solids: &Solids,
         vars: &MoveVars,
-        yaw: f32,
+        angles: (f32, f32),
         input: MoveInput,
         seconds: f32,
     ) {
+        self.jumped = false;
+        self.landed = 0.0;
         let mut left = seconds.min(0.25);
         while left > 0.0 {
             let step = left.min(MAX_STEP);
-            self.step(solids, vars, yaw, input, step);
+            self.step(solids, vars, angles, input, step);
             left -= step;
         }
     }
 
-    /// `PM_PlayerMove` for a walking player out of water.
+    pub fn from_server(data: &protocol::state::Fields, jump_held: bool) -> Self {
+        let mut player = Self::standing_at(Vec3::ZERO);
+        player.origin = Vec3::from_array(data.vec3("origin"));
+        player.velocity = Vec3::from_array(data.vec3("velocity"));
+        let flags = data.i32("flags");
+        player.on_ground = flags & (1 << 9) != 0;
+        player.ducked = flags & (1 << 14) != 0;
+        player.view_height = data.f32("view_ofs[2]");
+        player.max_speed = data.f32("maxspeed");
+        player.stamina = data.f32("fuser2");
+        player.water_jump = data.f32("waterjumptime") * 0.001;
+        player.jump_held = jump_held;
+        if data.i32("bInDuck") != 0 {
+            player.duck_time = (1000.0 - data.f32("flDuckTime")) * 0.001;
+        }
+        player
+    }
+
+    pub fn command(
+        &mut self,
+        solids: &Solids,
+        vars: &MoveVars,
+        input: crate::live::Input,
+        msec: u8,
+    ) {
+        use crate::live::button;
+        let axes = glam::Vec2::new(input.forward, input.side);
+        let scale = axes.length().max(self.max_speed).max(1.0);
+        self.jumped = false;
+        self.landed = 0.0;
+        let movement = MoveInput {
+            forward: axes.x / scale,
+            side: axes.y / scale,
+            jump: input.buttons & button::JUMP != 0,
+            duck: input.buttons & button::DUCK != 0,
+            walk: false,
+        };
+        let angles = (input.angles.y, input.angles.x);
+        // The server runs commands longer than 50 ms in two equal halves.
+        let steps = if msec > 50 { 2 } else { 1 };
+        let dt = f32::from(msec / steps) * 0.001;
+        for _ in 0..steps {
+            self.step(solids, vars, angles, movement, dt);
+        }
+    }
+
     fn step(
         &mut self,
         solids: &Solids,
         vars: &MoveVars,
-        yaw: f32,
+        angles: (f32, f32),
         input: MoveInput,
         frame_time: f32,
     ) {
+        let (yaw, pitch) = angles;
+        self.stamina = (self.stamina - frame_time * 1000.0).max(0.0);
         self.categorize(solids);
-        self.duck(solids, input.duck);
-
-        let target = if self.ducked {
-            DUCK_VIEW_HEIGHT
+        for &(model, origin, friction) in &solids.friction_volumes {
+            if solids
+                .world
+                .model_contains(model, self.hull(), origin, self.origin)
+            {
+                self.surface_friction = friction;
+            }
+        }
+        let ground_motion = if self.on_ground {
+            solids.ground_motion(self.hull(), self.origin)
         } else {
-            VIEW_HEIGHT
+            Vec3::ZERO
         };
-        let change = VIEW_HEIGHT_SPEED * frame_time;
-        self.view_height += (target - self.view_height).clamp(-change, change);
+        let duck_speed = self.ducked || self.duck_time > 0.0 || input.duck;
+        self.duck(solids, input.duck, frame_time);
+        let (sin, cos) = yaw.to_radians().sin_cos();
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let flat = Vec3::new(cos, sin, 0.0);
+        let forward = flat * cp - Vec3::Z * sp;
+        let right = Vec3::new(sin, -cos, 0.0);
+        if !input.jump {
+            self.jump_held = false;
+        }
+        if self.climb(solids, forward, right, input, frame_time) {
+            return;
+        }
+        if self.water_level == 2
+            && self.water_jump == 0.0
+            && self.velocity.z >= -180.0
+            && self.velocity.dot(flat) >= 0.0
+        {
+            let start = self.origin + Vec3::Z * 8.0;
+            let wall = solids.trace(Hull::Point, start, start + flat * 24.0);
+            let top = self.origin + Vec3::Z * self.half_height();
+            if wall.hit()
+                && wall.normal.z.abs() < 0.1
+                && !solids.trace(Hull::Point, top, top + flat * 24.0).hit()
+            {
+                self.velocity = -wall.normal * 50.0 + Vec3::Z * 225.0;
+                self.water_jump = 2.0;
+                self.jump_held = true;
+            }
+        }
+        if self.water_jump > 0.0 && self.water_level > 0 && self.velocity.z >= 0.0 {
+            self.water_jump = (self.water_jump - frame_time).max(0.0);
+            self.velocity.z -= vars.gravity * frame_time;
+            self.fly(solids, frame_time);
+            self.categorize(solids);
+            return;
+        }
+        self.water_jump = 0.0;
+        if self.water_level >= 2 {
+            self.swim(
+                solids,
+                vars,
+                forward * input.forward + right * input.side,
+                input,
+                frame_time,
+            );
+            return;
+        }
 
         // Half the gravity before the move and half after it is exact for
         // steady acceleration.
@@ -185,28 +340,42 @@ impl Player {
         }
         if input.jump {
             self.jump();
+            if self.jumped {
+                self.velocity.z -= vars.gravity * 0.5 * frame_time;
+            }
+            self.jump_held = true;
         } else {
             self.jump_held = false;
         }
         if self.on_ground {
             self.velocity.z = 0.0;
-            self.friction(vars, frame_time);
+            self.friction(solids, vars, frame_time);
         }
         self.clamp_velocity(vars);
+        if !self.on_ground {
+            self.fall_speed = self.fall_speed.max(-self.velocity.z);
+        }
 
         let (wish_direction, wish_speed) = self.wish(yaw, input);
+        let wish_speed = wish_speed * if duck_speed { DUCK_SPEED_SCALE } else { 1.0 };
         if self.on_ground {
             self.walk(solids, vars, wish_direction, wish_speed, frame_time);
         } else {
             self.air(solids, vars, wish_direction, wish_speed, frame_time);
         }
 
+        if ground_motion != Vec3::ZERO {
+            let end = self.origin + ground_motion * frame_time;
+            self.origin = solids.trace(self.hull(), self.origin, end).end;
+        }
         self.categorize(solids);
         self.clamp_velocity(vars);
         if !self.on_ground {
             self.velocity.z -= vars.gravity * 0.5 * frame_time;
         } else {
             self.velocity.z = 0.0;
+            self.landed = self.landed.max(self.fall_speed);
+            self.fall_speed = 0.0;
         }
     }
 
@@ -219,9 +388,6 @@ impl Player {
         if input.walk {
             speed *= WALK_SPEED_SCALE;
         }
-        if self.ducked {
-            speed *= DUCK_SPEED_SCALE;
-        }
         let wish = (forward * input.forward + right * input.side) * speed;
         let length = wish.length();
         if length < 1e-4 {
@@ -233,39 +399,161 @@ impl Player {
     /// `PM_CategorizePosition`: stands on what lies just below, unless
     /// rising fast.
     fn categorize(&mut self, solids: &Solids) {
-        if self.velocity.z > LEAVE_GROUND_SPEED {
+        let feet = self.origin - Vec3::Z * (self.half_height() - 1.0);
+        self.water_level = if solids.liquid(feet).is_none() {
+            0
+        } else if solids.liquid(self.origin).is_none() {
+            1
+        } else if solids.liquid(self.eyes()).is_none() {
+            2
+        } else {
+            3
+        };
+        if self.velocity.z > LEAVE_GROUND_SPEED || self.water_jump > 0.0 {
             self.on_ground = false;
             return;
         }
         let below = self.origin - Vec3::new(0.0, 0.0, 2.0);
         let trace = solids.trace(self.hull(), self.origin, below);
         self.on_ground = trace.hit() && trace.normal.z >= GROUND_NORMAL;
-        if self.on_ground && !trace.start_solid && !trace.all_solid {
+        if self.on_ground && self.water_level < 2 && !trace.start_solid && !trace.all_solid {
             self.origin = trace.end;
         }
     }
 
-    /// `PM_Duck`, at once: the hull shrinks around the feet on the
-    /// ground, around the head in the air, and grows back where there is
-    /// room.
-    fn duck(&mut self, solids: &Solids, wants: bool) {
-        let shift = Vec3::new(0.0, 0.0, DUCK_HULL_SHIFT);
+    fn half_height(&self) -> f32 {
+        if self.ducked { 18.0 } else { 36.0 }
+    }
+
+    fn duck(&mut self, solids: &Solids, wants: bool, frame_time: f32) {
+        let shift = Vec3::Z * DUCK_HULL_SHIFT;
         if wants && !self.ducked {
-            if self.on_ground {
-                self.origin -= shift;
-            }
-            self.ducked = true;
-        } else if !wants && self.ducked {
-            let standing = if self.on_ground {
-                self.origin + shift
+            let time = self.duck_time;
+            self.duck_time += frame_time;
+            if time >= DUCK_TIME || !self.on_ground {
+                if self.on_ground {
+                    self.origin -= shift;
+                }
+                self.ducked = true;
+                self.duck_time = 0.0;
+                self.view_height = DUCK_VIEW_HEIGHT;
             } else {
-                self.origin
-            };
-            if !solids.is_solid(Hull::Standing, standing) {
+                let t = time / DUCK_TIME;
+                let eased = t * t * (3.0 - 2.0 * t);
+                self.view_height =
+                    VIEW_HEIGHT + eased * (DUCK_VIEW_HEIGHT - DUCK_HULL_SHIFT - VIEW_HEIGHT);
+            }
+        } else if !wants {
+            let standing = self.origin
+                + if self.ducked && self.on_ground {
+                    shift
+                } else {
+                    Vec3::ZERO
+                };
+            if !self.ducked || !solids.is_solid(Hull::Standing, standing) {
                 self.origin = standing;
                 self.ducked = false;
+                self.duck_time = 0.0;
+                self.view_height = VIEW_HEIGHT;
             }
         }
+    }
+
+    fn swim(
+        &mut self,
+        solids: &Solids,
+        vars: &MoveVars,
+        direction: Vec3,
+        input: MoveInput,
+        dt: f32,
+    ) {
+        if input.jump {
+            self.velocity.z = match solids.liquid(self.origin) {
+                Some(bsp::contents::SLIME) => 80.0,
+                Some(bsp::contents::LAVA) => 50.0,
+                _ => 100.0,
+            };
+        }
+        let wish = if direction == Vec3::ZERO && !input.jump {
+            -Vec3::Z * 60.0
+        } else {
+            direction * self.max_speed
+        };
+        let speed = wish.length().min(self.max_speed) * 0.8;
+        self.velocity *= (1.0 - vars.water_friction * self.surface_friction * dt).max(0.0);
+        let add = (speed - self.velocity.length()).max(0.0);
+        self.velocity += wish.normalize_or_zero()
+            * add.min(vars.accelerate * self.surface_friction * speed * dt);
+        let end = self.origin + self.velocity * dt;
+        let trace = solids.trace(self.hull(), end + Vec3::Z * (vars.step_size + 1.0), end);
+        if !trace.start_solid && !trace.all_solid {
+            self.origin = trace.end;
+        } else {
+            self.fly(solids, dt);
+        }
+        self.categorize(solids);
+        self.fall_speed = 0.0;
+    }
+
+    fn climb(
+        &mut self,
+        solids: &Solids,
+        forward: Vec3,
+        right: Vec3,
+        input: MoveInput,
+        dt: f32,
+    ) -> bool {
+        let direction = forward * input.forward + right * input.side;
+        let normal = solids.ladders.iter().find_map(|&(model, origin, center)| {
+            if !solids
+                .world
+                .model_contains(model, self.hull(), origin, self.origin)
+            {
+                return None;
+            }
+            let trace = |start, end| {
+                solids
+                    .world
+                    .trace_model(model, Hull::Point, origin, start, end)
+            };
+            let hit = trace(self.origin, center);
+            if hit.normal != Vec3::ZERO {
+                return Some(hit.normal);
+            }
+            [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y]
+                .into_iter()
+                .map(|axis| trace(self.origin + axis * 64.0, self.origin))
+                .filter(|hit| !hit.start_solid && hit.normal != Vec3::ZERO)
+                .max_by(|a, b| a.fraction.total_cmp(&b.fraction))
+                .map(|hit| hit.normal)
+        });
+        let Some(normal) = normal.filter(|&normal| self.ladder || direction.dot(normal) < 0.0)
+        else {
+            self.ladder = false;
+            return false;
+        };
+        if self.jump_held && self.velocity.dot(normal) > 0.0 {
+            return false;
+        }
+        if input.jump && !self.jump_held {
+            self.ladder = false;
+            self.jump_held = true;
+            self.velocity = normal * 270.0;
+            self.fly(solids, dt);
+            return true;
+        }
+        self.ladder = true;
+        let speed = self.max_speed.min(200.0) * if self.ducked { DUCK_SPEED_SCALE } else { 1.0 };
+        let into = direction.dot(normal);
+        let up = normal.cross(Vec3::Z.cross(normal).normalize_or_zero());
+        self.velocity = (direction - normal * into - up * into) * speed;
+        if self.on_ground && into > 0.0 {
+            self.velocity += normal * 200.0;
+        }
+        self.fly(solids, dt);
+        self.categorize(solids);
+        self.fall_speed = 0.0;
+        true
     }
 
     /// `PM_Jump`: once a press, from the ground.
@@ -275,17 +563,26 @@ impl Player {
         }
         self.jump_held = true;
         self.on_ground = false;
-        self.velocity.z = JUMP_SPEED;
+        self.jumped = true;
+        self.velocity.z = JUMP_SPEED * (1.0 - self.stamina * 0.00019);
+        self.stamina = 1315.7894;
     }
 
     /// `PM_Friction`: slows down, slow movement stopping faster.
-    fn friction(&mut self, vars: &MoveVars, frame_time: f32) {
+    fn friction(&mut self, solids: &Solids, vars: &MoveVars, frame_time: f32) {
         let speed = self.velocity.length();
         if speed < 0.1 {
             return;
         }
         let control = speed.max(vars.stop_speed);
-        let drop = control * vars.friction * frame_time;
+        let edge = self.origin + self.velocity * (16.0 / speed) - Vec3::Z * self.half_height();
+        let ground = solids.trace(self.hull(), edge, edge - Vec3::Z * 34.0);
+        let friction = if ground.hit() || ground.start_solid {
+            vars.friction
+        } else {
+            vars.friction * vars.edge_friction
+        };
+        let drop = control * friction * self.surface_friction * frame_time;
         self.velocity *= (speed - drop).max(0.0) / speed;
     }
 
@@ -317,7 +614,13 @@ impl Player {
         frame_time: f32,
     ) {
         self.velocity.z = 0.0;
-        self.accelerate(direction, wish_speed, vars.accelerate, frame_time);
+        self.velocity *= 1.0 - self.stamina * 0.00019;
+        self.accelerate(
+            direction,
+            wish_speed,
+            vars.accelerate * self.surface_friction,
+            frame_time,
+        );
         self.velocity.z = 0.0;
         if self.velocity.length() < 1.0 {
             self.velocity = Vec3::ZERO;
@@ -378,7 +681,8 @@ impl Player {
     ) {
         let add = wish_speed.min(AIR_WISH_SPEED) - self.velocity.dot(direction);
         if add > 0.0 {
-            let speed = (vars.air_accelerate * wish_speed * frame_time).min(add);
+            let speed =
+                (vars.air_accelerate * self.surface_friction * wish_speed * frame_time).min(add);
             self.velocity += direction * speed;
         }
         self.fly(solids, frame_time);
@@ -478,10 +782,14 @@ mod tests {
         let solids = Solids {
             world,
             brushes: Vec::new(),
+            ladders: Vec::new(),
+            water: Vec::new(),
+            friction_volumes: Vec::new(),
+            movers: Vec::new(),
         };
         let mut left = seconds;
         while left > 0.0 {
-            player.advance(&solids, &MoveVars::default(), 0.0, input, 0.01);
+            player.advance(&solids, &MoveVars::default(), (0.0, 0.0), input, 0.01);
             left -= 0.01;
         }
     }
@@ -548,6 +856,64 @@ mod tests {
         assert!(player.velocity.x < 250.0 * DUCK_SPEED_SCALE + 1.0);
     }
 
+    #[test]
+    fn water_level_and_swimming_use_bsp_contents() {
+        let world = crate::world_trace::tests::pool(60.0);
+        let mut player = Player::standing_at(Vec3::ZERO);
+        run(&mut player, &world, MoveInput::default(), 0.01);
+        assert_eq!(player.water_level, 3);
+        player.origin.z = 48.0;
+        run(&mut player, &world, MoveInput::default(), 0.01);
+        assert_eq!(player.water_level, 2);
+        let height = player.origin.z;
+        run(
+            &mut player,
+            &world,
+            MoveInput {
+                jump: true,
+                ..MoveInput::default()
+            },
+            0.08,
+        );
+        assert!(player.origin.z > height + 5.0);
+        player.origin.z = 65.0;
+        run(&mut player, &world, MoveInput::default(), 0.01);
+        assert_eq!(player.water_level, 1);
+    }
+
+    #[test]
+    fn touching_a_ladder_with_forward_intent_climbs_and_jump_detaches() {
+        let world = crate::world_trace::tests::ladder();
+        let solids = Solids {
+            world: &world,
+            brushes: Vec::new(),
+            ladders: vec![(1, Vec3::ZERO, Vec3::new(2.0, 0.0, 70.0))],
+            water: Vec::new(),
+            friction_volumes: Vec::new(),
+            movers: Vec::new(),
+        };
+        let mut player = Player::standing_at(Vec3::NEG_X * 10.0);
+        let vars = MoveVars::default();
+        let forward = MoveInput {
+            forward: 1.0,
+            ..MoveInput::default()
+        };
+        player.advance(&solids, &vars, (0.0, -25.0), forward, 0.1);
+        assert!(player.ladder && player.origin.z > 56.0);
+        player.advance(
+            &solids,
+            &vars,
+            (0.0, -25.0),
+            MoveInput {
+                jump: true,
+                ..forward
+            },
+            0.01,
+        );
+        assert!(!player.ladder);
+        assert!(player.velocity.x < -260.0);
+    }
+
     /// Walks around a real map given by `RUSTCLIENT_MAP`; run by hand.
     #[test]
     #[ignore]
@@ -566,6 +932,10 @@ mod tests {
         let solids = Solids {
             world: &world,
             brushes: Vec::new(),
+            ladders: Vec::new(),
+            water: Vec::new(),
+            friction_volumes: Vec::new(),
+            movers: Vec::new(),
         };
         let vars = MoveVars::default();
         for (yaw, seconds) in [
@@ -581,7 +951,7 @@ mod tests {
             };
             let mut left: f32 = seconds;
             while left > 0.0 {
-                player.advance(&solids, &vars, yaw, input, 0.016);
+                player.advance(&solids, &vars, (yaw, 0.0), input, 0.016);
                 left -= 0.016;
             }
             println!(

@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 bsp = { path = "../bsp" }
 demo = { path = "../demo" }
+gui = { path = "../gui" }
+ab_glyph = "0.2"
 protocol = { path = "../protocol" }
 sprite = { path = "../sprite" }
 studio = { path = "../studio" }

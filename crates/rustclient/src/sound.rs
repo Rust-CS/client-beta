@@ -15,6 +15,8 @@ use crate::game_files::GameFiles;
 
 /// The rate the mix runs at; the game's sounds are 11025 or 22050 Hz.
 const OUTPUT_RATE: u32 = 22050;
+/// How far the mix may run ahead of the clock.
+const AHEAD: std::time::Duration = std::time::Duration::from_millis(50);
 /// Frames mixed at a time.
 const CHUNK: usize = 256;
 /// `sound_nominal_clip_dist`: the distance at which an attenuation of 1
@@ -60,6 +62,7 @@ struct Shared {
     voices: Vec<Voice>,
     listener: Vec3,
     right: Vec3,
+    volume: Option<f32>,
 }
 
 pub struct Sound {
@@ -99,6 +102,12 @@ impl Sound {
     }
 
     /// Where the listener is and which way is right.
+    pub fn set_volume(&self, volume: f32) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.volume = Some(volume);
+        }
+    }
+
     pub fn set_listener(&self, origin: Vec3, right: Vec3) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.listener = origin;
@@ -227,12 +236,23 @@ fn spawn_output() -> Option<Child> {
 fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
     let mut mix = vec![0.0f32; CHUNK * 2];
     let mut bytes = vec![0u8; CHUNK * 4];
+    // The pipe holds far more than a player should wait for, so the mix
+    // is kept only `AHEAD` of the clock instead of filling it: a sound
+    // then starts within that time of the shot that caused it.
+    let start = std::time::Instant::now();
+    let mut mixed = 0u64;
     loop {
+        let due = std::time::Duration::from_secs_f64(mixed as f64 / f64::from(OUTPUT_RATE));
+        if let Some(wait) = due.checked_sub(start.elapsed() + AHEAD) {
+            std::thread::sleep(wait);
+        }
+        mixed += CHUNK as u64;
         mix.fill(0.0);
         if let Ok(mut shared) = shared.lock() {
             let (listener, right) = (shared.listener, shared.right);
+            let volume = shared.volume.unwrap_or(MASTER_VOLUME);
             shared.voices.retain_mut(|voice| {
-                let (left_gain, right_gain) = spatialize(voice, listener, right);
+                let (left_gain, right_gain) = spatialize(voice, listener, right, volume);
                 for frame in 0..CHUNK {
                     let index = voice.position as usize;
                     let Some(&sample) = voice.clip.samples.get(index) else {
@@ -257,8 +277,8 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
 
 /// `S_SpatializeChannel`: fades with distance by the attenuation and
 /// leans to the side the sound comes from.
-fn spatialize(voice: &Voice, listener: Vec3, right: Vec3) -> (f32, f32) {
-    let gain = voice.volume * MASTER_VOLUME;
+fn spatialize(voice: &Voice, listener: Vec3, right: Vec3, master_volume: f32) -> (f32, f32) {
+    let gain = voice.volume * master_volume;
     let Some(origin) = voice.origin else {
         return (gain, gain);
     };
@@ -415,9 +435,19 @@ mod tests {
             attenuation: ATTENUATION_NORMAL,
         };
         let right = Vec3::new(0.0, -1.0, 0.0);
-        let (left, right_gain) = spatialize(&voice(Vec3::new(0.0, -100.0, 0.0)), Vec3::ZERO, right);
+        let (left, right_gain) = spatialize(
+            &voice(Vec3::new(0.0, -100.0, 0.0)),
+            Vec3::ZERO,
+            right,
+            MASTER_VOLUME,
+        );
         assert!(right_gain > left);
-        let (far, _) = spatialize(&voice(Vec3::new(2000.0, 0.0, 0.0)), Vec3::ZERO, right);
+        let (far, _) = spatialize(
+            &voice(Vec3::new(2000.0, 0.0, 0.0)),
+            Vec3::ZERO,
+            right,
+            MASTER_VOLUME,
+        );
         assert_eq!(far, 0.0);
     }
 }

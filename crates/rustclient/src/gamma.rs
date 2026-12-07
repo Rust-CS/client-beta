@@ -2,9 +2,11 @@
 //! at the stock cvar values.
 
 /// `gamma`, `texgamma`, `lightgamma` and `brightness` at their defaults.
+#[cfg(test)]
 const GAMMA: f32 = 2.5;
 const TEXTURE_GAMMA: f32 = 2.0;
 const LIGHT_GAMMA: f32 = 2.5;
+#[cfg(test)]
 const BRIGHTNESS: f32 = 0.0;
 
 pub const LIGHT_TABLE_SIZE: usize = 1024;
@@ -20,8 +22,13 @@ pub struct GammaTables {
 }
 
 impl GammaTables {
+    #[cfg(test)]
     pub fn stock() -> Self {
-        Self::build(GAMMA, BRIGHTNESS, TEXTURE_GAMMA, LIGHT_GAMMA)
+        Self::adjusted(GAMMA, BRIGHTNESS)
+    }
+
+    pub fn adjusted(gamma: f32, brightness: f32) -> Self {
+        Self::build(gamma, brightness, TEXTURE_GAMMA, LIGHT_GAMMA)
     }
 
     /// The float and double steps mirror the original, so the tables match

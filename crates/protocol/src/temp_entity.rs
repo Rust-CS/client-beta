@@ -83,6 +83,7 @@ pub struct TempEntity {
     pub start_entity: i32,
     pub end_entity: i32,
     pub model: i32,
+    pub secondary_model: i32,
     pub decal: i32,
     pub start_frame: i32,
     pub frame_rate: f32,
@@ -354,7 +355,7 @@ pub fn read(reader: &mut BitReader) -> Result<TempEntity, ProtocolError> {
         BLOOD_SPRITE => {
             te.origin = reader.coords()?;
             te.model = i32::from(reader.i16()?);
-            te.decal = i32::from(reader.i16()?);
+            te.secondary_model = i32::from(reader.i16()?);
             te.color[0] = reader.u8()?;
             te.scale = f32::from(reader.u8()?);
         }
@@ -461,4 +462,21 @@ fn read_text_message(reader: &mut BitReader) -> Result<TextMessage, ProtocolErro
         effect_time,
         text: reader.string()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blood_sprite_carries_separate_spray_and_drop_models() {
+        let mut reader =
+            BitReader::new(&[kind::BLOOD_SPRITE, 0, 0, 0, 0, 0, 0, 30, 0, 31, 0, 247, 8]);
+        let effect = read(&mut reader).unwrap();
+        assert_eq!(
+            (effect.model, effect.secondary_model, effect.decal),
+            (30, 31, 0)
+        );
+        assert_eq!((effect.color[0], effect.scale), (247, 8.0));
+    }
 }

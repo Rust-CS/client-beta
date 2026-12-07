@@ -186,6 +186,20 @@ impl EntityTracks {
         }
     }
 
+    pub fn velocity(&self, number: u16) -> Vec3 {
+        let Some(track) = self.tracks.get(&number) else {
+            return Vec3::ZERO;
+        };
+        let newest = track.at(0);
+        let previous = track.at(1);
+        let dt = newest.time - previous.time;
+        if previous.time > 0.0 && dt > 0.0 {
+            (newest.origin - previous.origin) / dt
+        } else {
+            Vec3::ZERO
+        }
+    }
+
     /// The animation time the entity's frame counts from: the message
     /// time for those smoothed by it.
     pub fn anim_time(&self, number: u16) -> Option<f32> {

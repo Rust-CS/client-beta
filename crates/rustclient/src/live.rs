@@ -18,11 +18,23 @@ use protocol::wire::{Munge, crc32, move_checksum};
 
 use crate::demo_player::DemoPlayer;
 use crate::game_files::GameFiles;
+use crate::live_hud::LiveHud;
+use crate::settings::Client as SettingsClient;
 
 const CONNECTIONLESS: [u8; 4] = [255; 4];
-const USERINFO: &str = r"\name\RustPlayer\model\gsg9\topcolor\0\bottomcolor\0\rate\25000\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
+const USERINFO: &str = r"\model\gsg9\topcolor\0\bottomcolor\0\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_INTERVAL: Duration = Duration::from_millis(16);
+const FL_SPECTATOR: i32 = 1 << 26;
+
+/// The game DLL initially reports an intro camera with positive health.
+pub fn player_is_playable(data: &Fields) -> bool {
+    data.i32("health") > 0
+        && data.i32("deadflag") == 0
+        && data.i32("flags") & FL_SPECTATOR == 0
+        && data.i32("iuser1") == 0
+        && (data.f32("view_ofs[2]") != 0.0 || data.i32("bInDuck") != 0)
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Input {
@@ -50,8 +62,22 @@ enum Stage {
     Connect,
     ServerInfo,
     Resources,
+    Downloading,
     Spawn,
     Joined,
+}
+
+#[derive(PartialEq, Eq)]
+enum Join {
+    Briefing,
+    TeamRequested,
+    ClassRequested,
+}
+
+#[derive(Default)]
+pub struct Loading {
+    pub label: String,
+    pub fraction: f32,
 }
 
 struct WeaponSlot {
@@ -61,6 +87,8 @@ struct WeaponSlot {
 }
 
 pub struct Live {
+    settings: SettingsClient,
+    userinfo: [String; 2],
     socket: UdpSocket,
     channel: Channel,
     stage: Stage,
@@ -69,18 +97,35 @@ pub struct Live {
     sent_at: Option<Instant>,
     files: GameFiles,
     map: Option<PathBuf>,
+    map_name: String,
+    download_total: usize,
+    download_queue: std::collections::VecDeque<String>,
+    download_progress: Instant,
     spawn_count: Option<i32>,
-    join_at: Option<Instant>,
+    join: Join,
     backup: Vec<Fields>,
     weapons: BTreeMap<u8, WeaponSlot>,
+    pub hud: LiveHud,
     pub angle: Option<Vec3>,
     pub data_serial: u64,
     pub shots: usize,
+    pub snapshots: Vec<(u32, Fields)>,
+    pub commands: std::collections::VecDeque<(u32, Input, u8)>,
+    check_buy: bool,
+    purchase_sent: bool,
+    purchase_retried: bool,
+    money: u32,
+    buy_zone: bool,
+    pub bought_ak: bool,
     pub weapon_anim: (u8, u8, f32),
 }
 
 impl Live {
-    pub fn connect(address: SocketAddr, files: GameFiles) -> Result<Self, Box<dyn Error>> {
+    pub fn connect(
+        address: SocketAddr,
+        files: GameFiles,
+        settings: SettingsClient,
+    ) -> Result<Self, Box<dyn Error>> {
         let bind = if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -90,30 +135,84 @@ impl Live {
         socket.connect(address)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
+            settings,
+            userinfo: Default::default(),
             socket,
             channel: Channel::default(),
             stage: Stage::Challenge,
             handshake: b"getchallenge steam\n".to_vec(),
             received_at: Instant::now(),
             sent_at: None,
+            hud: LiveHud::new(&files),
             files,
             map: None,
+            map_name: String::new(),
+            download_total: 0,
+            download_queue: std::collections::VecDeque::new(),
+            download_progress: Instant::now(),
             spawn_count: None,
-            join_at: None,
+            join: Join::Briefing,
             backup: Vec::new(),
             weapons: BTreeMap::new(),
             angle: None,
             data_serial: 0,
             shots: 0,
+            snapshots: Vec::new(),
+            commands: std::collections::VecDeque::new(),
+            check_buy: false,
+            purchase_sent: false,
+            purchase_retried: false,
+            money: 0,
+            buy_zone: false,
+            bought_ak: false,
             weapon_anim: (0, 0, 0.0),
         })
+    }
+
+    pub fn connected(&self) -> bool {
+        !matches!(self.stage, Stage::Challenge | Stage::Connect)
+    }
+
+    pub fn loading(&self) -> Loading {
+        let (label, fraction) = match self.stage {
+            Stage::Challenge => ("Connecting to server…".into(), 0.05),
+            Stage::Connect => ("Negotiating connection…".into(), 0.15),
+            Stage::ServerInfo => ("Receiving server information…".into(), 0.25),
+            Stage::Resources => ("Checking resources…".into(), 0.35),
+            Stage::Downloading => {
+                let done = self
+                    .download_total
+                    .saturating_sub(self.download_queue.len());
+                let fraction = 0.4 + 0.4 * done as f32 / self.download_total.max(1) as f32;
+                let label = self.download_queue.front().map_or_else(
+                    || "Downloading resources…".into(),
+                    |name| format!("Downloading {name} ({}/{})", done + 1, self.download_total),
+                );
+                (label, fraction)
+            }
+            Stage::Spawn => ("Waiting for server sign-on…".into(), 0.85),
+            Stage::Joined => ("Loading map…".into(), 0.95),
+        };
+        Loading { label, fraction }
     }
 
     pub fn map(&self) -> Option<&Path> {
         self.map.as_deref().filter(|_| self.stage == Stage::Joined)
     }
 
+    pub fn enable_check_purchase(&mut self) {
+        self.check_buy = true;
+    }
+
+    pub fn quick_buy_ak(&mut self) -> Result<(), Box<dyn Error>> {
+        self.command("ak47")
+    }
+
     pub fn command(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
+        if text.contains('\0') || text.len() > 1024 {
+            return Err("invalid server command".into());
+        }
+
         let mut message = vec![3];
         message.extend_from_slice(text.as_bytes());
         message.push(0);
@@ -185,7 +284,16 @@ impl Live {
         player: &mut DemoPlayer,
         seconds: f32,
         mut input: Input,
-    ) -> Result<Option<f32>, Box<dyn Error>> {
+    ) -> Result<(), Box<dyn Error>> {
+        if self.stage == Stage::Joined {
+            let values = self.userinfo_values();
+            for (index, (key, value)) in ["name", "rate"].into_iter().zip(values).enumerate() {
+                if self.userinfo[index] != value {
+                    self.command(&format!("setinfo \"{key}\" \"{value}\""))?;
+                    self.userinfo[index] = value;
+                }
+            }
+        }
         let now = Instant::now();
         let mut packet = [0u8; 8192];
         for _ in 0..128 {
@@ -200,9 +308,30 @@ impl Live {
                         && let Some(received) = self.channel.receive(packet)?
                     {
                         self.received_at = now;
+                        let serial = self.data_serial;
                         self.message(player, &received.message, received.sequence, seconds)?;
                         if let Some(message) = received.assembled {
                             self.message(player, &message, received.sequence, seconds)?;
+                        }
+                        if received.file_fragment && self.stage == Stage::Downloading {
+                            self.download_progress = now;
+                        }
+                        if let Some(file) = received.download
+                            && self.stage == Stage::Downloading
+                            && self
+                                .download_queue
+                                .front()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(&file.name))
+                        {
+                            let name = self.download_queue.pop_front().expect("matched download");
+                            self.files.save_download(&name, &file.bytes)?;
+                            println!("LAN downloaded {name} ({} bytes)", file.bytes.len());
+                            self.next_download(player)?;
+                        }
+                        if serial != self.data_serial
+                            && let Some(data) = player.client().client_data()
+                        {
+                            self.snapshots.push((received.acknowledged, data.clone()));
                         }
                     }
                 }
@@ -216,15 +345,13 @@ impl Live {
                 Err(error) => return Err(error.into()),
             }
         }
+        if self.stage == Stage::Downloading
+            && now.saturating_duration_since(self.download_progress) > TIMEOUT
+        {
+            return Err(format!("LAN download timed out for {}", self.download_queue[0]).into());
+        }
         if now.duration_since(self.received_at) > TIMEOUT {
             return Err("LAN server timed out".into());
-        }
-
-        if self.join_at.is_some_and(|at| now >= at) {
-            self.join_at = None;
-            self.command("jointeam 2")?;
-            self.command("joinclass 1")?;
-            println!("LAN requested CT and class 1");
         }
 
         let elapsed = self
@@ -237,22 +364,41 @@ impl Live {
                 self.socket.send(&packet)?;
                 self.sent_at = Some(now);
             }
-            return Ok(None);
+            return Ok(());
         }
         if elapsed < COMMAND_INTERVAL {
-            return Ok(None);
+            return Ok(());
         }
-        let msec = elapsed.as_millis().clamp(1, 255) as u8;
+        let msec = if self.sent_at.is_none() {
+            COMMAND_INTERVAL.as_millis() as u8
+        } else {
+            elapsed.as_millis().clamp(1, 100) as u8
+        };
         let mut movement = Vec::new();
         if self.stage == Stage::Joined {
+            if self.join == Join::Briefing && self.data_serial > 0 {
+                // Dismiss the game DLL's briefing before selecting a team.
+                input.buttons = if ((seconds * 8.0) as u32).is_multiple_of(2) {
+                    button::JUMP
+                } else {
+                    0
+                };
+                input.forward = 0.0;
+                input.side = 0.0;
+            }
             if let Some(angle) = self.angle {
                 input.angles = angle;
             }
             movement = self.movement(player, input, msec)?;
+            if self.commands.len() == 256 {
+                self.commands.pop_front();
+            }
+            self.commands
+                .push_back((self.channel.outgoing_sequence(), input, msec));
         }
         self.socket.send(&self.channel.encode(&movement))?;
         self.sent_at = Some(now);
-        Ok((!movement.is_empty()).then_some(f32::from(msec) / 1000.0))
+        Ok(())
     }
 
     fn connectionless(&mut self, reply: &[u8]) -> Result<(), Box<dyn Error>> {
@@ -265,8 +411,10 @@ impl Live {
                     .ok_or("missing challenge")?
                     .parse()?;
                 println!("LAN challenge received");
+                self.userinfo = self.userinfo_values();
+                let [name, rate] = &self.userinfo;
                 self.handshake = format!(
-                    "connect 48 {challenge} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"{USERINFO}\"\n"
+                    "connect 48 {challenge} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{USERINFO}\"\n"
                 ).into_bytes();
                 self.handshake.extend([0; 16]);
                 self.stage = Stage::Connect;
@@ -314,11 +462,8 @@ impl Live {
                     {
                         return Err(format!("invalid LAN map name {name:?}").into());
                     }
-                    self.map = Some(
-                        self.files
-                            .find(&format!("maps/{name}.bsp"))
-                            .ok_or_else(|| format!("LAN map {name} is missing locally"))?,
-                    );
+                    self.map_name = format!("maps/{name}.bsp");
+                    self.map = self.files.find(&self.map_name);
                     self.spawn_count = Some(server.server_count);
                     self.command("sendres")?;
                     self.stage = Stage::Resources;
@@ -329,35 +474,151 @@ impl Live {
                     self.spawn_count = Some(count)
                 }
                 Event::Resources if self.stage == Stage::Resources => {
-                    self.spawn(player)?;
+                    self.begin_downloads(player)?;
+                }
+                Event::FileTransferFailed(name)
+                    if self.stage == Stage::Downloading
+                        && self
+                            .download_queue
+                            .front()
+                            .is_some_and(|pending| pending.eq_ignore_ascii_case(&name)) =>
+                {
+                    if name.eq_ignore_ascii_case(&self.map_name) {
+                        return Err(format!("LAN server refused map download for {name}").into());
+                    }
+                    println!("LAN server refused resource download for {name}");
+                    self.download_queue.pop_front();
+                    self.next_download(player)?;
                 }
                 Event::SignOn(number) if self.stage == Stage::Spawn => {
                     self.command("sendents")?;
                     self.stage = Stage::Joined;
-                    self.join_at = Some(Instant::now() + Duration::from_millis(350));
                     println!("LAN sign-on {number} received, sent sendents");
                 }
                 Event::StuffText(text) => {
-                    for line in text.lines() {
-                        if let Some(command) = line.strip_prefix("cmd ") {
-                            self.command(command)?;
-                        } else {
-                            println!("LAN stufftext: {line}");
-                        }
+                    let commands = self.settings.borrow_mut().server_text(&text);
+                    for command in commands {
+                        self.command(&command)?;
                     }
                 }
                 Event::CvarQuery { request, name } => self.cvar(request, &name)?,
                 Event::Disconnect(reason) => {
                     return Err(format!("LAN disconnected: {reason}").into());
                 }
-                Event::Print(text) | Event::CenterPrint(text) => {
-                    println!("LAN server: {}", text.trim())
+                Event::Print(text) => {
+                    self.settings.borrow_mut().print(&text);
+                    println!("LAN server: {}", text.trim());
+                    self.hud.print(&text, false);
+                }
+                Event::CenterPrint(text) => {
+                    self.settings.borrow_mut().print(&text);
+                    println!("LAN server: {}", text.trim());
+                    self.hud.print(&text, true);
+                }
+                Event::TempEntity(te) => {
+                    if let Some(text) = te.text {
+                        self.hud.timed_text(text);
+                    }
                 }
                 Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
                 Event::UserMessage { name, data } if name == "WeaponList" => {
                     self.weapon_list(&data)
                 }
-                Event::ClientData => self.data_serial += 1,
+                Event::UserMessage { name, data } => {
+                    if name == "ShowMenu" {
+                        match data.get(4..) {
+                            Some(b"#Team_Select\0" | b"#Team_Select_Spect\0")
+                                if self.join == Join::Briefing =>
+                            {
+                                self.command(if self.check_buy {
+                                    "jointeam 1"
+                                } else {
+                                    "jointeam 2"
+                                })?;
+                                self.join = Join::TeamRequested;
+                                println!(
+                                    "LAN requested {}",
+                                    if self.check_buy { "Terrorist" } else { "CT" }
+                                );
+                            }
+                            Some(b"#CT_Select\0" | b"#Terrorist_Select\0")
+                                if self.join != Join::ClassRequested =>
+                            {
+                                self.command("joinclass 1")?;
+                                self.join = Join::ClassRequested;
+                                println!("LAN requested class 1");
+                            }
+                            _ => {}
+                        }
+                    }
+                    if self.check_buy {
+                        match (name.as_str(), data.as_slice()) {
+                            ("Money", [a, b, c, d, ..]) => {
+                                self.money = u32::from_le_bytes([*a, *b, *c, *d])
+                            }
+                            ("StatusIcon", [status, rest @ ..])
+                                if rest.starts_with(b"buyzone\0") =>
+                            {
+                                self.buy_zone = *status != 0;
+                                if self.buy_zone
+                                    && self.purchase_sent
+                                    && !self.purchase_retried
+                                    && !self.bought_ak
+                                {
+                                    self.quick_buy_ak()?;
+                                    self.purchase_retried = true;
+                                    println!(
+                                        "LAN retried F3 purchase on buy-zone entry (money {})",
+                                        self.money
+                                    );
+                                }
+                            }
+                            ("TextMsg", [_, rest @ ..]) if self.purchase_sent => {
+                                if let Some(text) = rest.split(|&byte| byte == 0).next()
+                                    && text.starts_with(b"#")
+                                {
+                                    println!(
+                                        "LAN server message: {}",
+                                        String::from_utf8_lossy(text)
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.hud.user_message(&name, &data, player.client());
+                }
+                Event::ClientData => {
+                    self.data_serial += 1;
+                    if let Some(data) = player
+                        .client()
+                        .client_data()
+                        .filter(|data| player_is_playable(data))
+                    {
+                        self.join = Join::ClassRequested;
+                        if self.check_buy && !self.purchase_sent {
+                            self.quick_buy_ak()?;
+                            self.purchase_sent = true;
+                            self.purchase_retried = self.buy_zone;
+                            println!(
+                                "LAN sent F3 purchase command ak47 on first playable clientdata (money {}, buy zone {})",
+                                self.money, self.buy_zone
+                            );
+                        }
+                        if self.purchase_sent
+                            && !self.bought_ak
+                            && (data.i32("m_iId") == 28 || data.i32("weapons") & (1 << 28) != 0)
+                        {
+                            self.bought_ak = true;
+                            println!(
+                                "LAN confirmed AK-47 from server clientdata (active weapon {}, model {}, weapons mask {:#010x})",
+                                data.i32("m_iId"),
+                                data.i32("viewmodel"),
+                                data.i32("weapons")
+                            );
+                        }
+                    }
+                }
                 Event::WeaponAnim { sequence, body } => {
                     self.weapon_anim = (sequence, body, player.client().time)
                 }
@@ -376,6 +637,48 @@ impl Live {
                 }
                 _ => {}
             }
+        }
+        Ok(())
+    }
+
+    fn begin_downloads(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
+        use protocol::client::ResourceKind;
+        if self.map.is_none() {
+            self.download_queue.push_back(self.map_name.clone());
+        }
+        for resource in &player.client().resources {
+            let name = match resource.kind {
+                ResourceKind::Sound => format!("sound/{}", resource.name),
+                ResourceKind::Model
+                | ResourceKind::Skin
+                | ResourceKind::Generic
+                | ResourceKind::EventScript
+                | ResourceKind::World => resource.name.clone(),
+                _ => continue,
+            };
+            if GameFiles::downloadable(&name)
+                && self.files.find(&name).is_none()
+                && !self
+                    .download_queue
+                    .iter()
+                    .any(|queued| queued.eq_ignore_ascii_case(&name))
+            {
+                self.download_queue.push_back(name);
+            }
+        }
+        self.download_total = self.download_queue.len();
+        self.next_download(player)
+    }
+
+    fn next_download(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
+        if let Some(name) = self.download_queue.front() {
+            println!("LAN requesting download {name}");
+            self.command(&format!("dlfile \"{name}\""))?;
+            self.download_progress = Instant::now();
+            self.stage = Stage::Downloading;
+        } else {
+            self.map = self.files.find(&self.map_name);
+            self.spawn(player)?;
         }
         Ok(())
     }
@@ -421,6 +724,11 @@ impl Live {
         Ok(())
     }
 
+    fn userinfo_values(&self) -> [String; 2] {
+        let settings = self.settings.borrow();
+        ["name", "rate"].map(|key| settings.get(key).to_owned())
+    }
+
     fn cvar(&mut self, request: Option<i32>, name: &str) -> Result<(), Box<dyn Error>> {
         let mut message = vec![if request.is_some() { 11 } else { 10 }];
         if let Some(request) = request {
@@ -429,12 +737,20 @@ impl Live {
             message.push(0);
         }
         let fields = USERINFO.split('\\').skip(1).collect::<Vec<_>>();
-        let value = fields
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .find(|pair| pair[0].eq_ignore_ascii_case(name))
-            .map_or("Bad CVAR request", |pair| pair[1]);
+        let name = name.to_ascii_lowercase();
+        let settings = self.settings.borrow();
+        let value = if name == "_pw" {
+            ""
+        } else if !settings.get(&name).is_empty() {
+            settings.get(&name)
+        } else {
+            fields
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|pair| pair[0].eq_ignore_ascii_case(&name))
+                .map_or("Bad CVAR request", |pair| pair[1])
+        };
         message.extend(value.as_bytes());
         message.push(0);
         self.channel.queue(&message)?;
@@ -575,7 +891,11 @@ mod tests {
 
         let server = UdpSocket::bind("127.0.0.1:0")?;
         server.set_read_timeout(Some(Duration::from_secs(1)))?;
-        let mut live = Live::connect(server.local_addr()?, GameFiles::for_game_dir(&fixture.0))?;
+        let mut live = Live::connect(
+            server.local_addr()?,
+            GameFiles::for_game_dir(&fixture.0),
+            Default::default(),
+        )?;
         let mut player = DemoPlayer::live();
         let input = Input {
             angles: Vec3::new(-45.0, 90.0, 0.0),

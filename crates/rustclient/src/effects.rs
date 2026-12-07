@@ -2,8 +2,10 @@
 //! when a demo's players or the local player fire.
 
 use glam::Vec3;
+use protocol::temp_entity::{TempEntity, kind};
 use studio::pose::estimate_frame;
 
+use crate::decals::Decals;
 use crate::game_files::GameFiles;
 use crate::impacts::{Impacts, Material, Materials, WALL_PUFFS};
 use crate::particles::{ParticleVertex, Particles};
@@ -21,6 +23,7 @@ use crate::world_trace::WorldTrace;
 
 pub struct Effects {
     temp_models: TempModels,
+    pub decals: Decals,
     impacts: Impacts,
     materials: Materials,
     /// The loaded wall puff sprites.
@@ -41,9 +44,11 @@ pub struct Effects {
 }
 
 /// The firing sounds of a gun's event script, one picked at random.
-fn fire_sounds(script: &str) -> &'static [&'static str] {
+/// `silenced` follows `bparam2` for USP and M4A1.
+fn fire_sounds(script: &str, silenced: bool) -> &'static [&'static str] {
     match script.trim_start_matches("events/").trim_end_matches(".sc") {
         "ak47" => &["weapons/ak47-1.wav", "weapons/ak47-2.wav"],
+        "m4a1" if silenced => &["weapons/m4a1-1.wav"],
         "m4a1" => &["weapons/m4a1_unsil-1.wav", "weapons/m4a1_unsil-2.wav"],
         "sg552" => &["weapons/sg552-1.wav", "weapons/sg552-2.wav"],
         "galil" => &["weapons/galil-1.wav", "weapons/galil-2.wav"],
@@ -55,6 +60,7 @@ fn fire_sounds(script: &str) -> &'static [&'static str] {
         "awp" => &["weapons/awp1.wav"],
         "scout" => &["weapons/scout_fire-1.wav"],
         "deagle" => &["weapons/deagle-1.wav", "weapons/deagle-2.wav"],
+        "usp" if silenced => &["weapons/usp1.wav", "weapons/usp2.wav"],
         "usp" => &["weapons/usp_unsil-1.wav"],
         "glock18" => &["weapons/glock18-1.wav", "weapons/glock18-2.wav"],
         "p228" => &["weapons/p228-1.wav"],
@@ -69,6 +75,29 @@ fn fire_sounds(script: &str) -> &'static [&'static str] {
         "xm1014" => &["weapons/xm1014-1.wav"],
         _ => &[],
     }
+}
+
+/// Empty-chamber click for a gun that still has a magazine.
+pub fn dryfire_sound(script: &str) -> Option<&'static str> {
+    match script.trim_start_matches("events/").trim_end_matches(".sc") {
+        "usp" | "glock18" | "p228" | "fiveseven" | "deagle" | "elite_left" | "elite_right" => {
+            Some("weapons/dryfire_pistol.wav")
+        }
+        _ => Some("weapons/dryfire_rifle.wav"),
+    }
+}
+
+/// Knife swing sounds from the installed game.
+pub fn knife_slash_sounds() -> &'static [&'static str] {
+    &["weapons/knife_slash1.wav", "weapons/knife_slash2.wav"]
+}
+
+pub fn knife_deploy_sound() -> &'static str {
+    "weapons/knife_deploy1.wav"
+}
+
+pub fn knife_hitwall_sound() -> &'static str {
+    "weapons/knife_hitwall1.wav"
 }
 
 /// The footstep sounds of a material.
@@ -162,6 +191,7 @@ impl Effects {
             eye: Vec3::ZERO,
             sound: None,
             temp_models: TempModels::default(),
+            decals: Decals::load(files, sprites),
             impacts: Impacts::default(),
             materials,
             wall_puffs,
@@ -188,7 +218,7 @@ impl Effects {
         else {
             return false;
         };
-        let sounds = fire_sounds(script);
+        let sounds = fire_sounds(script, args.bool_params[1]);
         if let Some(sound) = &mut self.sound
             && !sounds.is_empty()
         {
@@ -206,6 +236,14 @@ impl Effects {
             );
         }
         for impact in &shot.impacts {
+            if impact
+                .texture
+                .as_deref()
+                .is_some_and(|name| !name.eq_ignore_ascii_case("sky"))
+            {
+                self.decals
+                    .bullet(self.random.next() as usize, impact.point, impact.normal);
+            }
             let Some(material) =
                 self.impacts
                     .strike(impact, &self.materials, &self.wall_puffs, sprites)
@@ -244,6 +282,18 @@ impl Effects {
         true
     }
 
+    pub fn blood(&mut self, te: &TempEntity, time: f32) {
+        if matches!(te.kind, kind::BLOOD_STREAM | kind::BLOOD) {
+            self.particles.blood(
+                Vec3::from_array(te.origin),
+                Vec3::from_array(te.end),
+                te.count,
+                self.palette[usize::from(te.color[0])],
+                time,
+            );
+        }
+    }
+
     /// Moves everything on to `time` and puts it into the scenes' lists of
     /// this frame.
     pub fn place(
@@ -261,15 +311,45 @@ impl Effects {
     }
 
     /// A footstep on the surface under `feet`: the material of the
-    /// texture there picks the sound.
-    pub fn footstep(&mut self, world: &WorldTrace, feet: Vec3, volume: f32) {
+    /// texture there picks the sound. Ladder and water override materials.
+    pub fn footstep(
+        &mut self,
+        world: &WorldTrace,
+        feet: Vec3,
+        volume: f32,
+        ladder: bool,
+        water_level: u8,
+    ) {
         let Some(sound) = &mut self.sound else {
             return;
         };
-        let material = world
-            .texture(feet, feet - Vec3::Z * 64.0)
-            .map_or(Material::Concrete, |texture| self.materials.of(texture));
-        let sounds = step_sounds(material);
+        let sounds = if ladder {
+            &[
+                "player/pl_ladder1.wav",
+                "player/pl_ladder2.wav",
+                "player/pl_ladder3.wav",
+                "player/pl_ladder4.wav",
+            ][..]
+        } else if water_level >= 3 {
+            &[
+                "player/pl_swim1.wav",
+                "player/pl_swim2.wav",
+                "player/pl_swim3.wav",
+                "player/pl_swim4.wav",
+            ][..]
+        } else if water_level >= 1 {
+            &[
+                "player/pl_wade1.wav",
+                "player/pl_wade2.wav",
+                "player/pl_wade3.wav",
+                "player/pl_wade4.wav",
+            ][..]
+        } else {
+            let material = world
+                .texture(feet, feet - Vec3::Z * 64.0)
+                .map_or(Material::Concrete, |texture| self.materials.of(texture));
+            step_sounds(material)
+        };
         let name = sounds[self.random.long(0, sounds.len() as i32 - 1) as usize];
         sound.play(
             name,

@@ -8,7 +8,7 @@ use demo::{Frame, FrameData, SegmentKind};
 use glam::Vec3;
 use protocol::client::{Client, Event, ResourceKind};
 use protocol::state::{ENTITY_BEAM, EntityState, Fields};
-use protocol::temp_entity::TempEntity;
+use protocol::temp_entity::{TempEntity, kind};
 
 use crate::beams::Beams;
 use crate::brush_entities::BrushEntities;
@@ -608,6 +608,12 @@ impl DemoPlayer {
                 NetModel::Brush(index) => {
                     let entity = &mut brushes.list[index];
                     entity.origin = origin;
+                    entity.collision_origin = Vec3::from_array(state.origin);
+                    entity.push_velocity = if state.move_type == 7 {
+                        self.tracks.velocity(state.number)
+                    } else {
+                        Vec3::ZERO
+                    };
                     entity.angles = angles;
                     entity.render = render;
                     entity.frame = state.frame;
@@ -615,7 +621,9 @@ impl DemoPlayer {
                     // its scale.
                     entity.wave_height = state.scale;
                     entity.number = number;
-                    entity.hidden = false;
+                    entity.hidden =
+                        matches!(entity.classname.as_str(), "func_ladder" | "func_friction");
+                    entity.solid = state.solid == 4;
                 }
                 NetModel::Studio(model) => {
                     let mut entity = ModelEntity {
@@ -677,6 +685,32 @@ impl DemoPlayer {
             _ => None,
         };
         for (at, te) in self.new_temp_entities.drain(..) {
+            effects.blood(&te, at);
+            if matches!(
+                te.kind,
+                kind::DECAL
+                    | kind::DECAL_HIGH
+                    | kind::WORLD_DECAL
+                    | kind::WORLD_DECAL_HIGH
+                    | kind::GUNSHOT_DECAL
+                    | kind::BSP_DECAL
+            ) && let Ok(index) = u16::try_from(te.decal)
+                && let Some(name) = self.client.decal_names.get(&index).or_else(|| {
+                    self.client
+                        .resources
+                        .iter()
+                        .find(|r| r.kind == ResourceKind::Decal && r.index == index)
+                        .map(|r| &r.name)
+                })
+            {
+                effects.decals.network(
+                    name,
+                    Vec3::from_array(te.origin),
+                    te.start_entity,
+                    world,
+                    brushes,
+                );
+            }
             self.temp_entities
                 .spawn(&te, at, sprite, sprites, &self.palette);
             self.beams.spawn(&te, at, sprite);
@@ -732,12 +766,29 @@ impl DemoPlayer {
             }
             event.ducking = state.use_hull == 1;
         }
+        // Player deltas omit the receiving player's origin. The matching
+        // clientdata snapshot carries it even when the event has no origin.
+        let local_data = self
+            .client
+            .server
+            .as_ref()
+            .filter(|server| event.entity == usize::from(server.player_number) + 1)
+            .and_then(|_| self.client.client_data());
+        if let Some(data) = local_data {
+            if vector("origin") == Vec3::ZERO {
+                event.origin = Vec3::from_array(data.vec3("origin"));
+            }
+            event.ducking = data.i32("flags") & (1 << 14) != 0;
+        }
         event.angles = event
             .angles
             .map(|angle| (angle + 180.0).rem_euclid(360.0) - 180.0);
         if (1..=self.client.max_clients()).contains(&event.entity) {
             event.angles.x *= -3.0;
-            event.velocity = self.player_velocity(event.entity).unwrap_or(event.velocity);
+            event.velocity = local_data
+                .map(|data| Vec3::from_array(data.vec3("velocity")))
+                .or_else(|| self.player_velocity(event.entity))
+                .unwrap_or(event.velocity);
         }
         Some(event)
     }
@@ -942,7 +993,7 @@ fn player_model_path(name: &str) -> String {
 }
 
 /// A value of an info string, `\key\value\key\value`.
-fn info_value<'a>(info: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn info_value<'a>(info: &'a str, key: &str) -> Option<&'a str> {
     let mut parts = info.trim_start_matches('\\').split('\\');
     while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
         if name.eq_ignore_ascii_case(key) {

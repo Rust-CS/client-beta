@@ -29,6 +29,10 @@ pub struct BrushEntity {
     pub number: usize,
     /// Index into the Models lump.
     pub model: usize,
+    pub classname: String,
+    pub friction: f32,
+    pub collision_origin: Vec3,
+    pub push_velocity: Vec3,
     pub origin: Vec3,
     pub angles: Vec3,
     /// The middle of the model's bounds, in model space.
@@ -107,22 +111,36 @@ impl BrushEntities {
 
     /// One hidden entity for each brush model but the world, for a server
     /// to place: entity `n` holds model `n + 1`.
-    pub fn for_network(models: &[Model]) -> Self {
+    pub fn for_network(entities: &[Entity], models: &[Model]) -> Self {
+        let placed = Self::spawn(entities, models);
         let list = models
             .iter()
             .enumerate()
             .skip(1)
-            .map(|(model_index, model)| BrushEntity {
-                number: model_index,
-                model: model_index,
-                origin: Vec3::ZERO,
-                angles: Vec3::ZERO,
-                center: (Vec3::from_array(model.mins) + Vec3::from_array(model.maxs)) * 0.5,
-                render: Render::default(),
-                wave_height: 0.0,
-                frame: 0.0,
-                hidden: true,
-                solid: false,
+            .map(|(model_index, model)| {
+                let source = placed
+                    .list
+                    .iter()
+                    .find(|entity| entity.model == model_index);
+                let origin = source.map_or(Vec3::ZERO, |entity| entity.origin);
+                BrushEntity {
+                    number: model_index,
+                    model: model_index,
+                    classname: source
+                        .map(|entity| entity.classname.clone())
+                        .unwrap_or_default(),
+                    friction: source.map_or(1.0, |entity| entity.friction),
+                    origin,
+                    collision_origin: origin,
+                    push_velocity: Vec3::ZERO,
+                    angles: Vec3::ZERO,
+                    center: (Vec3::from_array(model.mins) + Vec3::from_array(model.maxs)) * 0.5,
+                    render: Render::default(),
+                    wave_height: 0.0,
+                    frame: 0.0,
+                    hidden: true,
+                    solid: false,
+                }
             })
             .collect();
 
@@ -212,7 +230,7 @@ enum Placement {
 fn placement(class_name: &str) -> Option<Placement> {
     let placement = match class_name {
         "func_wall" | "func_wall_toggle" | "func_illusionary" | "func_conveyor" | "func_button"
-        | "momentary_door" => Placement::ZeroAngles,
+        | "func_ladder" | "momentary_door" => Placement::ZeroAngles,
         "func_door" | "func_water" => Placement::Door,
         "func_door_rotating" => Placement::RotatingDoor,
         "func_breakable" => Placement::ZeroYaw,
@@ -368,6 +386,12 @@ fn spawn_one(
     Some(BrushEntity {
         number,
         model: model_index,
+        classname: class_name.to_owned(),
+        friction: entity
+            .get("modifier")
+            .map_or(1.0, |modifier| atof(modifier) * 0.01),
+        collision_origin: origin,
+        push_velocity: Vec3::ZERO,
         origin,
         angles,
         center: (mins + maxs) * 0.5,
@@ -378,9 +402,12 @@ fn spawn_one(
         } else {
             atof(key("frame"))
         },
-        hidden: false,
+        hidden: matches!(class_name, "func_ladder" | "func_friction"),
         // Illusions only show, and water is a volume to swim in.
-        solid: !matches!(class_name, "func_illusionary" | "func_water"),
+        solid: !matches!(
+            class_name,
+            "func_illusionary" | "func_water" | "func_ladder" | "func_friction"
+        ),
     })
 }
 
@@ -471,12 +498,7 @@ mod tests {
 
     #[test]
     fn hidden_and_unknown_classes_do_not_spawn() {
-        for class_name in [
-            "trigger_multiple",
-            "func_buyzone",
-            "func_ladder",
-            "func_nothing",
-        ] {
+        for class_name in ["trigger_multiple", "func_buyzone", "func_nothing"] {
             assert!(spawn(&[("classname", class_name), ("model", "*1")]).is_empty());
         }
         assert!(

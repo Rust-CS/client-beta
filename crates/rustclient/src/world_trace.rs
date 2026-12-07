@@ -182,6 +182,12 @@ impl WorldTrace {
         self.hull_contents(self.heads[0][0], point)
     }
 
+    pub fn model_contains(&self, model: usize, hull: Hull, origin: Vec3, point: Vec3) -> bool {
+        self.heads.get(model).is_some_and(|heads| {
+            self.hull_contents(heads[hull as usize], point - origin) == bsp::contents::SOLID
+        })
+    }
+
     fn hull_contents(&self, mut node: i32, point: Vec3) -> i32 {
         while node >= 0 {
             let clip = &self.clip_nodes[node as usize];
@@ -421,6 +427,39 @@ pub mod tests {
             heads: vec![[0, 1, 2, 3]],
             faces: Vec::new(),
         }
+    }
+
+    pub fn pool(surface: f32) -> WorldTrace {
+        let mut world = floor();
+        world.planes.push(Plane {
+            normal: [0.0, 0.0, 1.0],
+            distance: surface,
+            kind: 2,
+        });
+        world.clip_nodes[0].children[0] = 4;
+        world.clip_nodes.push(ClipNode {
+            plane: 4,
+            children: [bsp::contents::EMPTY, bsp::contents::WATER],
+        });
+        world
+    }
+
+    pub fn ladder() -> WorldTrace {
+        let mut world = floor();
+        for distance in [0.0, 16.0] {
+            let index = world.planes.len() as u32;
+            world.planes.push(Plane {
+                normal: [-1.0, 0.0, 0.0],
+                distance,
+                kind: 3,
+            });
+            world.clip_nodes.push(ClipNode {
+                plane: index,
+                children: [bsp::contents::EMPTY, bsp::contents::SOLID],
+            });
+        }
+        world.heads.push([4, 5, 5, 5]);
+        world
     }
 
     #[test]

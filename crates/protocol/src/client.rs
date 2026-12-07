@@ -183,6 +183,7 @@ pub struct Sound {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     ServerInfo,
+    FileTransferFailed(String),
     Disconnect(String),
     Time(f32),
     SetView(u16),
@@ -270,6 +271,7 @@ pub struct Client {
     pub time: f32,
     /// Player info strings by slot.
     pub user_info: HashMap<u8, String>,
+    pub decal_names: HashMap<u16, String>,
     tables: HashMap<String, DeltaTable>,
     user_messages: HashMap<u8, UserMessage>,
     spectator: bool,
@@ -295,6 +297,7 @@ impl Default for Client {
             move_vars: MoveVars::default(),
             time: 0.0,
             user_info: HashMap::new(),
+            decal_names: HashMap::new(),
             tables: HashMap::new(),
             user_messages: HashMap::new(),
             spectator: false,
@@ -511,8 +514,8 @@ impl Client {
                 events.push(Event::WeaponAnim { sequence, body });
             }
             svc::DECAL_NAME => {
-                let _index = reader.u8()?;
-                let _name = reader.string()?;
+                let index = u16::from(reader.u8()?);
+                self.decal_names.insert(index, reader.string()?);
             }
             svc::ROOM_TYPE => {
                 let _room = reader.i16()?;
@@ -572,7 +575,8 @@ impl Client {
                 request: None,
                 name: reader.string()?,
             }),
-            svc::FILE_TRANSFER_FAILED | svc::RESOURCE_LOCATION => {
+            svc::FILE_TRANSFER_FAILED => events.push(Event::FileTransferFailed(reader.string()?)),
+            svc::RESOURCE_LOCATION => {
                 let _text = reader.string()?;
             }
             svc::HLTV => match reader.u8()? {
