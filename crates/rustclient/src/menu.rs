@@ -1,7 +1,7 @@
-use std::{
-    collections::HashMap, fs, net::SocketAddr, path::PathBuf, process::Command, sync::Arc,
-    time::Instant,
-};
+mod utility;
+pub use utility::Kind as UtilityKind;
+
+use std::{collections::HashMap, fs, path::PathBuf, process::Command, sync::Arc, time::Instant};
 
 use ab_glyph::FontArc;
 use gui::{
@@ -9,7 +9,6 @@ use gui::{
     keyvalues::{self, Value},
     layout::{Align, Kind, Layout, Panel, Rect},
     scheme::{Border, Color, Font as SchemeFont, Localization, Scheme},
-    text_entry::{Move, TextEntry},
 };
 use winit::{
     event::{ElementState, MouseButton, WindowEvent},
@@ -30,10 +29,7 @@ const ACCENT: Color = [116, 224, 207, 255];
 const EDGE: Color = [57, 83, 104, 255];
 
 const CLOSE: usize = usize::MAX;
-const SUBMIT: usize = CLOSE - 1;
-const ADDRESS: usize = CLOSE - 2;
 const TITLE: usize = CLOSE - 3;
-const PAGE: usize = CLOSE - 20;
 
 #[derive(Clone, Copy, Default)]
 pub struct Session {
@@ -44,7 +40,7 @@ pub struct Session {
 pub enum Action {
     Resume,
     Disconnect,
-    Connect(SocketAddr),
+    Command(crate::settings::Effect),
     Quit,
 }
 
@@ -68,28 +64,11 @@ impl Entry {
 }
 
 enum Dialog {
-    Address {
-        text: TextEntry,
-        error: Option<String>,
-    },
-    Options {
-        page: usize,
-    },
     Resource {
         title: &'static str,
         path: &'static str,
     },
-    Quit,
 }
-
-const OPTIONS: &[(&str, &str)] = &[
-    ("Keyboard", "OptionsSubKeyboard"),
-    ("Mouse", "OptionsSubMouse"),
-    ("Audio", "OptionsSubAudio"),
-    ("Video", "OptionsSubVideo"),
-    ("Voice", "OptionsSubVoice"),
-    ("Multiplayer", "OptionsSubMultiplayer"),
-];
 
 struct Tile {
     path: String,
@@ -361,13 +340,12 @@ fn face(path: PathBuf, font: &SchemeFont) -> Face {
 
 pub struct Menu {
     files: GameFiles,
+    utility: utility::Utility,
     scheme: Scheme,
     language: Localization,
     fonts: Fonts,
     artwork: Artwork,
     entries: Vec<Entry>,
-    address_label: Panel,
-    address_field: Panel,
     images: HashMap<String, Option<Arc<Tga>>>,
     input: Input,
     targets: Vec<Target>,
@@ -377,14 +355,13 @@ pub struct Menu {
     offset: [f32; 2],
     drag: Option<[f32; 2]>,
     shift: bool,
-    control: bool,
     last_frame: Instant,
     synthetic_hover: Option<usize>,
     status: Option<String>,
 }
 
 impl Menu {
-    pub fn load(files: GameFiles, hover: Option<usize>) -> Self {
+    pub fn load(files: GameFiles, hover: Option<usize>, settings: crate::settings::Client) -> Self {
         let files = files.installed();
         let valve = files.valve_fallback();
         let mut scheme = Scheme::default();
@@ -448,35 +425,16 @@ impl Menu {
         {
             language.import(&value);
         }
-        let address = files
-            .platform_resource("servers/DialogAddServer.res")
-            .and_then(load_resource);
-        let control = |name: &str| {
-            address
-                .as_ref()?
-                .root()
-                .get(name)
-                .map(|value| Panel::import(name, value, &scheme, &language))
-        };
-        let mut address_label = control("InfoLabel")
-            .unwrap_or_else(|| Panel::new(Kind::Label, Layout::pixels(22.0, 46.0, 330.0, 20.0)));
-        address_label.label = "Server IP address and port".into();
-        let address_field = control("ServerNameText").unwrap_or_else(|| {
-            let mut panel = Panel::new(Kind::TextEntry, Layout::pixels(20.0, 74.0, 330.0, 24.0));
-            panel.tab = 1;
-            panel
-        });
         let fonts = Fonts::custom(&files, &scheme);
         let artwork = Artwork::load(&files);
         Self {
+            utility: utility::Utility::new(&files, settings),
             files,
             scheme,
             language,
             fonts,
             artwork,
             entries,
-            address_label,
-            address_field,
             images: HashMap::new(),
             input: Input::default(),
             targets: Vec::new(),
@@ -486,7 +444,6 @@ impl Menu {
             offset: [0.0; 2],
             drag: None,
             shift: false,
-            control: false,
             last_frame: Instant::now(),
             synthetic_hover: hover,
             status: None,
@@ -497,7 +454,37 @@ impl Menu {
         self.status = message;
     }
 
+    pub fn utility_open(&self) -> bool {
+        self.utility.kind.is_some()
+    }
+
+    pub fn dialog_open(&self) -> bool {
+        self.dialog.is_some() || self.utility_open()
+    }
+
+    pub fn binding_key(&self) -> bool {
+        self.utility.binding_key()
+    }
+
+    pub fn toggle_console(&mut self) {
+        if matches!(self.utility.kind, Some(UtilityKind::Console)) {
+            self.utility.close();
+        } else {
+            self.open_utility(UtilityKind::Console);
+        }
+    }
+
+    pub fn open_utility(&mut self, kind: UtilityKind) {
+        self.reset();
+        self.utility.open(kind);
+    }
+
+    pub fn notice(&mut self, message: String) {
+        self.utility.notice(message);
+    }
+
     pub fn reset(&mut self) {
+        self.utility.close();
         self.dialog = None;
         self.input = Input::default();
         self.drag = None;
@@ -514,14 +501,6 @@ impl Menu {
     fn activate(&mut self, id: usize) -> Option<Action> {
         match (&mut self.dialog, id) {
             (Some(_), CLOSE) => self.reset(),
-            (Some(Dialog::Address { text, error }), SUBMIT) => match text.text().trim().parse() {
-                Ok(address) => return Some(Action::Connect(address)),
-                Err(_) => *error = Some("Enter an IP address and port.".into()),
-            },
-            (Some(Dialog::Quit), SUBMIT) => return Some(Action::Quit),
-            (Some(Dialog::Options { page }), id) if (PAGE..PAGE + OPTIONS.len()).contains(&id) => {
-                *page = id - PAGE
-            }
             (None, id) => match self
                 .entries
                 .get(id)
@@ -529,15 +508,13 @@ impl Menu {
             {
                 "ResumeGame" => return Some(Action::Resume),
                 "Disconnect" => return Some(Action::Disconnect),
-                "Quit" => self.open(Dialog::Quit),
-                "OpenCreateMultiplayerGameDialog" | "OpenServerBrowser" => {
-                    let mut text = TextEntry::new(128);
-                    text.insert("127.0.0.1:27999");
-                    text.select_all();
-                    self.open(Dialog::Address { text, error: None });
-                    self.input.focus = Some(ADDRESS);
+                "Quit" => self.open_utility(UtilityKind::Quit),
+                "OpenServerBrowser" => {
+                    self.open_utility(UtilityKind::Servers);
+                    self.utility.refresh();
                 }
-                "OpenOptionsDialog" => self.open(Dialog::Options { page: 0 }),
+                "OpenCreateMultiplayerGameDialog" => self.open_utility(UtilityKind::Direct),
+                "OpenOptionsDialog" => self.open_utility(UtilityKind::Options),
                 "OpenPlayerListDialog" => self.open(Dialog::Resource {
                     title: "Player List",
                     path: "PlayerListDialog",
@@ -566,6 +543,10 @@ impl Menu {
     }
 
     pub fn event(&mut self, event: &WindowEvent, session: Session) -> Option<Action> {
+        self.utility.track(event);
+        if self.utility_open() {
+            return self.utility.event(event);
+        }
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.synthetic_hover = None;
@@ -585,7 +566,6 @@ impl Menu {
             }
             WindowEvent::ModifiersChanged(state) => {
                 self.shift = state.state().shift_key();
-                self.control = state.state().control_key();
             }
             WindowEvent::MouseInput {
                 state,
@@ -619,38 +599,7 @@ impl Menu {
                         );
                     }
                     PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) if !event.repeat => {
-                        return self
-                            .input
-                            .focus
-                            .and_then(|id| self.activate(if id == ADDRESS { SUBMIT } else { id }));
-                    }
-                    _ if self.input.focus == Some(ADDRESS) => {
-                        if let Some(Dialog::Address { text, error }) = &mut self.dialog {
-                            let movement = match event.physical_key {
-                                PhysicalKey::Code(KeyCode::Home) => Some(Move::Start),
-                                PhysicalKey::Code(KeyCode::End) => Some(Move::End),
-                                PhysicalKey::Code(KeyCode::ArrowLeft) => Some(Move::Left),
-                                PhysicalKey::Code(KeyCode::ArrowRight) => Some(Move::Right),
-                                _ => None,
-                            };
-                            if let Some(movement) = movement {
-                                text.move_cursor(movement, self.shift);
-                            } else {
-                                match event.physical_key {
-                                    PhysicalKey::Code(KeyCode::Backspace) => text.delete(true),
-                                    PhysicalKey::Code(KeyCode::Delete) => text.delete(false),
-                                    PhysicalKey::Code(KeyCode::KeyA) if self.control => {
-                                        text.select_all()
-                                    }
-                                    _ => {
-                                        if let Some(typed) = &event.text {
-                                            text.insert(typed);
-                                        }
-                                    }
-                                }
-                            }
-                            *error = None;
-                        }
+                        return self.input.focus.and_then(|id| self.activate(id));
                     }
                     _ => {}
                 }
@@ -660,7 +609,23 @@ impl Menu {
         None
     }
 
-    pub fn paint(&mut self, size: [f32; 2], session: Session) -> Vec<Draw> {
+    pub fn paint_overlay(
+        &mut self,
+        size: [f32; 2],
+        session: Session,
+        show_menu: bool,
+    ) -> Vec<Draw> {
+        let mut out = if show_menu {
+            self.paint(size, session)
+        } else {
+            Vec::new()
+        };
+        self.utility
+            .paint(rect(0.0, 0.0, size[0], size[1]), &mut out);
+        out
+    }
+
+    fn paint(&mut self, size: [f32; 2], session: Session) -> Vec<Draw> {
         let screen = rect(0.0, 0.0, size[0], size[1]);
         let width = (size[0] * 0.34).clamp(250.0, 390.0).min(size[0]);
         let area = rect(0.0, 0.0, width, size[1]);
@@ -689,6 +654,7 @@ impl Menu {
         let regular = self.fonts.interface(20, 500);
         let small = self.fonts.interface(16, 400);
         let mut rows = Vec::new();
+        let menu_enabled = self.dialog.is_none() && !self.utility_open();
         let count = self
             .entries
             .iter()
@@ -708,7 +674,7 @@ impl Menu {
             entry.panel.layout = Layout::pixels(20.0, y, width - 40.0, row - 3.0);
             let bounds = entry.panel.layout.resolve(area, size[1]);
             rows.push((id, bounds));
-            if self.dialog.is_none() {
+            if menu_enabled {
                 self.targets.push(Target {
                     id,
                     clip: clip.intersect(bounds),
@@ -719,12 +685,8 @@ impl Menu {
             y += row;
         }
 
-        let frame = self.dialog.as_ref().map(|dialog| {
-            let (w, h): (f32, f32) = match dialog {
-                Dialog::Address { .. } => (490.0, 205.0),
-                Dialog::Quit => (400.0, 158.0),
-                _ => (590.0, 425.0),
-            };
+        let frame = self.dialog.as_ref().map(|_| {
+            let (w, h): (f32, f32) = (590.0, 425.0);
             let [w, h] = [
                 w.min((size[0] - 24.0).max(1.0)),
                 h.min((size[1] - 24.0).max(1.0)),
@@ -743,34 +705,6 @@ impl Menu {
             };
             target(TITLE, rect(x, y, w, 43.0), 0);
             target(CLOSE, rect(x + w - 43.0, y + 3.0, 39.0, 37.0), 3);
-            match dialog {
-                Dialog::Address { .. } => {
-                    let mut bounds = self.address_field.layout.resolve(frame, size[1]);
-                    bounds.w = (x + w - bounds.x - 20.0).max(0.0);
-                    bounds.h = bounds.h.max(36.0);
-                    target(ADDRESS, bounds, self.address_field.tab.max(1));
-                    target(SUBMIT, rect(x + w - 120.0, y + h - 52.0, 100.0, 32.0), 2);
-                }
-                Dialog::Quit => {
-                    target(SUBMIT, rect(x + w - 120.0, y + h - 52.0, 100.0, 32.0), 2);
-                }
-                Dialog::Options { .. } => {
-                    let tab_width = (w - 28.0) / OPTIONS.len() as f32;
-                    for (i, _) in OPTIONS.iter().enumerate() {
-                        target(
-                            PAGE + i,
-                            rect(
-                                x + 14.0 + i as f32 * tab_width,
-                                y + 51.0,
-                                tab_width - 2.0,
-                                29.0,
-                            ),
-                            10 + i as i32,
-                        );
-                    }
-                }
-                Dialog::Resource { .. } => {}
-            }
             frame
         });
 
@@ -857,10 +791,7 @@ impl Menu {
             [25, 43, 58, 255],
         );
         let title = match &self.dialog {
-            Some(Dialog::Address { .. }) => "Connect to a server",
-            Some(Dialog::Options { .. }) => "Options",
             Some(Dialog::Resource { title, .. }) => title,
-            Some(Dialog::Quit) => "Quit RustClient?",
             None => return,
         };
         text(
@@ -902,94 +833,6 @@ impl Menu {
         };
         button(out, CLOSE, "×", false);
         match &self.dialog {
-            Some(Dialog::Address {
-                text: address,
-                error,
-            }) => {
-                text(
-                    out,
-                    clip,
-                    self.address_label.layout.resolve(frame, screen.h),
-                    &self.address_label.label,
-                    small.clone(),
-                    MUTED,
-                    Align::Left,
-                );
-                let Some(field) = self
-                    .targets
-                    .iter()
-                    .find(|target| target.id == ADDRESS)
-                    .map(|target| target.clip)
-                else {
-                    return;
-                };
-                let color = if self.input.focus == Some(ADDRESS) {
-                    ACCENT
-                } else {
-                    EDGE
-                };
-                solid(out, clip, field, color);
-                solid(
-                    out,
-                    clip,
-                    rect(field.x + 1.0, field.y + 1.0, field.w - 2.0, field.h - 2.0),
-                    [9, 18, 29, 255],
-                );
-                let field_text = rect(field.x + 9.0, field.y, field.w - 18.0, field.h);
-                if let Some(face) = small.clone() {
-                    let edit =
-                        (self.input.focus == Some(ADDRESS)).then(|| crate::gui_renderer::Edit {
-                            cursor: address.cursor(),
-                            selection: address.selection(),
-                        });
-                    out.push(Draw {
-                        clip: clip.intersect(field_text),
-                        paint: Paint::Text(
-                            field_text,
-                            address.text().to_owned(),
-                            face,
-                            INK,
-                            Align::Left,
-                            edit,
-                        ),
-                    });
-                }
-                if let Some(error) = error {
-                    text(
-                        out,
-                        clip,
-                        rect(x + 20.0, y + 116.0, w - 40.0, 28.0),
-                        error,
-                        small.clone(),
-                        [255, 167, 150, 255],
-                        Align::Left,
-                    );
-                }
-                button(out, SUBMIT, "Connect", true);
-            }
-            Some(Dialog::Quit) => {
-                text(
-                    out,
-                    clip,
-                    rect(x + 20.0, y + 54.0, w - 40.0, 35.0),
-                    "Close the client.",
-                    small.clone(),
-                    MUTED,
-                    Align::Left,
-                );
-                button(out, SUBMIT, "Quit", true);
-            }
-            Some(Dialog::Options { page }) => {
-                for (i, (label, _)) in OPTIONS.iter().enumerate() {
-                    button(out, PAGE + i, label, *page == i);
-                }
-                self.paint_page(
-                    out,
-                    screen,
-                    rect(x + 14.0, y + 86.0, w - 28.0, h - 100.0),
-                    OPTIONS[*page].1,
-                );
-            }
             Some(Dialog::Resource { path, .. }) => self.paint_page(
                 out,
                 screen,
@@ -1229,17 +1072,12 @@ mod tests {
     #[test]
     fn menu_routes_direct_connect_resume_and_disconnect() {
         let files = GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-gui-tests/cstrike"));
-        let mut menu = Menu::load(files, None);
+        let mut menu = Menu::load(files, None, Default::default());
         menu.paint([1280.0, 720.0], Session::default());
         assert_eq!(menu.targets.len(), 4);
         let new_game = menu.targets[0].id;
         menu.activate(new_game);
-        assert!(matches!(menu.dialog, Some(Dialog::Address { .. })));
-        menu.paint([1280.0, 720.0], Session::default());
-        assert_eq!(menu.input.focus, Some(ADDRESS));
-        assert!(
-            matches!(menu.activate(SUBMIT), Some(Action::Connect(address)) if address == "127.0.0.1:27999".parse().unwrap())
-        );
+        assert!(matches!(menu.utility.kind, Some(UtilityKind::Direct)));
         menu.reset();
         let multiplayer = Session {
             active: true,

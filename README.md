@@ -39,9 +39,9 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on, resource checks and netchan file downloads
 - [x] Live game view and controls with server-authoritative movement with local prediction, a weapon view model, health, HUD messages, chat, scores and command-based buying
 - [x] Bullet marks and server decals from the installed decal WAD, blood stream particles and blood spray sprites
-- [x] Startup menu and Esc overlay, direct LAN connect, and read-only Options pages
+- [x] Startup menu and Esc overlay, classic olive utility windows, console and persistent options, and a LAN and favourites server browser
 - [x] Retained GUI panels, VGUI resource and localization imports, and a clipped wgpu image and glyph layer
-- [ ] Full VGUI control behavior, bitmap font rendering, interactive settings, and server discovery
+- [ ] VGUI bitmap font rendering
 - [ ] Other temp entities (models, rings and disks), rotated brush decals and custom sprays
 
 ## Run
@@ -49,16 +49,46 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
     cargo run --release -- --menu
     cargo run --release -- --check --menu --shot target/menu.ppm
     cargo run --release -- --check --menu --hover 1 --shot target/menu-hover.ppm
+    cargo run --release -- --check --menu --window console --shot target/console.ppm
+    cargo run --release -- --check --menu --window options --shot target/options.ppm
+    cargo run --release -- --check --menu --window servers --shot target/servers.ppm
 
 With no map, demo, or server argument, RustClient opens the main menu. It reads the installed game menu, scheme, English strings and artwork from Counter-Strike and Half-Life. The interface uses a RustClient layout and palette. The GUI rasterizes fonts with `ab_glyph` and uses Fontconfig on Linux to resolve installed families and substitutes.
 
-Use the mouse, Tab or the up/down arrows to navigate, and Enter to activate a focused item. Esc closes a dialog, or opens and closes the in-game menu and releases the mouse. New Game and Find Servers open the direct-connect form for an IP address and port. Options displays the installed pages in read-only tabs. `--hover N` highlights the zero-based visible menu item in a preview. `--game-dir DIR` overrides the default installation path for the menu and LAN client.
+Use the mouse, Tab or the up/down arrows to navigate, and Enter to activate a focused item. Esc closes a dialog or toggles the in-game menu and releases the mouse. New Game opens the direct-connect form. `--hover N` highlights the zero-based visible main-menu item in a preview. `--game-dir DIR` overrides the default installation path for the menu and LAN client.
+
+The utility windows use the olive VGUI2-style theme from the `gui` crate. The theme loads installed `ClientScheme.res` and `SourceScheme.res` resources where available and supplies defaults for missing widget colours, borders, fonts, and metrics. Drag the title bar to move a window or the lower-right corner to resize it. Tab and Shift+Tab cycle controls.
+
+- **Console** opens with the backquote/tilde key. Enter runs a command. Up and Down browse history, Tab completes a command or variable, and the wheel or Page Up and Page Down move through scrollback. Shift+Tab leaves the console input. Text fields support caret movement, selection, and a clipboard shared between RustClient fields. Server console output and incoming stufftext appear in the scrollback. Unknown commands are sent to the connected game server.
+- **Options** has Mouse, Keyboard, Audio, Video, and Multiplayer tabs. Sliders, switches, and rebinding apply immediately. Select a row in Keyboard and press the new key or mouse button, or choose Unbind. In Multiplayer, press Enter or OK to save the player name.
+- **Find Servers** opens Favourites and LAN. Add Server accepts a numeric IPv4 or IPv6 address, optionally with a port. With no port it uses 27015. Refresh queries favourites directly or discovers LAN servers with IPv4 A2S_INFO broadcasts on ports 27015–27020 and 27999. Select a row and click Connect. Click a column heading to sort, or click it again to reverse the order. The browser makes no master-server requests.
+
+Settings, binds and favourites live in `$XDG_CONFIG_HOME/rustclient/config.cfg` (default `~/.config/rustclient/config.cfg`). The console accepts a cvar name to display its value or a name followed by a value to change it. Available cvars are `sensitivity`, `volume`, `fov`, `name`, `rate`, `vsync`, `crosshair_size` (scale), and `crosshair_color` (three RGB bytes). `--novsync` overrides the saved setting for that run.
+
+Example console commands:
+
+```text
+help
+sensitivity 2.5
+crosshair_color "255 220 50"
+bind w "+forward"
+bind Mouse2 "+attack"
+unbind w
+exec practice.cfg
+writeconfig
+connect 127.0.0.1:27015
+disconnect
+```
+
+Use `exec` to read cvar and bind lines from another file relative to the RustClient config directory. The main config is written automatically when settings change.
+
+### Map and demo playback
 
 To launch directly into a map or demo:
 
     cargo run --release -- [--novsync] [--dump-models] [--check [--shot frame.ppm]] [--view "x y z pitch yaw"] [--at <seconds>] ~/.steam/steam/steamapps/common/Half-Life/cstrike/maps/de_dust2.bsp
 
-Click the gameplay view to capture the mouse. Esc opens the menu and releases it. On a map you walk as a Counter-Strike player: W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. The left button fires once the mouse is captured, R reloads, 1, 2 and 3 take the AK-47, the USP and the knife. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
+Click the gameplay view to capture the mouse. Esc opens the menu and releases it. With the default binds, W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. The left button fires once the mouse is captured, R reloads, 1, 2 and 3 take the AK-47, the USP and the knife. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
 
 `--check` renders 120 frames into a texture without opening a window and quits; a wgpu validation error aborts it. `--shot` saves its last frame as a PPM image, and `--view` puts the camera somewhere other than the spawn point. `--dump-models` prints the placed studio models and quits. Given a `.dem` file instead of a map, it plays the demo on its map, found in the game directory the demo lies in; `--at` starts the map or the demo that many seconds in.
 
@@ -82,6 +112,8 @@ Missing maps and supported assets advertised during sign-on are requested one at
 ## Sources
 
 All code here is written independently. Open projects such as Xash3D FWGS, ReHLDS, ReGameDLL and cs16-client are used only to learn file formats, the network protocol and engine behavior. The same rule applies to local NextClient and VGUI references. RustClient does not copy or translate reference code. The original GoldSrc engine is the reference for behavior.
+
+The server browser uses the A2S_INFO formats and challenge exchange documented in [Valve’s server query reference](https://developer.valvesoftware.com/wiki/Server_queries#A2S_INFO).
 
 ## Acknowledgements
 

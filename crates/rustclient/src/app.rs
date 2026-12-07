@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -23,6 +23,7 @@ use crate::live_hud::say_command;
 use crate::mesh::Mesh;
 use crate::player_move::{MoveInput, MoveVars, Player, Solids};
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
+use crate::settings::{Client, Effect, mouse_key};
 use crate::sky::SkyBox;
 use crate::sprites::{SpriteScene, View};
 use crate::studio_models::ModelEntity;
@@ -33,9 +34,8 @@ use crate::world_light::WorldLight;
 use crate::world_trace::WorldTrace;
 use studio::pose::AnimationState;
 
-/// Degrees per mouse count: the stock `m_yaw`/`m_pitch` of 0.022 times a
-/// `sensitivity` of 3.
-const MOUSE_DEGREES_PER_COUNT: f32 = 0.066;
+/// Stock mouse yaw and pitch per count, multiplied by sensitivity.
+const MOUSE_DEGREES_PER_COUNT: f32 = 0.022;
 /// Units per second, the stock `sv_maxspeed`.
 const FLY_SPEED: f32 = 320.0;
 const FAST_MULTIPLIER: f32 = 3.0;
@@ -103,6 +103,7 @@ impl ViewMotion {
 
 /// What the map holds besides its static geometry.
 pub struct MapState {
+    pub settings: Client,
     pub light_styles: LightStyles,
     pub entities: BrushEntities,
     pub studio: StudioScene,
@@ -320,11 +321,13 @@ impl MapState {
 
     /// The crosshair and the rounds left, for a player with a gun.
     fn hud(&self, size: [f32; 2]) -> Vec<HudRect> {
+        let settings = self.settings.borrow();
+        let style = (settings.number("crosshair_size"), settings.color());
         if let Some(live) = &self.live {
             let health = self.live_player.health;
             let height = (size[1] / 18.0).round();
             let mut rects = if self.live_player.playable {
-                crosshair(size, 6.0)
+                crosshair(size, 6.0, style)
             } else {
                 Vec::new()
             };
@@ -343,7 +346,7 @@ impl MapState {
         let Some(weapons) = &self.weapons else {
             return Vec::new();
         };
-        let mut rects = crosshair(size, weapons.crosshair_gap());
+        let mut rects = crosshair(size, weapons.crosshair_gap(), style);
         if let Some(clip) = weapons.clip() {
             let height = (size[1] / 18.0).round();
             rects.extend(number(
@@ -445,6 +448,18 @@ impl MapState {
 
     /// Draws the map as `camera` sees it at `seconds` since the map started.
     pub fn render(&mut self, renderer: &mut Renderer, camera: &Camera, seconds: f32) {
+        let (fov, volume, vsync) = {
+            let settings = self.settings.borrow();
+            (
+                settings.number("fov"),
+                settings.number("volume"),
+                settings.vsync(),
+            )
+        };
+        renderer.set_vsync(vsync);
+        if let Some(sound) = &self.effects.sound {
+            sound.set_volume(volume);
+        }
         let eye = camera.origin;
         let forward = camera.forward();
         let right = camera.right();
@@ -453,7 +468,7 @@ impl MapState {
             forward,
             right,
             up: right.cross(forward),
-            view_projection: camera.view_projection(renderer.aspect()),
+            view_projection: camera.view_projection(renderer.aspect(), fov),
         };
 
         let visible = self.entities.visible(seconds, eye, forward);
@@ -693,10 +708,10 @@ pub struct App {
     scene: Option<Scene>,
     map: MapState,
     camera: Camera,
-    vsync: bool,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    held_keys: HashSet<KeyCode>,
+    held_keys: HashMap<String, String>,
+    command: Option<Effect>,
     mouse_captured: bool,
     last_frame: Instant,
     /// When the map was shown, the zero of light style animation.
@@ -712,8 +727,6 @@ pub struct App {
     move_vars: MoveVars,
     /// Seconds until the next footstep may sound.
     step_time: f32,
-    /// The fire button is down.
-    firing: bool,
     /// A weapon slot picked since the last frame.
     selected: Option<usize>,
     session_failed: bool,
@@ -726,7 +739,6 @@ impl App {
         map: MapState,
         camera: Camera,
         start_seconds: f32,
-        vsync: bool,
     ) -> Self {
         let now = Instant::now();
         let player = map.demo.is_none().then(|| {
@@ -739,10 +751,10 @@ impl App {
             scene: Some(scene),
             map,
             camera,
-            vsync,
             window: None,
             renderer: None,
-            held_keys: HashSet::new(),
+            held_keys: HashMap::new(),
+            command: None,
             mouse_captured: false,
             last_frame: now,
             map_start: now,
@@ -753,7 +765,6 @@ impl App {
             noclip: false,
             move_vars: MoveVars::default(),
             step_time: 0.0,
-            firing: false,
             selected: None,
             session_failed: false,
         }
@@ -764,7 +775,7 @@ impl App {
         self.renderer = Some(pollster::block_on(Renderer::new(
             Output::Window {
                 window: window.clone(),
-                vsync: self.vsync,
+                vsync: self.map.settings.borrow().vsync(),
             },
             &scene,
             &self.map,
@@ -796,7 +807,6 @@ impl App {
 
     pub fn suspend_input(&mut self) {
         self.held_keys.clear();
-        self.firing = false;
         self.selected = None;
         if let Some(live) = &mut self.map.live {
             live.hud.scoreboard = false;
@@ -804,10 +814,12 @@ impl App {
         self.set_mouse_captured(false);
     }
 
-    pub fn paint_menu(&mut self, menu: Option<&mut crate::menu::Menu>) {
+    pub fn paint_menu(&mut self, menu: Option<&mut crate::menu::Menu>, show_menu: bool) {
         let session = self.session();
         if let Some(renderer) = &mut self.renderer {
-            let draws = menu.map_or_else(Vec::new, |menu| menu.paint(renderer.size(), session));
+            let draws = menu.map_or_else(Vec::new, |menu| {
+                menu.paint_overlay(renderer.size(), session, show_menu)
+            });
             renderer.prepare_gui(&draws);
         }
     }
@@ -835,38 +847,39 @@ impl App {
     }
 
     /// Walks the player with the keys held, or flies in noclip.
+    fn held(&self, command: &str) -> bool {
+        self.held_keys.values().any(|bound| bound == command)
+    }
+
+    fn axis(&self, positive: &str, negative: &str) -> f32 {
+        f32::from(u8::from(self.held(positive))) - f32::from(u8::from(self.held(negative)))
+    }
+
     fn movement_input(&self) -> MoveInput {
-        let held = |key| self.held_keys.contains(&key);
-        let axis = |positive, negative| {
-            f32::from(u8::from(held(positive))) - f32::from(u8::from(held(negative)))
-        };
         MoveInput {
-            forward: axis(KeyCode::KeyW, KeyCode::KeyS),
-            side: axis(KeyCode::KeyD, KeyCode::KeyA),
-            jump: held(KeyCode::Space),
-            duck: held(KeyCode::ControlLeft) || held(KeyCode::ControlRight),
-            walk: held(KeyCode::ShiftLeft) || held(KeyCode::ShiftRight),
+            forward: self.axis("+forward", "+back"),
+            side: self.axis("+moveright", "+moveleft"),
+            jump: self.held("+jump"),
+            duck: self.held("+duck"),
+            walk: self.held("+walk"),
         }
     }
 
     fn live_buttons(&self) -> u16 {
         [
-            (KeyCode::KeyW, button::FORWARD),
-            (KeyCode::KeyS, button::BACK),
-            (KeyCode::KeyA, button::LEFT),
-            (KeyCode::KeyD, button::RIGHT),
-            (KeyCode::ControlLeft, button::DUCK),
-            (KeyCode::ControlRight, button::DUCK),
-            (KeyCode::Space, button::JUMP),
-            (KeyCode::KeyR, button::RELOAD),
-            (KeyCode::KeyE, button::USE),
+            ("+forward", button::FORWARD),
+            ("+back", button::BACK),
+            ("+moveleft", button::LEFT),
+            ("+moveright", button::RIGHT),
+            ("+duck", button::DUCK),
+            ("+jump", button::JUMP),
+            ("+reload", button::RELOAD),
+            ("+use", button::USE),
+            ("+attack", button::ATTACK),
         ]
         .into_iter()
-        .filter(|(key, _)| self.held_keys.contains(key))
-        .fold(
-            if self.firing { button::ATTACK } else { 0 },
-            |bits, (_, button)| bits | button,
-        )
+        .filter(|(action, _)| self.held(action))
+        .fold(0, |bits, (_, button)| bits | button)
     }
 
     fn move_player(&mut self, seconds: f32) {
@@ -905,6 +918,8 @@ impl App {
 
     /// Works the gun with the buttons held; returns the view kick.
     fn use_weapon(&mut self, time: f32, frame_time: f32) -> Vec3 {
+        let fire = self.held("+attack");
+        let reload = self.held("+reload");
         let Some(player) = &mut self.player else {
             return Vec3::ZERO;
         };
@@ -917,8 +932,8 @@ impl App {
             on_ground: !walking || player.on_ground,
         };
         let input = WeaponInput {
-            fire: self.firing && self.mouse_captured,
-            reload: self.held_keys.contains(&KeyCode::KeyR),
+            fire,
+            reload,
             select: self.selected.take(),
         };
         let punch = self
@@ -951,17 +966,12 @@ impl App {
     }
 
     fn fly(&mut self, seconds: f32) {
-        let held = |key| self.held_keys.contains(&key);
-        let axis = |positive, negative| {
-            f32::from(u8::from(held(positive))) - f32::from(u8::from(held(negative)))
-        };
-
-        let direction = self.camera.forward() * axis(KeyCode::KeyW, KeyCode::KeyS)
-            + self.camera.right() * axis(KeyCode::KeyD, KeyCode::KeyA)
-            + Vec3::Z * axis(KeyCode::Space, KeyCode::ControlLeft);
+        let direction = self.camera.forward() * self.axis("+forward", "+back")
+            + self.camera.right() * self.axis("+moveright", "+moveleft")
+            + Vec3::Z * self.axis("+jump", "+duck");
 
         let mut speed = FLY_SPEED;
-        if held(KeyCode::ShiftLeft) {
+        if self.held("+walk") {
             speed *= FAST_MULTIPLIER;
         }
 
@@ -986,112 +996,113 @@ impl App {
         self.fps_frames = 0;
     }
 
+    pub fn take_command(&mut self) -> Option<Effect> {
+        self.command.take()
+    }
+
+    pub fn forward_command(&mut self, command: &str) -> Result<bool, Box<dyn Error>> {
+        if let Some(live) = &mut self.map.live {
+            live.command(command)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn bound_input(&mut self, key: String, down: bool, repeat: bool) {
+        if !down {
+            self.held_keys.remove(&key);
+            let scores = self.held("+showscores");
+            if let Some(live) = &mut self.map.live {
+                live.hud.scoreboard = scores;
+            }
+            return;
+        }
+        if repeat {
+            return;
+        }
+        let Some(action) = self.map.settings.borrow().binding(&key).map(str::to_owned) else {
+            return;
+        };
+        match action.as_str() {
+            "+forward" | "+back" | "+moveleft" | "+moveright" | "+jump" | "+duck" | "+walk"
+            | "+attack" | "+reload" | "+use" | "+showscores" => {
+                if action == "+showscores"
+                    && let Some(live) = &mut self.map.live
+                {
+                    live.hud.scoreboard = true;
+                }
+                self.held_keys.insert(key, action);
+            }
+            "messagemode" => {
+                if let Some(live) = &mut self.map.live {
+                    live.hud.chat = Some(String::new());
+                    live.hud.scoreboard = false;
+                    self.held_keys.clear();
+                }
+            }
+            "noclip" if self.map.live.is_none() => self.toggle_noclip(),
+            action @ ("slot1" | "slot2" | "slot3" | "slot4" | "slot5") => {
+                let slot = action.as_bytes()[4] - b'1';
+                if let Some(live) = &mut self.map.live {
+                    if let Err(error) =
+                        live.select_slot(slot, self.map.demo.as_ref().expect("LAN scene source"))
+                    {
+                        self.map
+                            .settings
+                            .borrow_mut()
+                            .print(&format!("Weapon selection: {error}"));
+                    }
+                } else if slot < 3 {
+                    self.selected = Some(usize::from(slot));
+                }
+            }
+            "toggleconsole" | "togglemenu" => {}
+            command => self.command = self.map.settings.borrow_mut().user_command(command),
+        }
+    }
+
     fn handle_key(&mut self, event: &KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else {
             return;
         };
-
-        if let Some(live) = &mut self.map.live {
-            if event.state == ElementState::Released {
-                self.held_keys.remove(&code);
-                if code == KeyCode::Tab {
-                    live.hud.scoreboard = false;
-                }
-                return;
-            }
-            if let Some(chat) = &mut live.hud.chat {
-                match code {
-                    KeyCode::Escape => live.hud.chat = None,
-                    KeyCode::Backspace => {
-                        chat.pop();
-                    }
-                    KeyCode::Enter | KeyCode::NumpadEnter => {
-                        if let Some(command) = live.hud.chat.take().as_deref().and_then(say_command)
-                            && let Err(error) = live.command(&command)
-                        {
-                            eprintln!("LAN chat: {error}");
-                        }
-                    }
-                    _ => {
-                        if let Some(text) = &event.text {
-                            for ch in text.chars().filter(|ch| !ch.is_control()) {
-                                if chat.len() + ch.len_utf8() > 110 {
-                                    break;
-                                }
-                                chat.push(ch);
-                            }
-                        }
-                    }
-                }
-                return;
-            }
+        if event.state == ElementState::Pressed
+            && let Some(live) = &mut self.map.live
+            && let Some(chat) = &mut live.hud.chat
+        {
             match code {
-                KeyCode::KeyT if !event.repeat => {
-                    live.hud.chat = Some(String::new());
-                    live.hud.scoreboard = false;
-                    self.held_keys.clear();
-                    self.firing = false;
-                    return;
+                KeyCode::Escape => live.hud.chat = None,
+                KeyCode::Backspace => {
+                    chat.pop();
                 }
-                KeyCode::Tab => {
-                    live.hud.scoreboard = true;
-                    return;
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if let Some(command) = live.hud.chat.take().as_deref().and_then(say_command)
+                        && let Err(error) = live.command(&command)
+                    {
+                        self.map
+                            .settings
+                            .borrow_mut()
+                            .print(&format!("LAN chat: {error}"));
+                    }
                 }
-                _ => {}
-            }
-        }
-
-        match event.state {
-            ElementState::Pressed => {
-                if code == KeyCode::Escape {
-                    self.set_mouse_captured(false);
-                }
-                if let Some(live) = &mut self.map.live {
-                    if !event.repeat {
-                        let slot = match code {
-                            KeyCode::Digit1 => Some(0),
-                            KeyCode::Digit2 => Some(1),
-                            KeyCode::Digit3 => Some(2),
-                            KeyCode::Digit4 => Some(3),
-                            KeyCode::Digit5 => Some(4),
-                            _ => None,
-                        };
-                        let result = match (slot, code) {
-                            (Some(slot), _) => live.select_slot(
-                                slot,
-                                self.map.demo.as_ref().expect("LAN scene source"),
-                            ),
-                            (_, KeyCode::F2) => live.command("m4a1"),
-                            (_, KeyCode::F3) => live.quick_buy_ak(),
-                            (_, KeyCode::F4) => live.command("primammo"),
-                            (_, KeyCode::F5) => live.command("secammo"),
-                            _ => Ok(()),
-                        };
-                        if let Err(error) = result {
-                            eprintln!("LAN command: {error}");
+                _ => {
+                    if let Some(text) = &event.text {
+                        for ch in text.chars().filter(|ch| !ch.is_control()) {
+                            if chat.len() + ch.len_utf8() > 110 {
+                                break;
+                            }
+                            chat.push(ch);
                         }
                     }
-                    self.held_keys.insert(code);
-                    return;
                 }
-                if code == KeyCode::KeyV && !event.repeat {
-                    self.toggle_noclip();
-                }
-                let slot = match code {
-                    KeyCode::Digit1 => Some(0),
-                    KeyCode::Digit2 => Some(1),
-                    KeyCode::Digit3 => Some(2),
-                    _ => None,
-                };
-                if slot.is_some() {
-                    self.selected = slot;
-                }
-                self.held_keys.insert(code);
             }
-            ElementState::Released => {
-                self.held_keys.remove(&code);
-            }
+            return;
         }
+        self.bound_input(
+            format!("{code:?}"),
+            event.state == ElementState::Pressed,
+            event.repeat,
+        );
     }
 }
 
@@ -1108,30 +1119,20 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 self.held_keys.clear();
-                self.firing = false;
                 if let Some(live) = &mut self.map.live {
                     live.hud.scoreboard = false;
                 }
                 self.set_mouse_captured(false);
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if self
-                    .map
-                    .live
-                    .as_ref()
-                    .is_some_and(|live| live.hud.chat.is_some())
-                {
+            WindowEvent::MouseInput { state, button, .. } => {
+                if self.chatting() {
                     return;
                 }
-                let pressed = state == ElementState::Pressed;
-                if pressed && !self.mouse_captured {
+                let down = state == ElementState::Pressed;
+                if down && !self.mouse_captured {
                     self.set_mouse_captured(true);
                 } else {
-                    self.firing = pressed;
+                    self.bound_input(mouse_key(button), down, false);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => self.handle_key(&event),
@@ -1191,10 +1192,8 @@ impl ApplicationHandler for App {
                 .as_ref()
                 .is_some_and(|live| live.hud.chat.is_some())
         {
-            self.camera.turn(
-                dy as f32 * MOUSE_DEGREES_PER_COUNT,
-                -dx as f32 * MOUSE_DEGREES_PER_COUNT,
-            );
+            let scale = MOUSE_DEGREES_PER_COUNT * self.map.settings.borrow().number("sensitivity");
+            self.camera.turn(dy as f32 * scale, -dx as f32 * scale);
         }
     }
 

@@ -1,11 +1,13 @@
 use std::{error::Error, net::SocketAddr, sync::Arc};
 
+use crate::settings::{Effect, mouse_key};
+
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
+    event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
-    keyboard::{KeyCode, PhysicalKey},
+    keyboard::PhysicalKey,
     window::{Window, WindowId},
 };
 
@@ -53,6 +55,10 @@ impl MenuOutput {
         }
     }
 
+    fn set_vsync(&mut self, enabled: bool) {
+        crate::renderer::set_vsync(&self.target, &self.device, &mut self.config, enabled);
+    }
+
     fn render(&mut self, menu: &mut Menu) {
         let Ok(frame) = acquire(&self.target, &self.device, &self.config) else {
             return;
@@ -64,7 +70,7 @@ impl MenuOutput {
         };
         let view = texture.create_view(&Default::default());
         let size = [self.config.width as f32, self.config.height as f32];
-        let paints = menu.paint(size, Session::default());
+        let paints = menu.paint_overlay(size, Session::default(), true);
         self.gui.prepare(&self.device, &self.queue, size, &paints);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.gui
@@ -79,13 +85,17 @@ impl MenuOutput {
 pub fn check(
     files: GameFiles,
     hover: Option<usize>,
-    shot: Option<&str>,
+    options: &Options,
 ) -> Result<(), Box<dyn Error>> {
     let [width, height] = CHECK_SIZE;
     let mut output = MenuOutput::new(Output::Offscreen { width, height })?;
-    output.render(&mut Menu::load(files, hover));
+    let mut menu = Menu::load(files, hover, options.settings.clone());
+    if let Some(kind) = options.window {
+        menu.open_utility(kind);
+    }
+    output.render(&mut menu);
     output.device.poll(wgpu::PollType::wait_indefinitely())?;
-    if let Some(path) = shot {
+    if let Some(path) = &options.shot {
         let (pixels, size) = read_offscreen(
             &output.target,
             &output.config,
@@ -118,7 +128,7 @@ impl<'a> Shell<'a> {
         app: Option<App>,
     ) -> Self {
         Self {
-            menu: Menu::load(files.clone(), hover),
+            menu: Menu::load(files.clone(), hover, options.settings.clone()),
             menu_open: app.is_none(),
             files,
             options,
@@ -137,7 +147,7 @@ impl<'a> Shell<'a> {
     fn start_menu_output(&mut self, window: Arc<Window>) -> Result<(), Box<dyn Error>> {
         self.menu_output = Some(MenuOutput::new(Output::Window {
             window: window.clone(),
-            vsync: self.options.vsync,
+            vsync: self.options.settings.borrow().vsync(),
         })?);
         window.set_title("RustClient");
         Ok(())
@@ -158,10 +168,12 @@ impl<'a> Shell<'a> {
     }
 
     fn connect(&mut self, address: SocketAddr) -> Result<(), Box<dyn Error>> {
-        let live = Live::connect(address, self.files.clone())?;
-        self.menu.reset();
+        let live = Live::connect(address, self.files.clone(), self.options.settings.clone())?;
         self.pending = Some((DemoPlayer::live(), live));
-        self.menu.status(Some(format!("Connecting to {address}…")));
+        let message = format!("Connecting to {address}…");
+        self.options.settings.borrow_mut().print(&message);
+        self.menu.notice(message.clone());
+        self.menu.status(Some(message));
         Ok(())
     }
 
@@ -182,12 +194,57 @@ impl<'a> Shell<'a> {
         self.app = None;
         if let Err(error) = app.attach(window.clone()) {
             self.start_menu_output(window)?;
+            self.menu_open = true;
             return Err(error);
         }
         self.app = Some(app);
         self.menu_open = false;
         self.menu.reset();
         Ok(())
+    }
+
+    fn toggle_console(&mut self) {
+        if let Some(app) = &mut self.app {
+            app.suspend_input();
+        }
+        self.menu.toggle_console();
+    }
+
+    fn handle_overlay_binding(
+        &mut self,
+        event: &WindowEvent,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        if self.menu.binding_key() || self.app.as_ref().is_some_and(App::chatting) {
+            return false;
+        }
+        let (key, state, repeat) = match event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else {
+                    return false;
+                };
+                (format!("{code:?}"), event.state, event.repeat)
+            }
+            WindowEvent::MouseInput { button, state, .. }
+                if *button != MouseButton::Left
+                    || (!self.menu_open && !self.menu.utility_open()) =>
+            {
+                (mouse_key(*button), *state, false)
+            }
+            _ => return false,
+        };
+        let effect = match self.options.settings.borrow().binding(&key) {
+            Some("toggleconsole") => Effect::ToggleConsole,
+            Some("togglemenu") if !self.menu.dialog_open() && self.app.is_some() => {
+                Effect::ToggleMenu
+            }
+            _ => return false,
+        };
+        if state == ElementState::Pressed && !repeat {
+            // Overlay actions only change local input and rendering state.
+            let _ = self.apply(Action::Command(effect), event_loop);
+        }
+        true
     }
 
     fn apply(
@@ -202,8 +259,36 @@ impl<'a> Shell<'a> {
                 self.menu.reset();
             }
             Action::Disconnect => self.leave_game()?,
-            Action::Connect(address) => self.connect(address)?,
             Action::Quit => event_loop.exit(),
+            Action::Command(Effect::Connect(address)) => self.connect(address)?,
+            Action::Command(Effect::Disconnect) => self.leave_game()?,
+            Action::Command(Effect::ToggleConsole) => self.toggle_console(),
+            Action::Command(Effect::ToggleMenu) => {
+                if let Some(app) = &mut self.app {
+                    app.suspend_input();
+                    self.menu_open = !self.menu_open;
+                    self.menu.reset();
+                }
+            }
+            Action::Command(Effect::Forward(command)) => {
+                let sent = if let Some((_, live)) =
+                    self.pending.as_mut().filter(|(_, live)| live.connected())
+                {
+                    live.command(&command).map(|()| true)
+                } else if let Some(app) = &mut self.app {
+                    app.forward_command(&command)
+                } else {
+                    Ok(false)
+                };
+                let message = match sent {
+                    Ok(true) => None,
+                    Ok(false) => Some(format!("Unknown command: {command}")),
+                    Err(error) => Some(format!("Could not send command: {error}")),
+                };
+                if let Some(message) = message {
+                    self.options.settings.borrow_mut().print(&message);
+                }
+            }
         }
         Ok(())
     }
@@ -241,20 +326,16 @@ impl ApplicationHandler for Shell<'_> {
             event_loop.exit();
             return;
         }
-        if !self.menu_open
-            && let WindowEvent::KeyboardInput { event, .. } = &event
-            && event.state == ElementState::Pressed
-            && event.physical_key == PhysicalKey::Code(KeyCode::Escape)
-            && let Some(app) = &mut self.app
-            && !app.chatting()
-        {
-            if !event.repeat {
-                app.suspend_input();
-                self.menu_open = true;
-            }
+        if self.handle_overlay_binding(&event, event_loop) {
             return;
         }
-        if self.menu_open {
+        if self.menu_open
+            || self.menu.utility_open()
+            || matches!(
+                event,
+                WindowEvent::Focused(_) | WindowEvent::ModifiersChanged(_)
+            )
+        {
             let session = self
                 .app
                 .as_ref()
@@ -262,22 +343,29 @@ impl ApplicationHandler for Shell<'_> {
             if let Some(action) = self.menu.event(&event, session)
                 && let Err(error) = self.apply(action, event_loop)
             {
-                eprintln!("menu: {error}");
-                self.menu.status(Some("Connection failed. See log.".into()));
+                let message = format!("Menu: {error}");
+                eprintln!("{message}");
+                self.options.settings.borrow_mut().print(&message);
+                self.menu.notice(message.clone());
+                self.menu.status(Some(message));
             }
         }
         if matches!(event, WindowEvent::RedrawRequested)
             && let Err(error) = self.poll_connect()
         {
-            eprintln!("menu: {error}");
+            let message = format!("Connection failed: {error}");
+            eprintln!("{message}");
             self.pending = None;
-            self.menu.status(Some("Connection failed. See log.".into()));
+            self.options.settings.borrow_mut().print(&message);
+            self.menu.notice(message.clone());
+            self.menu.status(Some(message));
         }
         if let Some(app) = &mut self.app {
             if matches!(event, WindowEvent::RedrawRequested) {
-                app.paint_menu(self.menu_open.then_some(&mut self.menu));
+                let overlay = self.menu_open || self.menu.utility_open();
+                app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open);
             }
-            if !self.menu_open
+            if (!self.menu_open && !self.menu.utility_open())
                 || matches!(
                     event,
                     WindowEvent::RedrawRequested
@@ -291,6 +379,7 @@ impl ApplicationHandler for Shell<'_> {
             match event {
                 WindowEvent::RedrawRequested => {
                     if let Some(output) = &mut self.menu_output {
+                        output.set_vsync(self.options.settings.borrow().vsync());
                         output.render(&mut self.menu);
                     }
                 }
@@ -301,6 +390,11 @@ impl ApplicationHandler for Shell<'_> {
                 }
                 _ => {}
             }
+        }
+        if let Some(command) = self.app.as_mut().and_then(App::take_command)
+            && let Err(error) = self.apply(Action::Command(command), event_loop)
+        {
+            self.options.settings.borrow_mut().print(&error.to_string());
         }
         if self.app.as_ref().is_some_and(App::session_failed) {
             match self.leave_game() {
@@ -315,6 +409,7 @@ impl ApplicationHandler for Shell<'_> {
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         if !self.menu_open
+            && !self.menu.utility_open()
             && let Some(app) = &mut self.app
         {
             app.device_event(event_loop, id, event);

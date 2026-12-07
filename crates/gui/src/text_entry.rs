@@ -29,6 +29,15 @@ impl TextEntry {
         self.cursor
     }
 
+    pub fn set_cursor(&mut self, index: usize, extend: bool) {
+        if self.text.is_char_boundary(index) {
+            self.cursor = index;
+            if !extend {
+                self.anchor = index;
+            }
+        }
+    }
+
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.cursor = self.text.len();

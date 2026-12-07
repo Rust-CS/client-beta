@@ -1,0 +1,561 @@
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+pub type Client = Rc<RefCell<Settings>>;
+
+pub const CVARS: &[(&str, &str)] = &[
+    ("sensitivity", "3"),
+    ("volume", "0.7"),
+    ("fov", "90"),
+    ("name", "RustPlayer"),
+    ("rate", "25000"),
+    ("vsync", "1"),
+    ("crosshair_size", "1"),
+    ("crosshair_color", "50 250 50"),
+];
+
+pub const BINDS: &[(&str, &str, &str)] = &[
+    ("KeyW", "+forward", "Move forward"),
+    ("KeyS", "+back", "Move backward"),
+    ("KeyA", "+moveleft", "Move left"),
+    ("KeyD", "+moveright", "Move right"),
+    ("Space", "+jump", "Jump"),
+    ("ControlLeft", "+duck", "Duck"),
+    ("ControlRight", "+duck", "Duck"),
+    ("ShiftLeft", "+walk", "Walk"),
+    ("ShiftRight", "+walk", "Walk"),
+    ("Mouse1", "+attack", "Fire"),
+    ("KeyR", "+reload", "Reload"),
+    ("KeyE", "+use", "Use"),
+    ("KeyT", "messagemode", "Chat"),
+    ("Tab", "+showscores", "Scoreboard"),
+    ("Digit1", "slot1", "Primary weapon"),
+    ("Digit2", "slot2", "Secondary weapon"),
+    ("Digit3", "slot3", "Knife"),
+    ("Digit4", "slot4", "Grenades"),
+    ("Digit5", "slot5", "Bomb"),
+    ("KeyV", "noclip", "Toggle noclip"),
+    ("F2", "m4a1", "Buy M4A1"),
+    ("F3", "ak47", "Buy AK-47"),
+    ("F4", "primammo", "Buy primary ammo"),
+    ("F5", "secammo", "Buy secondary ammo"),
+    ("Backquote", "toggleconsole", "Toggle console"),
+    ("Escape", "togglemenu", "Toggle menu"),
+];
+
+const COMMANDS: &[&str] = &[
+    "help",
+    "echo",
+    "clear",
+    "bind",
+    "unbind",
+    "unbindall",
+    "exec",
+    "writeconfig",
+    "connect",
+    "disconnect",
+    "toggleconsole",
+    "togglemenu",
+];
+
+pub enum Effect {
+    Forward(String),
+    Connect(SocketAddr),
+    Disconnect,
+    ToggleConsole,
+    ToggleMenu,
+}
+
+pub struct Settings {
+    path: Option<PathBuf>,
+    values: BTreeMap<&'static str, String>,
+    binds: BTreeMap<String, String>,
+    pub favourites: BTreeSet<SocketAddr>,
+    pub log: VecDeque<String>,
+    pub log_revision: u64,
+    pub no_vsync: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            path: None,
+            values: CVARS
+                .iter()
+                .map(|&(key, value)| (key, value.into()))
+                .collect(),
+            binds: BINDS
+                .iter()
+                .map(|&(key, cmd, _)| (key.to_ascii_lowercase(), cmd.into()))
+                .collect(),
+            favourites: BTreeSet::new(),
+            log: VecDeque::new(),
+            log_revision: 0,
+            no_vsync: false,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(no_vsync: bool) -> Client {
+        let mut settings = Self {
+            path: config_dir().map(|path| path.join("config.cfg")),
+            no_vsync,
+            ..Self::default()
+        };
+        settings.print("RustClient console");
+        settings.print("Type help to list commands and variables.");
+        if let Some(path) = settings.path.clone() {
+            match settings.read_config(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => settings.print(&format!("{}: {error}", path.display())),
+            }
+        }
+        Rc::new(RefCell::new(settings))
+    }
+
+    pub fn get(&self, name: &str) -> &str {
+        self.values.get(name).map_or("", String::as_str)
+    }
+
+    pub fn number(&self, name: &str) -> f32 {
+        self.get(name).parse().unwrap_or_default()
+    }
+
+    pub fn vsync(&self) -> bool {
+        !self.no_vsync && self.get("vsync") == "1"
+    }
+
+    pub fn color(&self) -> [f32; 4] {
+        let mut result = [1.0, 1.0, 1.0, 0.9];
+        for (target, input) in result
+            .iter_mut()
+            .zip(self.get("crosshair_color").split_whitespace())
+            .take(3)
+        {
+            *target = input.parse::<f32>().unwrap_or(255.0) / 255.0;
+        }
+        result
+    }
+
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
+        let Some(slot) = self.values.get_mut(name) else {
+            return Err("Unknown variable");
+        };
+        let value = match name {
+            "name"
+                if !value.trim().is_empty()
+                    && value.len() <= 31
+                    && !value.contains(['\\', '"', ';'])
+                    && !value.chars().any(char::is_control) =>
+            {
+                value.into()
+            }
+            "name" => {
+                return Err(
+                    "Enter a name of 1–31 bytes without quotes, backslashes or semicolons.",
+                );
+            }
+            "crosshair_color" => {
+                let channels: Result<Vec<u8>, _> =
+                    value.split_whitespace().map(str::parse).collect();
+                let [r, g, b] = channels
+                    .ok()
+                    .and_then(|v| v.try_into().ok())
+                    .ok_or("Enter three RGB values from 0 to 255.")?;
+                format!("{r} {g} {b}")
+            }
+            "vsync" => match value {
+                "1" | "true" | "on" => "1".into(),
+                "0" | "false" | "off" => "0".into(),
+                _ => return Err("Enter 0 or 1."),
+            },
+            "rate" => value
+                .parse::<u32>()
+                .map_err(|_| "Enter an integer rate.")?
+                .clamp(1000, 100000)
+                .to_string(),
+            _ => {
+                let (min, max) = match name {
+                    "sensitivity" => (0.1, 20.0),
+                    "volume" => (0.0, 1.0),
+                    "fov" => (60.0, 120.0),
+                    _ => (0.5, 3.0),
+                };
+                let n = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .ok_or("Enter a finite number.")?;
+                n.clamp(min, max).to_string()
+            }
+        };
+        *slot = value;
+        Ok(())
+    }
+
+    pub fn binding(&self, key: &str) -> Option<&str> {
+        self.binds
+            .get(&key.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn keys_for(&self, command: &str) -> String {
+        let keys: Vec<_> = self
+            .binds
+            .iter()
+            .filter(|(_, bound)| *bound == command)
+            .map(|(key, _)| {
+                BINDS
+                    .iter()
+                    .find(|(name, _, _)| name.eq_ignore_ascii_case(key))
+                    .map_or(key.as_str(), |(name, _, _)| name)
+            })
+            .collect();
+        keys.join(", ")
+    }
+
+    pub fn unbind_command(&mut self, command: &str) {
+        self.binds.retain(|_, bound| bound != command);
+    }
+
+    pub fn rebind(&mut self, key: &str, command: &str) {
+        self.binds.retain(|_, bound| bound != command);
+        self.binds.insert(key.to_ascii_lowercase(), command.into());
+    }
+
+    pub fn print(&mut self, text: &str) {
+        self.log_revision = self.log_revision.wrapping_add(1);
+        for line in text.split_terminator('\n') {
+            if self.log.len() == 2048 {
+                self.log.pop_front();
+            }
+            self.log.push_back(
+                line.chars()
+                    .filter(|c| !c.is_control() || *c == '\t')
+                    .take(2048)
+                    .collect(),
+            );
+        }
+    }
+
+    pub fn complete(prefix: &str) -> Vec<&'static str> {
+        let prefix = prefix.to_ascii_lowercase();
+        COMMANDS
+            .iter()
+            .copied()
+            .chain(CVARS.iter().map(|&(name, _)| name))
+            .filter(|name| name.starts_with(&prefix))
+            .collect()
+    }
+
+    pub fn user_command(&mut self, line: &str) -> Option<Effect> {
+        let result = self.execute(line);
+        match result {
+            Ok(Response::Effect(effect)) => Some(effect),
+            Ok(Response::Local) => None,
+            Ok(Response::Changed) => {
+                self.persist();
+                None
+            }
+            Err(error) => {
+                self.print(&error);
+                None
+            }
+        }
+    }
+
+    pub fn server_text(&mut self, text: &str) -> Vec<String> {
+        let mut commands = Vec::new();
+        for line in text.lines() {
+            self.print(&format!("[server command] {line}"));
+            if let Some(command) = line
+                .trim()
+                .strip_prefix("cmd ")
+                .filter(|s| !s.contains(['\0', ';']) && s.len() <= 512)
+            {
+                commands.push(command.to_owned());
+            }
+        }
+        commands
+    }
+
+    fn execute(&mut self, line: &str) -> Result<Response, String> {
+        use Response::{Changed, Local};
+        let words = words(line)?;
+        let [command, args @ ..] = words.as_slice() else {
+            return Ok(Local);
+        };
+        let command = command.to_ascii_lowercase();
+        match (command.as_str(), args) {
+            ("echo", args) => self.print(&args.join(" ")),
+            ("clear", []) => {
+                self.log.clear();
+                self.log_revision = self.log_revision.wrapping_add(1);
+            }
+            ("help", []) => self.print(&Self::complete("").join("  ")),
+            ("bind", [key, cmd @ ..]) if !cmd.is_empty() => {
+                self.binds.insert(bind_key(key), cmd.join(" "));
+                return Ok(Changed);
+            }
+            ("bind", [key]) => self.print(&format!(
+                "{key} = {}",
+                self.binding(&bind_key(key)).unwrap_or("(unbound)")
+            )),
+            ("bind", []) => {
+                let lines: Vec<_> = self
+                    .binds
+                    .iter()
+                    .map(|(key, cmd)| format!("{key} = {cmd}"))
+                    .collect();
+                self.print(&lines.join("\n"));
+            }
+            ("unbind", [key]) => {
+                self.binds.remove(&bind_key(key));
+                return Ok(Changed);
+            }
+            ("unbindall", []) => {
+                self.binds.clear();
+                return Ok(Changed);
+            }
+            ("writeconfig", []) => self.save().map_err(|error| error.to_string())?,
+            ("exec", [file]) => {
+                let path = Path::new(file);
+                if !path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err("Use a path relative to the RustClient config directory.".into());
+                }
+                let path = self
+                    .path
+                    .as_ref()
+                    .and_then(|path| path.parent())
+                    .ok_or("No configuration directory")?
+                    .join(path);
+                self.read_config(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                return Ok(Changed);
+            }
+            ("connect", [address]) => {
+                return Ok(Response::Effect(Effect::Connect(
+                    parse_address(address).map_err(|error| error.to_string())?,
+                )));
+            }
+            ("disconnect", []) => return Ok(Response::Effect(Effect::Disconnect)),
+            ("toggleconsole", []) => return Ok(Response::Effect(Effect::ToggleConsole)),
+            ("togglemenu", []) => return Ok(Response::Effect(Effect::ToggleMenu)),
+            (name, []) if self.values.contains_key(name) => {
+                self.print(&format!("{name} = {}", self.get(name)))
+            }
+            (name, args) if self.values.contains_key(name) => {
+                self.set(name, &args.join(" "))?;
+                return Ok(Changed);
+            }
+            (name, _) if COMMANDS.contains(&name) => {
+                return Err(format!("Invalid arguments for {name}"));
+            }
+            _ if line.len() <= 1024 && !line.chars().any(char::is_control) => {
+                return Ok(Response::Effect(Effect::Forward(line.into())));
+            }
+            _ => return Err("Invalid server command".into()),
+        }
+        Ok(Local)
+    }
+
+    fn read_config(&mut self, path: &Path) -> std::io::Result<()> {
+        let content = fs::read_to_string(path)?;
+        for (i, line) in content.lines().enumerate() {
+            let line = line.trim();
+            let command = line
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+                continue;
+            }
+            let result = if let Some(address) = line.strip_prefix("favourite ") {
+                parse_address(address)
+                    .map(|addr| {
+                        self.favourites.insert(addr);
+                    })
+                    .map_err(|error| error.to_string())
+            } else if self.values.contains_key(command.as_str())
+                || matches!(command.as_str(), "bind" | "unbind" | "unbindall")
+            {
+                self.execute(line).map(|_| ())
+            } else {
+                Err("Unsupported configuration command".into())
+            };
+            if let Err(error) = result {
+                self.print(&format!("{}:{}: {error}", path.display(), i + 1));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn persist(&mut self) {
+        if let Err(error) = self.save() {
+            self.print(&format!("Could not save configuration: {error}"));
+        }
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let path = self
+            .path
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("No configuration directory"))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let result = (|| {
+            writeln!(file, "// RustClient configuration")?;
+            for (name, value) in &self.values {
+                writeln!(file, "{name} {}", quote(value))?;
+            }
+            writeln!(file, "unbindall")?;
+            for (key, cmd) in &self.binds {
+                writeln!(file, "bind {} {}", quote(key), quote(cmd))?;
+            }
+            for addr in &self.favourites {
+                writeln!(file, "favourite {addr}")?;
+            }
+            file.sync_all()?;
+            fs::rename(&temporary, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
+}
+
+enum Response {
+    Local,
+    Changed,
+    Effect(Effect),
+}
+
+fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .map(|path| path.join("rustclient"))
+}
+
+pub fn mouse_key(button: winit::event::MouseButton) -> String {
+    use winit::event::MouseButton;
+    let number = match button {
+        MouseButton::Left => 1,
+        MouseButton::Right => 2,
+        MouseButton::Middle => 3,
+        MouseButton::Back => 4,
+        MouseButton::Forward => 5,
+        MouseButton::Other(number) => u32::from(number) + 6,
+    };
+    format!("Mouse{number}")
+}
+
+pub fn parse_address(text: &str) -> Result<SocketAddr, &'static str> {
+    let text = text.trim();
+    text.parse()
+        .or_else(|_| {
+            text.parse::<std::net::IpAddr>()
+                .map(|ip| SocketAddr::new(ip, 27015))
+        })
+        .map_err(|_| "Enter a numeric IP address with an optional port.")
+}
+
+fn bind_key(key: &str) -> String {
+    let key = key.to_ascii_lowercase();
+    match key.as_str() {
+        "`" | "~" => "backquote".into(),
+        "ctrl" => "controlleft".into(),
+        "shift" => "shiftleft".into(),
+        "esc" => "escape".into(),
+        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => format!("key{key}"),
+        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => format!("digit{key}"),
+        _ => key,
+    }
+}
+
+fn quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn words(line: &str) -> Result<Vec<String>, &'static str> {
+    let mut result = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(first) = chars.next() {
+        if first.is_whitespace() {
+            continue;
+        }
+        if first == '/' && chars.peek() == Some(&'/') {
+            break;
+        }
+        let mut word = String::new();
+        if first == '"' {
+            loop {
+                match chars.next() {
+                    Some('"') => break,
+                    Some('\\') if matches!(chars.peek(), Some('"' | '\\')) => {
+                        word.push(chars.next().unwrap())
+                    }
+                    Some(ch) => word.push(ch),
+                    None => return Err("Unterminated quoted argument"),
+                }
+            }
+        } else {
+            word.push(first);
+            while let Some(ch) = chars.next_if(|c| !c.is_whitespace()) {
+                word.push(ch);
+            }
+        }
+        result.push(word);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_round_trips_unbound_keys_and_quoted_commands() {
+        let dir =
+            std::env::temp_dir().join(format!("rustclient-config-test-{}", std::process::id()));
+        let path = dir.join("config.cfg");
+        let mut original = Settings {
+            path: Some(path.clone()),
+            ..Settings::default()
+        };
+        original.user_command("unbind w");
+        original.user_command(r#"bind x "say \"hi there\"""#);
+        original.user_command(r#"name "Jane Doe""#);
+        original
+            .favourites
+            .insert("127.0.0.1:27015".parse().unwrap());
+        original.save().unwrap();
+        let mut loaded = Settings::default();
+        loaded.read_config(&path).unwrap();
+        assert_eq!(loaded.binds, original.binds);
+        assert_eq!(loaded.values, original.values);
+        assert_eq!(loaded.favourites, original.favourites);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

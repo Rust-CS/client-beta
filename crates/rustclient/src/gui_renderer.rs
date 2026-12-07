@@ -28,6 +28,8 @@ pub enum Paint {
 pub struct Edit {
     pub cursor: usize,
     pub selection: std::ops::Range<usize>,
+    pub caret: bool,
+    pub selection_color: Color,
 }
 
 pub struct Draw {
@@ -283,7 +285,7 @@ impl GuiRenderer {
                         };
                     let baseline =
                         (rect.y + (rect.h - scaled.height()) * 0.5 + scaled.ascent()).round();
-                    let caret = edit.as_ref().map(|edit| {
+                    let caret = edit.as_ref().and_then(|edit| {
                         let position = |index| {
                             glyphs
                                 .iter()
@@ -302,9 +304,9 @@ impl GuiRenderer {
                                 h: rect.h - 10.0,
                             },
                             white,
-                            [46, 86, 104, 255],
+                            edit.selection_color,
                         );
-                        (start_x + cursor).round()
+                        edit.caret.then(|| (start_x + cursor).round())
                     });
                     for (_, id, x) in glyphs {
                         let glyph = self.glyphs.entry((face.clone(), id)).or_insert_with(|| {

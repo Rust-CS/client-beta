@@ -26,6 +26,8 @@ mod player_move;
 mod render_fx;
 mod renderer;
 mod rgba_texture;
+mod server_browser;
+mod settings;
 mod sky;
 mod sound;
 mod sprite_renderer;
@@ -81,7 +83,8 @@ fn main() -> ExitCode {
     let mut menu = false;
     let mut hover = None;
     let mut options = Options {
-        vsync: true,
+        settings: Default::default(),
+        window: None,
         dump_models: false,
         check: false,
         shot: None,
@@ -91,6 +94,7 @@ fn main() -> ExitCode {
     };
     let mut args = std::env::args().skip(1);
     let mut bad = false;
+    let mut no_vsync = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--menu" => menu = true,
@@ -106,7 +110,11 @@ fn main() -> ExitCode {
                 game_dir = args.next();
                 bad |= game_dir.is_none();
             }
-            "--novsync" => options.vsync = false,
+            "--novsync" => no_vsync = true,
+            "--window" => {
+                options.window = args.next().as_deref().and_then(menu::UtilityKind::parse);
+                bad |= options.window.is_none();
+            }
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
             "--fire" => options.fire = true,
@@ -127,6 +135,8 @@ fn main() -> ExitCode {
         }
     }
 
+    bad |= options.window.is_some() && (!options.check || path.is_some() || connect.is_some());
+    options.settings = settings::Settings::load(no_vsync);
     let result = match (bad, path, connect) {
         (false, None, None) => run_menu(game_dir.as_deref(), hover, &options),
         (false, None, Some(address)) if !menu && hover.is_none() => {
@@ -137,7 +147,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--window console|options|servers] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -168,7 +178,7 @@ fn run_menu(
 ) -> Result<(), Box<dyn Error>> {
     let files = menu_files(game_dir)?;
     if options.check {
-        return menu_shell::check(files, hover, options.shot.as_deref());
+        return menu_shell::check(files, hover, options);
     }
     let mut shell = menu_shell::Shell::new(files, hover, options, None);
     EventLoop::new()?.run_app(&mut shell)?;
@@ -181,7 +191,7 @@ fn run_live(
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
     let files = menu_files(game_dir)?;
-    let mut live = live::Live::connect(address.parse()?, files.clone())?;
+    let mut live = live::Live::connect(address.parse()?, files.clone(), options.settings.clone())?;
     if options.check {
         live.enable_check_purchase();
     }
@@ -197,7 +207,8 @@ fn run_live(
 }
 
 struct Options {
-    vsync: bool,
+    settings: settings::Client,
+    window: Option<menu::UtilityKind>,
     /// Print the placed studio models with their pose and light, then quit.
     dump_models: bool,
     /// Render frames without a window, then quit.
@@ -300,14 +311,7 @@ struct LoadedMap {
 
 impl LoadedMap {
     fn app(self, options: &Options) -> App {
-        App::new(
-            self.title,
-            self.scene,
-            self.map,
-            self.camera,
-            options.start,
-            options.vsync,
-        )
+        App::new(self.title, self.scene, self.map, self.camera, options.start)
     }
 }
 
@@ -396,6 +400,7 @@ fn load_map(
         gamma,
     };
     let map_state = MapState {
+        settings: options.settings.clone(),
         light_styles,
         entities,
         studio,

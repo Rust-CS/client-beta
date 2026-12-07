@@ -12,24 +12,19 @@ pub struct HudRect {
     pub color: [f32; 4],
 }
 
-/// Counter-Strike's stock crosshair green and the HUD's amber.
-pub const CROSSHAIR_COLOR: [f32; 4] = [0.2, 1.0, 0.2, 0.9];
+/// The HUD's amber.
 pub const HUD_COLOR: [f32; 4] = [1.0, 0.63, 0.0, 0.85];
 
 /// The four lines of the crosshair around the screen's middle, `gap`
 /// pixels apart, as `cl_crosshair_size` auto draws them.
-pub fn crosshair(size: [f32; 2], gap: f32) -> Vec<HudRect> {
+pub fn crosshair(size: [f32; 2], gap: f32, (factor, color): (f32, [f32; 4])) -> Vec<HudRect> {
     let [cx, cy] = [(size[0] * 0.5).floor(), (size[1] * 0.5).floor()];
     // The HUD is laid out for 640x480 and grows in whole steps.
     let scale = (size[1] / 480.0).round().max(1.0);
-    let length = 6.0 * scale;
+    let length = (6.0 * scale * factor).round();
     let thick = scale;
-    let gap = gap * scale;
-    let line = |min: [f32; 2], max: [f32; 2]| HudRect {
-        min,
-        max,
-        color: CROSSHAIR_COLOR,
-    };
+    let gap = (gap * scale * factor).round();
+    let line = |min: [f32; 2], max: [f32; 2]| HudRect { min, max, color };
     vec![
         line([cx - gap - length, cy], [cx - gap, cy + thick]),
         line(

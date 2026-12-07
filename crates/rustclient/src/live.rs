@@ -19,9 +19,10 @@ use protocol::wire::{Munge, crc32, move_checksum};
 use crate::demo_player::DemoPlayer;
 use crate::game_files::GameFiles;
 use crate::live_hud::LiveHud;
+use crate::settings::Client as SettingsClient;
 
 const CONNECTIONLESS: [u8; 4] = [255; 4];
-const USERINFO: &str = r"\name\RustPlayer\model\gsg9\topcolor\0\bottomcolor\0\rate\25000\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
+const USERINFO: &str = r"\model\gsg9\topcolor\0\bottomcolor\0\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_INTERVAL: Duration = Duration::from_millis(16);
 const FL_SPECTATOR: i32 = 1 << 26;
@@ -80,6 +81,8 @@ struct WeaponSlot {
 }
 
 pub struct Live {
+    settings: SettingsClient,
+    userinfo: [String; 2],
     socket: UdpSocket,
     channel: Channel,
     stage: Stage,
@@ -111,7 +114,11 @@ pub struct Live {
 }
 
 impl Live {
-    pub fn connect(address: SocketAddr, files: GameFiles) -> Result<Self, Box<dyn Error>> {
+    pub fn connect(
+        address: SocketAddr,
+        files: GameFiles,
+        settings: SettingsClient,
+    ) -> Result<Self, Box<dyn Error>> {
         let bind = if address.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -121,6 +128,8 @@ impl Live {
         socket.connect(address)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
+            settings,
+            userinfo: Default::default(),
             socket,
             channel: Channel::default(),
             stage: Stage::Challenge,
@@ -152,6 +161,10 @@ impl Live {
         })
     }
 
+    pub fn connected(&self) -> bool {
+        !matches!(self.stage, Stage::Challenge | Stage::Connect)
+    }
+
     pub fn map(&self) -> Option<&Path> {
         self.map.as_deref().filter(|_| self.stage == Stage::Joined)
     }
@@ -165,6 +178,10 @@ impl Live {
     }
 
     pub fn command(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
+        if text.contains('\0') || text.len() > 1024 {
+            return Err("invalid server command".into());
+        }
+
         let mut message = vec![3];
         message.extend_from_slice(text.as_bytes());
         message.push(0);
@@ -237,6 +254,15 @@ impl Live {
         seconds: f32,
         mut input: Input,
     ) -> Result<(), Box<dyn Error>> {
+        if self.stage == Stage::Joined {
+            let values = self.userinfo_values();
+            for (index, (key, value)) in ["name", "rate"].into_iter().zip(values).enumerate() {
+                if self.userinfo[index] != value {
+                    self.command(&format!("setinfo \"{key}\" \"{value}\""))?;
+                    self.userinfo[index] = value;
+                }
+            }
+        }
         let now = Instant::now();
         let mut packet = [0u8; 8192];
         for _ in 0..128 {
@@ -354,8 +380,10 @@ impl Live {
                     .ok_or("missing challenge")?
                     .parse()?;
                 println!("LAN challenge received");
+                self.userinfo = self.userinfo_values();
+                let [name, rate] = &self.userinfo;
                 self.handshake = format!(
-                    "connect 48 {challenge} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"{USERINFO}\"\n"
+                    "connect 48 {challenge} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{USERINFO}\"\n"
                 ).into_bytes();
                 self.handshake.extend([0; 16]);
                 self.stage = Stage::Connect;
@@ -437,12 +465,9 @@ impl Live {
                     println!("LAN sign-on {number} received, sent sendents");
                 }
                 Event::StuffText(text) => {
-                    for line in text.lines() {
-                        if let Some(command) = line.strip_prefix("cmd ") {
-                            self.command(command)?;
-                        } else {
-                            println!("LAN stufftext: {line}");
-                        }
+                    let commands = self.settings.borrow_mut().server_text(&text);
+                    for command in commands {
+                        self.command(&command)?;
                     }
                 }
                 Event::CvarQuery { request, name } => self.cvar(request, &name)?,
@@ -450,10 +475,12 @@ impl Live {
                     return Err(format!("LAN disconnected: {reason}").into());
                 }
                 Event::Print(text) => {
+                    self.settings.borrow_mut().print(&text);
                     println!("LAN server: {}", text.trim());
                     self.hud.print(&text, false);
                 }
                 Event::CenterPrint(text) => {
+                    self.settings.borrow_mut().print(&text);
                     println!("LAN server: {}", text.trim());
                     self.hud.print(&text, true);
                 }
@@ -665,6 +692,11 @@ impl Live {
         Ok(())
     }
 
+    fn userinfo_values(&self) -> [String; 2] {
+        let settings = self.settings.borrow();
+        ["name", "rate"].map(|key| settings.get(key).to_owned())
+    }
+
     fn cvar(&mut self, request: Option<i32>, name: &str) -> Result<(), Box<dyn Error>> {
         let mut message = vec![if request.is_some() { 11 } else { 10 }];
         if let Some(request) = request {
@@ -673,12 +705,18 @@ impl Live {
             message.push(0);
         }
         let fields = USERINFO.split('\\').skip(1).collect::<Vec<_>>();
-        let value = fields
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .find(|pair| pair[0].eq_ignore_ascii_case(name))
-            .map_or("Bad CVAR request", |pair| pair[1]);
+        let name = name.to_ascii_lowercase();
+        let settings = self.settings.borrow();
+        let value = if !settings.get(&name).is_empty() {
+            settings.get(&name)
+        } else {
+            fields
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .find(|pair| pair[0].eq_ignore_ascii_case(&name))
+                .map_or("Bad CVAR request", |pair| pair[1])
+        };
         message.extend(value.as_bytes());
         message.push(0);
         self.channel.queue(&message)?;
@@ -819,7 +857,11 @@ mod tests {
 
         let server = UdpSocket::bind("127.0.0.1:0")?;
         server.set_read_timeout(Some(Duration::from_secs(1)))?;
-        let mut live = Live::connect(server.local_addr()?, GameFiles::for_game_dir(&fixture.0))?;
+        let mut live = Live::connect(
+            server.local_addr()?,
+            GameFiles::for_game_dir(&fixture.0),
+            Default::default(),
+        )?;
         let mut player = DemoPlayer::live();
         let input = Input {
             angles: Vec3::new(-45.0, 90.0, 0.0),

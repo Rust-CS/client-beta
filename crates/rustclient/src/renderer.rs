@@ -638,6 +638,10 @@ impl Renderer {
         [self.config.width as f32, self.config.height as f32]
     }
 
+    pub fn set_vsync(&mut self, enabled: bool) {
+        set_vsync(&self.target, &self.device, &mut self.config, enabled);
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -1423,4 +1427,23 @@ fn create_pipeline(
         multiview_mask: None,
         cache: None,
     })
+}
+
+pub fn set_vsync(
+    target: &Target,
+    device: &wgpu::Device,
+    config: &mut wgpu::SurfaceConfiguration,
+    enabled: bool,
+) {
+    let mode = if enabled {
+        wgpu::PresentMode::AutoVsync
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    };
+    if let Target::Surface(surface) = target
+        && config.present_mode != mode
+    {
+        config.present_mode = mode;
+        surface.configure(device, config);
+    }
 }
