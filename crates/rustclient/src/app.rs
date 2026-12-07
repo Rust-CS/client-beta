@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -527,7 +526,7 @@ impl MapState {
 /// Map time between the frames of an offscreen check: enough to step
 /// through light styles and texture animations.
 const CHECK_FRAME_STEP: f32 = 0.1;
-const CHECK_SIZE: [u32; 2] = [1280, 720];
+pub(crate) const CHECK_SIZE: [u32; 2] = [1280, 720];
 
 /// Renders `frames` frames from the spawn point into a texture, without a
 /// window, and waits for the GPU. A wgpu validation error aborts the
@@ -672,18 +671,21 @@ pub fn check(
 
     if let Some(path) = shot {
         let (pixels, [width, height]) = renderer.read_offscreen()?;
-        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
-        ppm.extend(
-            pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .flat_map(|&[r, g, b, _]| [r, g, b]),
-        );
-        std::fs::write(path, ppm)?;
+        write_ppm(path, &pixels, [width, height])?;
         println!("saved the last frame to {path}");
     }
     Ok(())
+}
+
+pub(crate) fn write_ppm(path: &str, rgba: &[u8], [width, height]: [u32; 2]) -> std::io::Result<()> {
+    let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+    ppm.extend(
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b, _]| [r, g, b]),
+    );
+    std::fs::write(path, ppm)
 }
 
 pub struct App {
@@ -714,6 +716,7 @@ pub struct App {
     firing: bool,
     /// A weapon slot picked since the last frame.
     selected: Option<usize>,
+    session_failed: bool,
 }
 
 impl App {
@@ -752,6 +755,60 @@ impl App {
             step_time: 0.0,
             firing: false,
             selected: None,
+            session_failed: false,
+        }
+    }
+
+    pub fn attach(&mut self, window: Arc<Window>) -> Result<(), Box<dyn Error>> {
+        let scene = self.scene.take().ok_or("map renderer already started")?;
+        self.renderer = Some(pollster::block_on(Renderer::new(
+            Output::Window {
+                window: window.clone(),
+                vsync: self.vsync,
+            },
+            &scene,
+            &self.map,
+        ))?);
+        window.set_title(&self.title);
+        self.window = Some(window);
+        self.last_frame = Instant::now();
+        self.map_start = self.last_frame;
+        Ok(())
+    }
+
+    pub fn session(&self) -> crate::menu::Session {
+        crate::menu::Session {
+            active: true,
+            multiplayer: self.map.live.is_some(),
+        }
+    }
+
+    pub fn session_failed(&self) -> bool {
+        self.session_failed
+    }
+
+    pub fn chatting(&self) -> bool {
+        self.map
+            .live
+            .as_ref()
+            .is_some_and(|live| live.hud.chat.is_some())
+    }
+
+    pub fn suspend_input(&mut self) {
+        self.held_keys.clear();
+        self.firing = false;
+        self.selected = None;
+        if let Some(live) = &mut self.map.live {
+            live.hud.scoreboard = false;
+        }
+        self.set_mouse_captured(false);
+    }
+
+    pub fn paint_menu(&mut self, menu: Option<&mut crate::menu::Menu>) {
+        let session = self.session();
+        if let Some(renderer) = &mut self.renderer {
+            let draws = menu.map_or_else(Vec::new, |menu| menu.paint(renderer.size(), session));
+            renderer.prepare_gui(&draws);
         }
     }
 
@@ -1039,49 +1096,7 @@ impl App {
 }
 
 impl ApplicationHandler for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-
-        let attributes = Window::default_attributes()
-            .with_title(&self.title)
-            .with_inner_size(LogicalSize::new(1280, 720));
-
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Arc::new(window),
-            Err(err) => {
-                eprintln!("cannot create a window: {err}");
-                event_loop.exit();
-                return;
-            }
-        };
-
-        let Some(scene) = self.scene.take() else {
-            return;
-        };
-
-        let renderer = Renderer::new(
-            Output::Window {
-                window: window.clone(),
-                vsync: self.vsync,
-            },
-            &scene,
-            &self.map,
-        );
-        match pollster::block_on(renderer) {
-            Ok(renderer) => self.renderer = Some(renderer),
-            Err(err) => {
-                eprintln!("cannot start the renderer: {err}");
-                event_loop.exit();
-                return;
-            }
-        }
-
-        self.window = Some(window);
-        self.last_frame = Instant::now();
-        self.map_start = self.last_frame;
-    }
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
@@ -1138,7 +1153,7 @@ impl ApplicationHandler for App {
                         }
                         Err(error) => {
                             eprintln!("LAN session ended: {error}");
-                            event_loop.exit();
+                            self.session_failed = true;
                         }
                     }
                     self.count_frame(now);

@@ -10,12 +10,15 @@ mod effects;
 mod entity_tracks;
 mod game_files;
 mod gamma;
+mod gui_renderer;
 mod hud;
 mod impacts;
 mod light_styles;
 mod lightmaps;
 mod live;
 mod live_hud;
+mod menu;
+mod menu_shell;
 mod mesh;
 mod particles;
 mod player_animation;
@@ -75,6 +78,8 @@ fn main() -> ExitCode {
     let mut path = None;
     let mut connect = None;
     let mut game_dir = None;
+    let mut menu = false;
+    let mut hover = None;
     let mut options = Options {
         vsync: true,
         dump_models: false,
@@ -88,6 +93,11 @@ fn main() -> ExitCode {
     let mut bad = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--menu" => menu = true,
+            "--hover" => {
+                hover = args.next().and_then(|value| value.parse::<usize>().ok());
+                bad |= hover.is_none();
+            }
             "--connect" => {
                 connect = args.next();
                 bad |= connect.is_none();
@@ -100,7 +110,10 @@ fn main() -> ExitCode {
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
             "--fire" => options.fire = true,
-            "--shot" => options.shot = args.next(),
+            "--shot" => {
+                options.shot = args.next();
+                bad |= options.shot.is_none();
+            }
             "--view" => match args.next().as_deref().and_then(parse_view) {
                 Some(view) => options.view = Some(view),
                 None => bad = true,
@@ -115,11 +128,16 @@ fn main() -> ExitCode {
     }
 
     let result = match (bad, path, connect) {
-        (false, None, Some(address)) => run_live(&address, game_dir.as_deref(), &options),
-        (false, Some(path), None) if game_dir.is_none() => run(&path, &options),
+        (false, None, None) => run_menu(game_dir.as_deref(), hover, &options),
+        (false, None, Some(address)) if !menu && hover.is_none() => {
+            run_live(&address, game_dir.as_deref(), &options)
+        }
+        (false, Some(path), None) if !menu && hover.is_none() && game_dir.is_none() => {
+            run(&path, &options)
+        }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] <map.bsp | demo.dem | --connect IP:PORT [--game-dir DIR]>"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -134,17 +152,35 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_live(
-    address: &str,
-    game_dir: Option<&str>,
-    options: &Options,
-) -> Result<(), Box<dyn Error>> {
+fn menu_files(game_dir: Option<&str>) -> Result<GameFiles, Box<dyn Error>> {
     let game_dir = match game_dir {
         Some(path) => path.into(),
         None => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
             .join(".steam/steam/steamapps/common/Half-Life/cstrike"),
     };
-    let files = GameFiles::for_game_dir(&game_dir);
+    Ok(GameFiles::for_game_dir(&game_dir))
+}
+
+fn run_menu(
+    game_dir: Option<&str>,
+    hover: Option<usize>,
+    options: &Options,
+) -> Result<(), Box<dyn Error>> {
+    let files = menu_files(game_dir)?;
+    if options.check {
+        return menu_shell::check(files, hover, options.shot.as_deref());
+    }
+    let mut shell = menu_shell::Shell::new(files, hover, options, None);
+    EventLoop::new()?.run_app(&mut shell)?;
+    shell.finish()
+}
+
+fn run_live(
+    address: &str,
+    game_dir: Option<&str>,
+    options: &Options,
+) -> Result<(), Box<dyn Error>> {
+    let files = menu_files(game_dir)?;
     let mut live = live::Live::connect(address.parse()?, files.clone())?;
     if options.check {
         live.enable_check_purchase();
@@ -236,11 +272,57 @@ fn run_map(
     live: Option<live::Live>,
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
+    let Some(loaded) = load_map(path, &files, demo, live, options)? else {
+        return Ok(());
+    };
+    if options.check {
+        return app::check(
+            loaded.scene,
+            loaded.map,
+            loaded.camera,
+            options.start,
+            CHECK_FRAMES,
+            options.shot.as_deref(),
+            options.fire,
+        );
+    }
+    let mut shell = menu_shell::Shell::new(files, None, options, Some(loaded.app(options)));
+    EventLoop::new()?.run_app(&mut shell)?;
+    shell.finish()
+}
+
+struct LoadedMap {
+    title: String,
+    scene: Scene,
+    map: MapState,
+    camera: Camera,
+}
+
+impl LoadedMap {
+    fn app(self, options: &Options) -> App {
+        App::new(
+            self.title,
+            self.scene,
+            self.map,
+            self.camera,
+            options.start,
+            options.vsync,
+        )
+    }
+}
+
+fn load_map(
+    path: &str,
+    files: &GameFiles,
+    demo: Option<DemoPlayer>,
+    live: Option<live::Live>,
+    options: &Options,
+) -> Result<Option<LoadedMap>, Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let map = Bsp::parse(&data)?;
     let gamma = GammaTables::stock();
-    let images = textures::load(&map, &files, &gamma.texture)?;
-    let sky = SkyBox::load(&map, &files);
+    let images = textures::load(&map, files, &gamma.texture)?;
+    let sky = SkyBox::load(&map, files);
     let entity_list = bsp::parse_entities(&map.entities_text());
     let light_styles = LightStyles::for_map(&entity_list);
     // A demo's server places the entities; the map's own are left out.
@@ -263,17 +345,17 @@ fn run_map(
         None => spawn_camera(&map),
     };
     let world_light = WorldLight::build(&map, &entity_list)?;
-    let mut studio = StudioScene::spawn(spawned_entities, &files, &world_light);
-    let mut sprites = SpriteScene::spawn(spawned_entities, &files);
+    let mut studio = StudioScene::spawn(spawned_entities, files, &world_light);
+    let mut sprites = SpriteScene::spawn(spawned_entities, files);
     let mut demo = demo;
     if let Some(demo) = &mut demo {
-        demo.load_models(&files, &entities, &mut studio, &mut sprites);
+        demo.load_models(files, &entities, &mut studio, &mut sprites);
     }
-    let mut effects = Effects::load(&files, &mut studio, &mut sprites);
+    let mut effects = Effects::load(files, &mut studio, &mut sprites);
     if !options.check {
         effects.sound = Some(Sound::start(files.clone()));
     }
-    let weapons = demo.is_none().then(|| Weapons::load(&files, &mut studio));
+    let weapons = demo.is_none().then(|| Weapons::load(files, &mut studio));
     println!(
         "sprites: {} entities, {} models",
         sprites.entities.len(),
@@ -296,7 +378,7 @@ fn run_map(
     );
     if options.dump_models {
         studio.dump(&world_light, &light_styles.values(0.0));
-        return Ok(());
+        return Ok(None);
     }
     if let Some(sky) = &sky {
         println!("sky: {} ({}x{})", sky.name, sky.size, sky.size);
@@ -328,30 +410,12 @@ fn run_map(
         live,
         live_player: Default::default(),
     };
-    if options.check {
-        return app::check(
-            scene,
-            map_state,
-            camera,
-            options.start,
-            CHECK_FRAMES,
-            options.shot.as_deref(),
-            options.fire,
-        );
-    }
-
-    let mut app = App::new(
-        format!("RustClient - {map_name}"),
+    Ok(Some(LoadedMap {
+        title: format!("RustClient - {map_name}"),
         scene,
-        map_state,
+        map: map_state,
         camera,
-        options.start,
-        options.vsync,
-    );
-
-    EventLoop::new()?.run_app(&mut app)?;
-
-    Ok(())
+    }))
 }
 
 /// The faces of an entity's model the engine draws. Of its liquid faces

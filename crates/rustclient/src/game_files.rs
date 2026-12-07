@@ -34,6 +34,30 @@ impl GameFiles {
         GameFiles { dirs, downloads }
     }
 
+    pub fn installed(&self) -> Self {
+        Self {
+            dirs: self
+                .dirs
+                .iter()
+                .filter(|dir| Some(*dir) != self.downloads.as_ref())
+                .cloned()
+                .collect(),
+            downloads: None,
+        }
+    }
+
+    pub fn valve_fallback(&self) -> Self {
+        Self {
+            dirs: self.dirs.last().cloned().into_iter().collect(),
+            downloads: None,
+        }
+    }
+
+    pub fn platform_resource(&self, relative: &str) -> Option<PathBuf> {
+        let platform = self.dirs.first()?.with_file_name("platform");
+        find_ignoring_case(&platform, relative)
+    }
+
     pub fn save_download(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::{Error, Write};
 

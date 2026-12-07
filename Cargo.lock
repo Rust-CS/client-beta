@@ -544,6 +544,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gui"
+version = "0.1.0"
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1460,10 +1464,12 @@ dependencies = [
 name = "rustclient"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "bsp",
  "bytemuck",
  "demo",
  "glam",
+ "gui",
  "md5",
  "pollster",
  "protocol",

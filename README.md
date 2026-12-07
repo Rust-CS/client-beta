@@ -39,13 +39,26 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on, resource checks and netchan file downloads
 - [x] Live game view and controls with server-authoritative movement with local prediction, a weapon view model, health, HUD messages, chat, scores and command-based buying
 - [x] Bullet marks and server decals from the installed decal WAD, blood stream particles and blood spray sprites
+- [x] Startup menu and Esc overlay, direct LAN connect, and read-only Options pages
+- [x] Retained GUI panels, VGUI resource and localization imports, and a clipped wgpu image and glyph layer
+- [ ] Full VGUI control behavior, bitmap font rendering, interactive settings, and server discovery
 - [ ] Other temp entities (models, rings and disks), rotated brush decals and custom sprays
 
 ## Run
 
+    cargo run --release -- --menu
+    cargo run --release -- --check --menu --shot target/menu.ppm
+    cargo run --release -- --check --menu --hover 1 --shot target/menu-hover.ppm
+
+With no map, demo, or server argument, RustClient opens the main menu. It reads the installed game menu, scheme, English strings and artwork from Counter-Strike and Half-Life. The interface uses a RustClient layout and palette. The GUI rasterizes fonts with `ab_glyph` and uses Fontconfig on Linux to resolve installed families and substitutes.
+
+Use the mouse, Tab or the up/down arrows to navigate, and Enter to activate a focused item. Esc closes a dialog, or opens and closes the in-game menu and releases the mouse. New Game and Find Servers open the direct-connect form for an IP address and port. Options displays the installed pages in read-only tabs. `--hover N` highlights the zero-based visible menu item in a preview. `--game-dir DIR` overrides the default installation path for the menu and LAN client.
+
+To launch directly into a map or demo:
+
     cargo run --release -- [--novsync] [--dump-models] [--check [--shot frame.ppm]] [--view "x y z pitch yaw"] [--at <seconds>] ~/.steam/steam/steamapps/common/Half-Life/cstrike/maps/de_dust2.bsp
 
-Click the window to capture the mouse, Esc releases it. On a map you walk as a Counter-Strike player: W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. The left button fires once the mouse is captured, R reloads, 1, 2 and 3 take the AK-47, the USP and the knife. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
+Click the gameplay view to capture the mouse. Esc opens the menu and releases it. On a map you walk as a Counter-Strike player: W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. The left button fires once the mouse is captured, R reloads, 1, 2 and 3 take the AK-47, the USP and the knife. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
 
 `--check` renders 120 frames into a texture without opening a window and quits; a wgpu validation error aborts it. `--shot` saves its last frame as a PPM image, and `--view` puts the camera somewhere other than the spawn point. `--dump-models` prints the placed studio models and quits. Given a `.dem` file instead of a map, it plays the demo on its map, found in the game directory the demo lies in; `--at` starts the map or the demo that many seconds in.
 
@@ -68,7 +81,7 @@ Missing maps and supported assets advertised during sign-on are requested one at
 
 ## Sources
 
-All code here is written independently. Open projects such as Xash3D FWGS, ReHLDS and ReGameDLL are used only to learn file formats, the network protocol and engine behavior; no code is copied or translated from them. The original GoldSrc engine is the reference for behavior.
+All code here is written independently. Open projects such as Xash3D FWGS, ReHLDS, ReGameDLL and cs16-client are used only to learn file formats, the network protocol and engine behavior. The same rule applies to local NextClient and VGUI references. RustClient does not copy or translate reference code. The original GoldSrc engine is the reference for behavior.
 
 ## Acknowledgements
 
