@@ -2,9 +2,15 @@ use std::fmt;
 
 mod entities;
 mod geometry;
+mod lightmap;
+mod texture;
+mod wad;
 
 pub use entities::{Entity, parse_entities};
 pub use geometry::{FaceProblem, FaceSpan, Outlines};
+pub use lightmap::{LIGHTMAP_SCALE, LightmapExtents};
+pub use texture::{MIP_LEVELS, MipPixels, MipTexture, TextureProblem};
+pub use wad::{Wad, WadError};
 
 const BSP_VERSION: i32 = 30;
 const LUMP_COUNT: usize = 15;
@@ -54,13 +60,21 @@ struct Lump {
     length: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BspError {
     TooShort,
     BadVersion(i32),
     LumpOutOfBounds(LumpKind),
     BadLumpSize(LumpKind),
-    BadFace { face: usize, problem: FaceProblem },
+    BadFace {
+        face: usize,
+        problem: FaceProblem,
+    },
+    BadTexture {
+        index: usize,
+        problem: TextureProblem,
+    },
+    BadModel(usize),
 }
 
 /// One polygon of the map. Its outline is `edge_count` entries of the
@@ -78,6 +92,20 @@ pub struct Face {
     pub light_offset: Option<u32>,
 }
 
+/// The set of points `p` where `dot(normal, p) == distance`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plane {
+    pub normal: [f32; 3],
+    pub distance: f32,
+    /// 0..=2 for a plane facing along X, Y or Z, 3..=5 for one closest to
+    /// that axis. The compiler stores it so traces can skip a dot product.
+    pub kind: i32,
+}
+
+/// A `light_styles` slot that holds no style. Used slots come first.
+pub const NO_LIGHT_STYLE: u8 = 255;
+
+const PLANE_SIZE: usize = 20;
 const VERTEX_SIZE: usize = 12;
 const FACE_SIZE: usize = 20;
 
@@ -109,6 +137,82 @@ impl SurfEdge {
 
 const SURF_EDGE_SIZE: usize = 4;
 
+/// How a texture is laid on a face: texel coordinates of a point `p` are
+/// `dot(p, s.xyz) + s.w` and `dot(p, t.xyz) + t.w`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TexInfo {
+    pub s: [f32; 4],
+    pub t: [f32; 4],
+    pub texture: u32,
+    pub flags: u32,
+}
+
+impl TexInfo {
+    /// Sky and liquids: no lightmap, drawn by their own rules.
+    pub const SPECIAL: u32 = 1;
+
+    pub fn texel(&self, point: [f32; 3]) -> [f32; 2] {
+        let project =
+            |axis: [f32; 4]| point[0] * axis[0] + point[1] * axis[1] + point[2] * axis[2] + axis[3];
+
+        [project(self.s), project(self.t)]
+    }
+}
+
+const TEX_INFO_SIZE: usize = 40;
+
+/// Model 0 is the world; the others are brush entities such as doors and
+/// triggers, referenced from the entity lump as `*1`, `*2` and so on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Model {
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
+    pub origin: [f32; 3],
+    pub head_nodes: [i32; 4],
+    pub vis_leafs: i32,
+    pub first_face: u32,
+    pub face_count: u32,
+}
+
+const MODEL_SIZE: usize = 64;
+
+/// Where a node's side leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Child {
+    Node(usize),
+    Leaf(usize),
+}
+
+/// A split of space by a plane; the faces on that plane are listed with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Node {
+    pub plane: u32,
+    /// The front side, then the back side.
+    pub children: [Child; 2],
+    pub first_face: u16,
+    pub face_count: u16,
+}
+
+const NODE_SIZE: usize = 24;
+
+/// What fills a leaf: empty space, solid, water, sky and so on.
+pub mod contents {
+    pub const EMPTY: i32 = -1;
+    pub const SOLID: i32 = -2;
+    pub const WATER: i32 = -3;
+    pub const SLIME: i32 = -4;
+    pub const LAVA: i32 = -5;
+    pub const SKY: i32 = -6;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leaf {
+    /// One of [`contents`].
+    pub contents: i32,
+}
+
+const LEAF_SIZE: usize = 28;
+
 impl fmt::Display for BspError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -121,6 +225,8 @@ impl fmt::Display for BspError {
                 write!(f, "lump {kind:?} length is not a whole number of records")
             }
             BspError::BadFace { face, problem } => write!(f, "face {face}: {problem}"),
+            BspError::BadTexture { index, problem } => write!(f, "texture {index}: {problem}"),
+            BspError::BadModel(index) => write!(f, "model {index} has faces past the Faces lump"),
         }
     }
 }
@@ -184,6 +290,162 @@ impl<'a> Bsp<'a> {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
 
         String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
+    pub fn tex_infos(&self) -> Result<Vec<TexInfo>, BspError> {
+        let records = records(
+            self.lump(LumpKind::TexInfo),
+            TEX_INFO_SIZE,
+            LumpKind::TexInfo,
+        )?;
+
+        let tex_infos = records
+            .map(|r| TexInfo {
+                s: std::array::from_fn(|i| read_f32(r, i * 4)),
+                t: std::array::from_fn(|i| read_f32(r, 16 + i * 4)),
+                texture: read_u32(r, 32),
+                flags: read_u32(r, 36),
+            })
+            .collect();
+
+        Ok(tex_infos)
+    }
+
+    pub fn models(&self) -> Result<Vec<Model>, BspError> {
+        let records = records(self.lump(LumpKind::Models), MODEL_SIZE, LumpKind::Models)?;
+
+        let models = records
+            .map(|r| {
+                let vec3 = |at: usize| std::array::from_fn(|i| read_f32(r, at + i * 4));
+
+                Model {
+                    mins: vec3(0),
+                    maxs: vec3(12),
+                    origin: vec3(24),
+                    head_nodes: std::array::from_fn(|i| read_i32(r, 36 + i * 4)),
+                    vis_leafs: read_i32(r, 52),
+                    first_face: read_u32(r, 56),
+                    face_count: read_u32(r, 60),
+                }
+            })
+            .collect();
+
+        Ok(models)
+    }
+
+    /// Entries of the texture lump in order; `None` marks a slot the
+    /// compiler left empty.
+    pub fn textures(&self) -> Result<Vec<Option<MipTexture>>, BspError> {
+        let lump = self.lump(LumpKind::Textures);
+        if lump.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let bad_table = BspError::BadLumpSize(LumpKind::Textures);
+        let count = lump
+            .get(..4)
+            .and_then(|bytes| usize::try_from(read_i32(bytes, 0)).ok())
+            .ok_or(bad_table.clone())?;
+        let table = count
+            .checked_mul(4)
+            .and_then(|len| lump.get(4..4 + len))
+            .ok_or(bad_table)?;
+
+        table
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, offset)| {
+                let Ok(offset) = usize::try_from(read_i32(offset, 0)) else {
+                    return Ok(None);
+                };
+
+                let bytes = lump.get(offset..).unwrap_or_default();
+                MipTexture::parse(bytes)
+                    .map(Some)
+                    .map_err(|problem| BspError::BadTexture { index, problem })
+            })
+            .collect()
+    }
+
+    /// RGB samples of one light style of a face, `None` when the face has
+    /// no lightmap or no style in that slot. `face_index` only labels the
+    /// error.
+    pub fn lightmap_samples(
+        &self,
+        face_index: u32,
+        face: &Face,
+        extents: &LightmapExtents,
+        slot: usize,
+    ) -> Result<Option<&'a [u8]>, BspError> {
+        let Some(offset) = face.light_offset else {
+            return Ok(None);
+        };
+        if face.light_styles[slot] == NO_LIGHT_STYLE {
+            return Ok(None);
+        }
+
+        let size = extents.sample_count() * 3;
+        let start = offset as usize + slot * size;
+
+        self.lump(LumpKind::Lighting)
+            .get(start..start + size)
+            .map(Some)
+            .ok_or(BspError::BadFace {
+                face: face_index as usize,
+                problem: FaceProblem::LightmapOutOfRange,
+            })
+    }
+
+    /// The nodes of every model's hull 0; a model's tree starts at its
+    /// `head_nodes[0]`.
+    pub fn nodes(&self) -> Result<Vec<Node>, BspError> {
+        let records = records(self.lump(LumpKind::Nodes), NODE_SIZE, LumpKind::Nodes)?;
+
+        Ok(records
+            .map(|r| {
+                let child = |at: usize| {
+                    let value = read_u16(r, at) as i16;
+                    if value >= 0 {
+                        Child::Node(value as usize)
+                    } else {
+                        Child::Leaf((-1 - i32::from(value)) as usize)
+                    }
+                };
+
+                Node {
+                    plane: read_u32(r, 0),
+                    children: [child(4), child(6)],
+                    first_face: read_u16(r, 20),
+                    face_count: read_u16(r, 22),
+                }
+            })
+            .collect())
+    }
+
+    pub fn leaves(&self) -> Result<Vec<Leaf>, BspError> {
+        let records = records(self.lump(LumpKind::Leaves), LEAF_SIZE, LumpKind::Leaves)?;
+
+        Ok(records
+            .map(|r| Leaf {
+                contents: read_i32(r, 0),
+            })
+            .collect())
+    }
+
+    pub fn planes(&self) -> Result<Vec<Plane>, BspError> {
+        let records = records(self.lump(LumpKind::Planes), PLANE_SIZE, LumpKind::Planes)?;
+
+        let planes = records
+            .map(|r| Plane {
+                normal: [read_f32(r, 0), read_f32(r, 4), read_f32(r, 8)],
+                distance: read_f32(r, 12),
+                kind: read_i32(r, 16),
+            })
+            .collect();
+
+        Ok(planes)
     }
 
     pub fn vertices(&self) -> Result<Vec<[f32; 3]>, BspError> {
@@ -271,14 +533,19 @@ fn records(
     Ok(lump.chunks_exact(size))
 }
 
-fn read_u16(data: &[u8], at: usize) -> u16 {
+pub(crate) fn read_u16(data: &[u8], at: usize) -> u16 {
     let bytes: [u8; 2] = data[at..at + 2].try_into().expect("slice is 2 bytes long");
     u16::from_le_bytes(bytes)
 }
 
-fn read_i32(data: &[u8], at: usize) -> i32 {
+pub(crate) fn read_i32(data: &[u8], at: usize) -> i32 {
     let bytes: [u8; 4] = data[at..at + 4].try_into().expect("slice is 4 bytes long");
     i32::from_le_bytes(bytes)
+}
+
+pub(crate) fn read_u32(data: &[u8], at: usize) -> u32 {
+    let bytes: [u8; 4] = data[at..at + 4].try_into().expect("slice is 4 bytes long");
+    u32::from_le_bytes(bytes)
 }
 
 fn read_f32(data: &[u8], at: usize) -> f32 {
@@ -357,6 +624,27 @@ mod tests {
         assert_eq!(
             edges,
             [Edge { start: 0, end: 0 }, Edge { start: 5, end: 9 }]
+        );
+    }
+
+    #[test]
+    fn reads_plane() {
+        let mut bytes = Vec::new();
+        for value in [0.0f32, 0.0, 1.0, 64.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes.extend_from_slice(&2i32.to_le_bytes());
+
+        let data = with_lump(LumpKind::Planes, &bytes);
+        let planes = Bsp::parse(&data).unwrap().planes().unwrap();
+
+        assert_eq!(
+            planes,
+            [Plane {
+                normal: [0.0, 0.0, 1.0],
+                distance: 64.0,
+                kind: 2,
+            }]
         );
     }
 

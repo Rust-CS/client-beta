@@ -1,0 +1,701 @@
+//! Plays a demo back: reads its messages as their time comes, shows the
+//! view the recording client drew, and places what the server sent.
+
+use std::collections::HashMap;
+use std::error::Error;
+
+use demo::{Frame, FrameData, SegmentKind};
+use glam::Vec3;
+use protocol::client::{Client, Event, ResourceKind};
+use protocol::state::{ENTITY_BEAM, EntityState};
+use protocol::temp_entity::TempEntity;
+
+use crate::beams::Beams;
+use crate::brush_entities::BrushEntities;
+use crate::camera::Camera;
+use crate::entity_tracks::{EntityTracks, INTERPOLATION_DELAY, model_lerps};
+use crate::game_files::GameFiles;
+use crate::player_animation::PlayerAnimation;
+use crate::render_fx::{Render, RenderMode};
+use crate::sprites::{SpriteDraw, SpriteEntity, SpriteScene, View};
+use crate::studio_models::{Attachments, ModelEntity, StudioScene};
+use crate::temp_entities::{Palette, TempEntities, read_palette};
+use studio::pose::{AnimationState, Transition, sequence_frame};
+
+/// `OBS_IN_EYE`: a spectator looking through the eyes of the player
+/// `iuser2` of its client data.
+const OBSERVER_IN_EYE: i32 = 4;
+
+/// How long a model takes to fade from its old sequence into a new one.
+const SEQUENCE_BLEND_TIME: f32 = 0.2;
+
+/// `sv_maxvelocity` when the server has not said.
+const DEFAULT_MAX_VELOCITY: f32 = 2000.0;
+
+/// What a model index of the server stands for here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetModel {
+    Missing,
+    /// An index into `BrushEntities::list`.
+    Brush(usize),
+    Studio(usize),
+    Sprite(usize),
+}
+
+/// The view of one message frame.
+#[derive(Clone, Copy)]
+struct ViewSample {
+    time: f32,
+    origin: Vec3,
+    angles: Vec3,
+}
+
+pub struct DemoPlayer {
+    /// The frames after loading, played by their time.
+    frames: Vec<Frame>,
+    next: usize,
+    client: Client,
+    models: Vec<NetModel>,
+    /// The server time of the last message, and the demo time it came at.
+    server_time: f32,
+    message_time: f32,
+    view: Option<ViewSample>,
+    /// Set when a message could not be read; playback stops there.
+    stopped: bool,
+    /// Player models by the name in the player's info, such as `urban`.
+    player_models: HashMap<String, usize>,
+    players: HashMap<usize, PlayerAnimation>,
+    tracks: EntityTracks,
+    /// The frame each model showed last, the one a new sequence fades
+    /// in from.
+    shown_frames: HashMap<u16, f32>,
+    /// Light style patterns received and not yet taken.
+    light_styles: Vec<(u8, String)>,
+    /// The client time of the last placement, for advancing the players.
+    placed_at: Option<f32>,
+    /// Temp entities received and not yet started, with the server time
+    /// they came at.
+    new_temp_entities: Vec<(f32, TempEntity)>,
+    temp_entities: TempEntities,
+    beams: Beams,
+    palette: Palette,
+    /// Where each entity of the last packet was placed, which beams
+    /// start and end at.
+    origins: HashMap<usize, Vec3>,
+}
+
+/// A demo opened: its player, and the map it was recorded on.
+pub struct OpenDemo {
+    pub player: DemoPlayer,
+    /// As the demo header names it, such as `de_dust2`.
+    pub map: String,
+    pub game_dir: String,
+}
+
+impl DemoPlayer {
+    /// Reads the demo and the messages of its loading segment, which hold
+    /// what the client got before the game started.
+    pub fn open(data: &[u8]) -> Result<OpenDemo, Box<dyn Error>> {
+        let demo = demo::parse(data)?;
+        let mut client = Client::default();
+        let mut frames = Vec::new();
+        let mut light_styles = Vec::new();
+
+        for segment in demo.segments {
+            match segment.kind {
+                SegmentKind::Startup => {
+                    for frame in &segment.frames {
+                        if let FrameData::Message {
+                            incoming_sequence,
+                            message,
+                            ..
+                        } = &frame.data
+                        {
+                            for event in client.read_message(message, *incoming_sequence)? {
+                                if let Event::LightStyle { index, pattern } = event {
+                                    light_styles.push((index, pattern));
+                                }
+                            }
+                        }
+                    }
+                }
+                SegmentKind::Normal => frames.extend(segment.frames),
+            }
+        }
+
+        Ok(OpenDemo {
+            player: DemoPlayer {
+                frames,
+                next: 0,
+                client,
+                models: Vec::new(),
+                server_time: 0.0,
+                message_time: 0.0,
+                view: None,
+                stopped: false,
+                player_models: HashMap::new(),
+                players: HashMap::new(),
+                tracks: EntityTracks::default(),
+                shown_frames: HashMap::new(),
+                light_styles,
+                placed_at: None,
+                new_temp_entities: Vec::new(),
+                temp_entities: TempEntities::default(),
+                beams: Beams::default(),
+                palette: read_palette(None),
+                origins: HashMap::new(),
+            },
+            map: demo.header.map_name,
+            game_dir: demo.header.game_dir,
+        })
+    }
+
+    /// Seconds of playback.
+    pub fn duration(&self) -> f32 {
+        self.frames.last().map_or(0.0, |frame| frame.time)
+    }
+
+    /// Loads every model and sprite the server precached and finds the
+    /// brush entity of each inline model, before the renderer uploads them.
+    pub fn load_models(
+        &mut self,
+        files: &GameFiles,
+        brushes: &BrushEntities,
+        studio: &mut StudioScene,
+        sprites: &mut SpriteScene,
+    ) {
+        self.palette = read_palette(
+            files
+                .find("gfx/palette.lmp")
+                .and_then(|path| std::fs::read(path).ok()),
+        );
+        for resource in &self.client.resources {
+            if !matches!(resource.kind, ResourceKind::Model | ResourceKind::World) {
+                continue;
+            }
+            let name = resource.name.to_ascii_lowercase();
+            let model = if let Some(number) = name.strip_prefix('*') {
+                let number: Option<usize> = number.parse().ok();
+                brushes
+                    .list
+                    .iter()
+                    .position(|entity| Some(entity.model) == number)
+                    .map(NetModel::Brush)
+            } else if name.ends_with(".mdl") {
+                studio.load(files, &name).map(NetModel::Studio)
+            } else if name.ends_with(".spr") {
+                sprites.load(files, &name).map(NetModel::Sprite)
+            } else {
+                None
+            };
+
+            let index = usize::from(resource.index);
+            if self.models.len() <= index {
+                self.models.resize(index + 1, NetModel::Missing);
+            }
+            self.models[index] = model.unwrap_or(NetModel::Missing);
+        }
+
+        // A player is drawn with the model its info names, which the
+        // server need not have precached.
+        let names: Vec<String> = self
+            .client
+            .resources
+            .iter()
+            .filter_map(|resource| player_model_name(&resource.name.to_ascii_lowercase()))
+            .chain(
+                self.client
+                    .user_info
+                    .values()
+                    .filter_map(|info| info_value(info, "model"))
+                    .map(str::to_ascii_lowercase),
+            )
+            .collect();
+        for name in names {
+            if self.player_models.contains_key(&name) {
+                continue;
+            }
+            if let Some(model) = studio.load(files, &player_model_path(&name)) {
+                self.player_models.insert(name, model);
+            }
+        }
+    }
+
+    /// Reads the messages due by `seconds` of playback.
+    pub fn advance(&mut self, seconds: f32) {
+        while !self.stopped
+            && self.next < self.frames.len()
+            && self.frames[self.next].time <= seconds
+        {
+            let frame = &self.frames[self.next];
+            self.next += 1;
+            let FrameData::Message {
+                info,
+                incoming_sequence,
+                message,
+            } = &frame.data
+            else {
+                continue;
+            };
+
+            match self.client.read_message(message, *incoming_sequence) {
+                Ok(events) => {
+                    for event in events {
+                        match event {
+                            Event::Time(time) => {
+                                self.server_time = time;
+                                self.message_time = frame.time;
+                            }
+                            Event::LightStyle { index, pattern } => {
+                                self.light_styles.push((index, pattern));
+                            }
+                            Event::TempEntity(te) => {
+                                self.new_temp_entities.push((self.server_time, te));
+                            }
+                            Event::PacketEntities => {
+                                let max_velocity = match self.client.move_vars.max_velocity {
+                                    0.0 => DEFAULT_MAX_VELOCITY,
+                                    value => value,
+                                };
+                                let models = &self.models;
+                                self.tracks.update(
+                                    self.client.entities(),
+                                    self.server_time,
+                                    max_velocity,
+                                    |state| matches!(net_model(models, state), NetModel::Brush(_)),
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "demo: message at {:.2} s: {error}; playback stops",
+                        frame.time
+                    );
+                    self.stopped = true;
+                }
+            }
+            self.view = Some(ViewSample {
+                time: frame.time,
+                origin: Vec3::from_array(info.view_origin),
+                angles: Vec3::from_array(info.view_angles),
+            });
+        }
+    }
+
+    /// The light style patterns the server set since the last call.
+    pub fn take_light_styles(&mut self) -> Vec<(u8, String)> {
+        std::mem::take(&mut self.light_styles)
+    }
+
+    /// The server's clock at `seconds` of playback: entity animations run
+    /// on it.
+    pub fn client_time(&self, seconds: f32) -> f32 {
+        self.server_time + (seconds - self.message_time).max(0.0)
+    }
+
+    /// The view the recording client drew at `seconds`, blended between
+    /// the frames on either side so it moves smoothly at any frame rate.
+    pub fn camera(&self, seconds: f32) -> Option<Camera> {
+        let last = self.view?;
+        let next = self.frames[self.next..]
+            .iter()
+            .take(16)
+            .find_map(|frame| match &frame.data {
+                FrameData::Message { info, .. } => Some(ViewSample {
+                    time: frame.time,
+                    origin: Vec3::from_array(info.view_origin),
+                    angles: Vec3::from_array(info.view_angles),
+                }),
+                _ => None,
+            });
+
+        let (origin, angles) = match next {
+            Some(next) => blend_views(&last, &next, seconds),
+            None => (last.origin, last.angles),
+        };
+
+        Some(Camera {
+            origin,
+            pitch: angles.x,
+            yaw: angles.y,
+        })
+    }
+
+    /// Puts the entities of the last packet into the scene, in place of
+    /// what it showed before.
+    pub fn place_entities(
+        &mut self,
+        time: f32,
+        brushes: &mut BrushEntities,
+        studio: &mut StudioScene,
+        sprites: &mut SpriteScene,
+    ) {
+        for entity in &mut brushes.list {
+            entity.hidden = true;
+        }
+        studio.entities.clear();
+        sprites.entities.clear();
+        self.origins.clear();
+        let elapsed = self.placed_at.map_or(0.0, |placed_at| time - placed_at);
+        let lerp_time = time - INTERPOLATION_DELAY;
+        self.placed_at = Some(time);
+
+        let local_player = self
+            .client
+            .server
+            .as_ref()
+            .map(|server| usize::from(server.player_number) + 1);
+        // The view is the eyes of the local player, or of the player it
+        // watches; the game library leaves that player out.
+        let watched = self
+            .client
+            .client_data()
+            .filter(|data| data.i32("iuser1") == OBSERVER_IN_EYE)
+            .and_then(|data| usize::try_from(data.i32("iuser2")).ok());
+
+        for state in self.client.entities() {
+            let number = usize::from(state.number);
+            if Some(number) == local_player || Some(number) == watched {
+                self.origins.insert(number, Vec3::from_array(state.origin));
+                continue;
+            }
+            let model = net_model(&self.models, state);
+            let mut origin = Vec3::from_array(state.origin);
+            let mut angles = Vec3::from_array(state.angles);
+            if state.entity_type & ENTITY_BEAM == 0 {
+                angles = angles.map(|angle| {
+                    if angle > 180.0 {
+                        angle - 360.0
+                    } else if angle < -180.0 {
+                        angle + 360.0
+                    } else {
+                        angle
+                    }
+                });
+            }
+            let render = render(state);
+            let is_player = (1..=self.client.max_clients()).contains(&number);
+            let model = match model {
+                NetModel::Studio(_) | NetModel::Missing if is_player => self
+                    .player_model(number - 1)
+                    .map_or(model, NetModel::Studio),
+                _ => model,
+            };
+
+            // Smoothing is for games with more than one player.
+            if self.client.max_clients() > 1 {
+                let lerped = if is_player {
+                    self.tracks.player(state.number, lerp_time)
+                } else {
+                    self.tracks.model(state.number, lerp_time)
+                };
+                let smoothed = is_player
+                    || matches!(model, NetModel::Brush(_))
+                    || model_lerps(state.move_type);
+                match lerped {
+                    Some((at, facing)) if smoothed => {
+                        origin = at;
+                        angles = facing;
+                    }
+                    // A model with no positions around the time yet is
+                    // not drawn; a brush is drawn where it is.
+                    None if smoothed && !is_player && !matches!(model, NetModel::Brush(_)) => {
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            self.origins.insert(number, origin);
+            match model {
+                NetModel::Missing => {}
+                NetModel::Brush(index) => {
+                    let entity = &mut brushes.list[index];
+                    entity.origin = origin;
+                    entity.angles = angles;
+                    entity.render = render;
+                    entity.frame = state.frame;
+                    // The game sends the wave height of `func_water` as
+                    // its scale.
+                    entity.wave_height = state.scale;
+                    entity.number = number;
+                    entity.hidden = false;
+                }
+                NetModel::Studio(model) => {
+                    let mut entity = ModelEntity {
+                        model,
+                        origin,
+                        angles,
+                        skin: i32::from(state.skin).max(0),
+                        body: state.body,
+                        state: AnimationState {
+                            sequence: usize::try_from(state.sequence).unwrap_or(0),
+                            frame: state.frame,
+                            anim_time: self
+                                .tracks
+                                .anim_time(state.number)
+                                .unwrap_or(state.anim_time),
+                            frame_rate: state.frame_rate,
+                            controllers: state.controller,
+                            blending: [state.blending[0], state.blending[1]],
+                            ..AnimationState::default()
+                        },
+                        gait: None,
+                        carried: None,
+                        transition: None,
+                        number: Some(number),
+                    };
+                    if is_player {
+                        let animation = self.players.entry(number).or_default();
+                        pose_player(animation, &self.models, state, &mut entity, studio, elapsed);
+                    }
+                    entity.transition = transition(
+                        &self.tracks,
+                        &mut self.shown_frames,
+                        state.number,
+                        &entity,
+                        studio,
+                        time,
+                    );
+                    studio.entities.push(entity);
+                }
+                NetModel::Sprite(model) => sprites.entities.push(SpriteEntity::network(
+                    number,
+                    model,
+                    origin,
+                    angles,
+                    state.scale,
+                    render,
+                    state.frame,
+                )),
+            }
+        }
+
+        let models = &self.models;
+        let sprite = |index: i32| match usize::try_from(index).ok().and_then(|index| models.get(index)) {
+            Some(NetModel::Sprite(model)) => Some(*model),
+            _ => None,
+        };
+        for (at, te) in self.new_temp_entities.drain(..) {
+            self.temp_entities.spawn(&te, at, sprite, sprites, &self.palette);
+            self.beams.spawn(&te, at, sprite);
+        }
+        self.temp_entities.place(time, sprites);
+    }
+}
+
+impl DemoPlayer {
+    /// The quads of the beams at `time`, their ends on the entities placed
+    /// last and the `attachments` of their models.
+    pub fn beam_draws(
+        &mut self,
+        time: f32,
+        view: &View,
+        sprites: &SpriteScene,
+        attachments: &[Attachments],
+    ) -> Vec<SpriteDraw> {
+        let origins = &self.origins;
+        let local_player = self
+            .client
+            .server
+            .as_ref()
+            .map(|server| usize::from(server.player_number) + 1);
+        let local_origin = self
+            .client
+            .client_data()
+            .map(|data| Vec3::from_array(data.vec3("origin")));
+
+        self.beams.draws(time, view, &sprites.models, |index| {
+            // The low 12 bits name the entity, the next 4 an attachment
+            // counted from one; user entities, below zero, are not kept.
+            let index = usize::try_from(index).ok()?;
+            let number = index & 0xfff;
+            let attachment = (index >> 12) & 0xf;
+            if attachment > 0
+                && let Some(point) = attachments
+                    .iter()
+                    .find(|entity| entity.number == number)
+                    .and_then(|entity| entity.points.get(attachment - 1))
+            {
+                return Some(*point);
+            }
+            if Some(number) == local_player
+                && let Some(origin) = local_origin
+            {
+                return Some(origin);
+            }
+            origins.get(&number).copied()
+        })
+    }
+
+    /// The model of player `slot` by its info, if loaded.
+    fn player_model(&self, slot: usize) -> Option<usize> {
+        let info = self.client.user_info.get(&u8::try_from(slot).ok()?)?;
+        let name = info_value(info, "model")?.to_ascii_lowercase();
+        self.player_models.get(&name).copied()
+    }
+}
+
+/// `R_StudioSetupBones`' sequence lerp: for a moment after its sequence
+/// changes, a model still shows some of the old one, at the frame it was
+/// left at. Otherwise the frame shown is kept for that.
+fn transition(
+    tracks: &EntityTracks,
+    shown_frames: &mut HashMap<u16, f32>,
+    number: u16,
+    entity: &ModelEntity,
+    studio: &StudioScene,
+    time: f32,
+) -> Option<Transition> {
+    let model = &studio.models[entity.model];
+    let change = tracks
+        .sequence_change(number)
+        .filter(|change| change.time != 0.0 && change.time + SEQUENCE_BLEND_TIME > time)
+        .and_then(|change| {
+            let sequence = usize::try_from(change.sequence).ok()?;
+            (sequence < model.sequences.len()).then_some((sequence, change))
+        });
+
+    match change {
+        Some((sequence, change)) => Some(Transition {
+            sequence,
+            frame: shown_frames.get(&number).copied().unwrap_or(0.0),
+            blending: change.blending,
+            weight: 1.0 - (time - change.time) / SEQUENCE_BLEND_TIME,
+        }),
+        None => {
+            shown_frames.insert(number, sequence_frame(model, &entity.state, time));
+            None
+        }
+    }
+}
+
+/// Turns the legs and aims the upper body of a player the way
+/// Counter-Strike's client does, and gives it its weapon.
+fn pose_player(
+    animation: &mut PlayerAnimation,
+    models: &[NetModel],
+    state: &EntityState,
+    entity: &mut ModelEntity,
+    studio: &StudioScene,
+    elapsed: f32,
+) {
+    let model = &studio.models[entity.model];
+    let gait_sequence = usize::try_from(state.gait_sequence)
+        .ok()
+        .filter(|&index| index < model.sequences.len())
+        .unwrap_or(0);
+    let gait = (gait_sequence != 0).then(|| (gait_sequence, &model.sequences[gait_sequence]));
+
+    let pose = animation.update(
+        entity.origin,
+        entity.angles,
+        entity.state.controllers,
+        gait,
+        state.frame_rate,
+        elapsed,
+    );
+    entity.angles = pose.angles;
+    entity.state.blending = pose.blending;
+    entity.state.controllers = pose.controllers;
+    entity.gait = Some(pose.gait);
+
+    entity.carried = usize::try_from(state.weapon_model)
+        .ok()
+        .and_then(|index| models.get(index))
+        .and_then(|model| match model {
+            NetModel::Studio(model) => Some(*model),
+            _ => None,
+        });
+}
+
+fn net_model(models: &[NetModel], state: &EntityState) -> NetModel {
+    usize::try_from(state.model_index)
+        .ok()
+        .and_then(|index| models.get(index))
+        .copied()
+        .unwrap_or(NetModel::Missing)
+}
+
+/// `models/player/<name>/<name>.mdl` as its name.
+fn player_model_name(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("models/player/")?;
+    let (name, file) = rest.split_once('/')?;
+    (file == format!("{name}.mdl")).then(|| name.to_owned())
+}
+
+fn player_model_path(name: &str) -> String {
+    format!("models/player/{name}/{name}.mdl")
+}
+
+/// A value of an info string, `\key\value\key\value`.
+fn info_value<'a>(info: &'a str, key: &str) -> Option<&'a str> {
+    let mut parts = info.trim_start_matches('\\').split('\\');
+    while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+        if name.eq_ignore_ascii_case(key) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The view between two frames at `seconds`; angles turn the short way.
+fn blend_views(last: &ViewSample, next: &ViewSample, seconds: f32) -> (Vec3, Vec3) {
+    if next.time <= last.time {
+        return (last.origin, last.angles);
+    }
+
+    let t = ((seconds - last.time) / (next.time - last.time)).clamp(0.0, 1.0);
+    let turn = (next.angles - last.angles).map(|delta| (delta + 180.0).rem_euclid(360.0) - 180.0);
+    (last.origin.lerp(next.origin, t), last.angles + turn * t)
+}
+
+fn render(state: &EntityState) -> Render {
+    Render {
+        mode: RenderMode::from_key(state.render_mode),
+        amount: state.render_amount.clamp(0, 255),
+        color: state.render_color,
+        fx: state.render_fx,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_blend_and_turn_the_short_way() {
+        let last = ViewSample {
+            time: 1.0,
+            origin: Vec3::ZERO,
+            angles: Vec3::new(0.0, 350.0, 0.0),
+        };
+        let next = ViewSample {
+            time: 1.5,
+            origin: Vec3::new(10.0, 0.0, 0.0),
+            angles: Vec3::new(10.0, 10.0, 0.0),
+        };
+
+        let (origin, angles) = blend_views(&last, &next, 1.25);
+        assert_eq!(origin, Vec3::new(5.0, 0.0, 0.0));
+        assert_eq!(angles, Vec3::new(5.0, 360.0, 0.0));
+
+        // Past the next frame the view waits there.
+        assert_eq!(blend_views(&last, &next, 2.0).0, next.origin);
+    }
+
+    #[test]
+    fn player_models_come_from_info_strings() {
+        let info = "\\name\\Kotyara\\model\\Urban\\topcolor\\1";
+        assert_eq!(info_value(info, "model"), Some("Urban"));
+        assert_eq!(info_value(info, "skin"), None);
+        assert_eq!(
+            player_model_name("models/player/urban/urban.mdl").as_deref(),
+            Some("urban")
+        );
+        assert_eq!(player_model_name("models/player.mdl"), None);
+    }
+}

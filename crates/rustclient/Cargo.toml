@@ -6,6 +6,10 @@ license.workspace = true
 
 [dependencies]
 bsp = { path = "../bsp" }
+demo = { path = "../demo" }
+protocol = { path = "../protocol" }
+sprite = { path = "../sprite" }
+studio = { path = "../studio" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.34"
 pollster = "1"

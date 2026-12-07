@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{Bsp, BspError, Edge, Face, SurfEdge};
+use crate::{Bsp, BspError, Edge, Face, Plane, SurfEdge};
 
 /// Why a face could not be turned into a polygon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +9,9 @@ pub enum FaceProblem {
     EdgesOutOfRange,
     EdgeIndex(u32),
     VertexIndex(u16),
+    PlaneIndex(u16),
+    TexInfoIndex(u16),
+    LightmapOutOfRange,
 }
 
 impl fmt::Display for FaceProblem {
@@ -18,19 +21,31 @@ impl fmt::Display for FaceProblem {
             FaceProblem::EdgesOutOfRange => write!(f, "edge range runs past the SurfEdges lump"),
             FaceProblem::EdgeIndex(index) => write!(f, "edge {index} does not exist"),
             FaceProblem::VertexIndex(index) => write!(f, "vertex {index} does not exist"),
+            FaceProblem::PlaneIndex(index) => write!(f, "plane {index} does not exist"),
+            FaceProblem::TexInfoIndex(index) => write!(f, "texinfo {index} does not exist"),
+            FaceProblem::LightmapOutOfRange => write!(f, "lightmap runs past the Lighting lump"),
         }
     }
 }
 
 /// Where one face's corners sit in `Outlines::positions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FaceSpan {
     pub first: u32,
     pub count: u32,
+    /// Unit normal of the side the face is seen from.
+    pub normal: [f32; 3],
+    /// Index into the TexInfo lump, already checked to exist.
+    pub tex_info: u16,
+    /// Index into the Faces lump.
+    pub face: u32,
 }
 
 /// The corners of every face, stored one after another in face order. A flat
 /// list instead of a Vec per face goes to the GPU as a single buffer.
+///
+/// Corners run clockwise when seen from the visible side, as the map
+/// compiler writes them.
 #[derive(Debug, Default, PartialEq)]
 pub struct Outlines {
     pub positions: Vec<[f32; 3]>,
@@ -38,15 +53,44 @@ pub struct Outlines {
 }
 
 impl Outlines {
-    pub fn build(bsp: &Bsp) -> Result<Self, BspError> {
+    /// The faces of model 0, the world itself.
+    pub fn world(bsp: &Bsp) -> Result<Self, BspError> {
+        Self::model(bsp, 0)
+    }
+
+    pub fn model(bsp: &Bsp, model: usize) -> Result<Self, BspError> {
         let vertices = bsp.vertices()?;
         let edges = bsp.edges()?;
         let surf_edges = bsp.surf_edges()?;
         let faces = bsp.faces()?;
+        let planes = bsp.planes()?;
+        let tex_info_count = bsp.tex_infos()?.len();
+
+        let bad_model = BspError::BadModel(model);
+        let range = bsp
+            .models()?
+            .get(model)
+            .ok_or(bad_model.clone())
+            .and_then(|m| {
+                let first = m.first_face as usize;
+                let end = first.checked_add(m.face_count as usize);
+                end.filter(|&end| end <= faces.len())
+                    .map(|end| first..end)
+                    .ok_or(bad_model)
+            })?;
 
         let mut outlines = Outlines::default();
-        for (index, face) in faces.iter().enumerate() {
+        for (index, face) in faces.iter().enumerate().take(range.end).skip(range.start) {
             let first = outlines.positions.len() as u32;
+            let as_bad_face = |problem| BspError::BadFace {
+                face: index,
+                problem,
+            };
+
+            let normal = visible_normal(face, &planes).map_err(as_bad_face)?;
+            if usize::from(face.tex_info) >= tex_info_count {
+                return Err(as_bad_face(FaceProblem::TexInfoIndex(face.tex_info)));
+            }
 
             corners(
                 face,
@@ -55,14 +99,14 @@ impl Outlines {
                 &vertices,
                 &mut outlines.positions,
             )
-            .map_err(|problem| BspError::BadFace {
-                face: index,
-                problem,
-            })?;
+            .map_err(as_bad_face)?;
 
             outlines.faces.push(FaceSpan {
                 first,
                 count: u32::from(face.edge_count),
+                normal,
+                tex_info: face.tex_info,
+                face: index as u32,
             });
         }
 
@@ -83,6 +127,18 @@ impl Outlines {
         }
 
         indices
+    }
+}
+
+fn visible_normal(face: &Face, planes: &[Plane]) -> Result<[f32; 3], FaceProblem> {
+    let plane = planes
+        .get(usize::from(face.plane))
+        .ok_or(FaceProblem::PlaneIndex(face.plane))?;
+
+    if face.back_side {
+        Ok(plane.normal.map(|axis| -axis))
+    } else {
+        Ok(plane.normal)
     }
 }
 
@@ -223,6 +279,28 @@ mod tests {
     }
 
     #[test]
+    fn back_side_flips_plane_normal() {
+        let planes = [Plane {
+            normal: [0.0, 0.0, 1.0],
+            distance: 0.0,
+            kind: 2,
+        }];
+        let mut back = face(0, 3);
+        back.back_side = true;
+
+        assert_eq!(visible_normal(&face(0, 3), &planes), Ok([0.0, 0.0, 1.0]));
+        assert_eq!(visible_normal(&back, &planes), Ok([-0.0, -0.0, -1.0]));
+    }
+
+    #[test]
+    fn rejects_missing_plane() {
+        let mut face = face(0, 3);
+        face.plane = 4;
+
+        assert_eq!(visible_normal(&face, &[]), Err(FaceProblem::PlaneIndex(4)));
+    }
+
+    #[test]
     fn rejects_face_with_two_edges() {
         let result = corners(&face(0, 2), &[], &SQUARE_EDGES, &SQUARE, &mut Vec::new());
 
@@ -234,8 +312,20 @@ mod tests {
         let outlines = Outlines {
             positions: vec![[0.0; 3]; 7],
             faces: vec![
-                FaceSpan { first: 0, count: 3 },
-                FaceSpan { first: 3, count: 4 },
+                FaceSpan {
+                    first: 0,
+                    count: 3,
+                    normal: [0.0; 3],
+                    tex_info: 0,
+                    face: 0,
+                },
+                FaceSpan {
+                    first: 3,
+                    count: 4,
+                    normal: [0.0; 3],
+                    tex_info: 0,
+                    face: 0,
+                },
             ],
         };
 
