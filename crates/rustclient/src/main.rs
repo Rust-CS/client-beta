@@ -13,6 +13,7 @@ mod hud;
 mod impacts;
 mod light_styles;
 mod lightmaps;
+mod live;
 mod mesh;
 mod particles;
 mod player_animation;
@@ -70,6 +71,8 @@ const STANDING_VIEW_HEIGHT: f32 = 17.0;
 
 fn main() -> ExitCode {
     let mut path = None;
+    let mut connect = None;
+    let mut game_dir = None;
     let mut options = Options {
         vsync: true,
         dump_models: false,
@@ -83,6 +86,14 @@ fn main() -> ExitCode {
     let mut bad = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--connect" => {
+                connect = args.next();
+                bad |= connect.is_none();
+            }
+            "--game-dir" => {
+                game_dir = args.next();
+                bad |= game_dir.is_none();
+            }
             "--novsync" => options.vsync = false,
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
@@ -101,20 +112,47 @@ fn main() -> ExitCode {
         }
     }
 
-    let Some(path) = path.filter(|_| !bad) else {
-        eprintln!(
-            "usage: rustclient [--novsync] [--dump-models] [--check [--shot <file.ppm>] [--fire]] [--view \"x y z pitch yaw\"] [--at <seconds>] <map.bsp | demo.dem>"
-        );
-        return ExitCode::FAILURE;
+    let result = match (bad, path, connect) {
+        (false, None, Some(address)) => run_live(&address, game_dir.as_deref(), &options),
+        (false, Some(path), None) if game_dir.is_none() => run(&path, &options),
+        _ => {
+            eprintln!(
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] <map.bsp | demo.dem | --connect IP:PORT [--game-dir DIR]>"
+            );
+            return ExitCode::FAILURE;
+        }
     };
 
-    match run(&path, &options) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("{path}: {err}");
+            eprintln!("rustclient: {err}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_live(
+    address: &str,
+    game_dir: Option<&str>,
+    options: &Options,
+) -> Result<(), Box<dyn Error>> {
+    let game_dir = match game_dir {
+        Some(path) => path.into(),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
+            .join(".steam/steam/steamapps/common/Half-Life/cstrike"),
+    };
+    let files = GameFiles::for_game_dir(&game_dir);
+    let mut live = live::Live::connect(address.parse()?, files.clone())?;
+    let mut player = DemoPlayer::live();
+    let path = loop {
+        live.poll(&mut player, 0.0, live::Input::default())?;
+        if let Some(path) = live.map() {
+            break path.to_string_lossy().into_owned();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    };
+    run_map(&path, files, Some(player), Some(live), options)
 }
 
 struct Options {
@@ -153,7 +191,13 @@ fn parse_view(text: &str) -> Option<Camera> {
 
 fn run(path: &str, options: &Options) -> Result<(), Box<dyn Error>> {
     if !path.to_ascii_lowercase().ends_with(".dem") {
-        return run_map(path, GameFiles::for_map(Path::new(path)), None, options);
+        return run_map(
+            path,
+            GameFiles::for_map(Path::new(path)),
+            None,
+            None,
+            options,
+        );
     }
 
     let opened = DemoPlayer::open(&std::fs::read(path)?)?;
@@ -175,6 +219,7 @@ fn run(path: &str, options: &Options) -> Result<(), Box<dyn Error>> {
         &map_path.to_string_lossy(),
         files,
         Some(opened.player),
+        None,
         options,
     )
 }
@@ -183,6 +228,7 @@ fn run_map(
     path: &str,
     files: GameFiles,
     demo: Option<DemoPlayer>,
+    live: Option<live::Live>,
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
@@ -273,6 +319,8 @@ fn run_map(
         weapons,
         view_model: None,
         demo,
+        live,
+        live_player: Default::default(),
     };
     if options.check {
         return app::check(

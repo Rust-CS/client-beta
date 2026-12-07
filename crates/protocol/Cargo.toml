@@ -9,3 +9,6 @@ workspace = true
 
 [dev-dependencies]
 demo = { path = "../demo" }
+
+[dependencies]
+bzip2 = "0.6"

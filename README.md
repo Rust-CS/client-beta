@@ -36,6 +36,8 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Client studio events: muzzle flashes on the attachments of view and player models, sparks
 - [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
 - [x] Sound: the game's WAV files mixed and placed in space, sent to the system through `pacat`, `pw-cat` or `aplay`; gunshots, the view model's reload sounds, footsteps by the floor's material, and a demo's sounds
+- [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on and local resource checks
+- [x] Live game view and controls: server entities and effects, local movement prediction with server corrections, server-driven weapon view model and health HUD
 - [ ] Other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text
 
 ## Run
@@ -45,6 +47,17 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 Click the window to capture the mouse, Esc releases it. On a map you walk as a Counter-Strike player: W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. The left button fires once the mouse is captured, R reloads, 1, 2 and 3 take the AK-47, the USP and the knife. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
 
 `--check` renders 120 frames into a texture without opening a window and quits; a wgpu validation error aborts it. `--shot` saves its last frame as a PPM image, and `--view` puts the camera somewhere other than the spawn point. `--dump-models` prints the placed studio models and quits. Given a `.dem` file instead of a map, it plays the demo on its map, found in the game directory the demo lies in; `--at` starts the map or the demo that many seconds in.
+
+### LAN play
+
+    cargo run --release -- --connect 127.0.0.1:27999
+    cargo run --release -- --connect 127.0.0.1:27999 --check --shot target/lan.ppm
+
+The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client joins CT automatically. Use W/A/S/D to move, Space to jump, Ctrl to duck, Shift to walk, E to use, left click to fire and R to reload. Keys 1–5 select weapon slots. F2 requests an M4A1 and F3 requests an AK-47, subject to the server's team, money and buy-zone rules.
+
+The headless check waits for a spawn, walks forward, pulls the trigger and renders the live scene offscreen. It reports the server's player origin, the greatest displacement it observed, the entity count and the number of local weapon events. It exits with an error if it misses any of those gameplay signals.
+
+LAN play uses full entity snapshots and server-driven weapons. Movement prediction uses local world and brush collision with position corrections from the server. Resource downloads and automatic level changes are pending.
 
 ## Sources
 

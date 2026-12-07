@@ -33,6 +33,13 @@ impl GameFiles {
     /// ignoring ASCII case in every component: the game was made for Windows,
     /// and maps name files with whatever case the mapper typed.
     pub fn find(&self, relative: &str) -> Option<PathBuf> {
+        if relative
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+            || relative.contains(['\\', ':'])
+        {
+            return None;
+        }
         self.dirs
             .iter()
             .find_map(|dir| find_ignoring_case(dir, relative))

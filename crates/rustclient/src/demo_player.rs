@@ -163,34 +163,59 @@ impl DemoPlayer {
         }
 
         Ok(OpenDemo {
-            player: DemoPlayer {
-                frames,
-                next: 0,
-                client,
-                models: Vec::new(),
-                server_time: 0.0,
-                message_time: 0.0,
-                view: None,
-                stopped: false,
-                player_models: HashMap::new(),
-                players: HashMap::new(),
-                tracks: EntityTracks::default(),
-                shown_frames: HashMap::new(),
-                light_styles,
-                placed_at: None,
-                new_temp_entities: Vec::new(),
-                new_sounds: Vec::new(),
-                sound_names: HashMap::new(),
-                temp_entities: TempEntities::default(),
-                beams: Beams::default(),
-                palette: read_palette(None),
-                origins: HashMap::new(),
-                event_scripts: HashMap::new(),
-                events: Vec::new(),
-            },
+            player: Self::new(frames, client, light_styles),
             map: demo.header.map_name,
             game_dir: demo.header.game_dir,
         })
+    }
+
+    /// Creates the shared scene state for a stream of server messages.
+    pub fn live() -> Self {
+        Self::new(Vec::new(), Client::default(), Vec::new())
+    }
+
+    fn new(frames: Vec<Frame>, client: Client, light_styles: Vec<(u8, String)>) -> Self {
+        Self {
+            frames,
+            next: 0,
+            client,
+            models: Vec::new(),
+            server_time: 0.0,
+            message_time: 0.0,
+            view: None,
+            stopped: false,
+            player_models: HashMap::new(),
+            players: HashMap::new(),
+            tracks: EntityTracks::default(),
+            shown_frames: HashMap::new(),
+            light_styles,
+            placed_at: None,
+            new_temp_entities: Vec::new(),
+            new_sounds: Vec::new(),
+            sound_names: HashMap::new(),
+            temp_entities: TempEntities::default(),
+            beams: Beams::default(),
+            palette: read_palette(None),
+            origins: HashMap::new(),
+            event_scripts: HashMap::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Parse an incoming message, placing its effects on the same clock as demo playback.
+    pub fn receive(
+        &mut self,
+        message: &[u8],
+        sequence: i32,
+        seconds: f32,
+    ) -> Result<Vec<Event>, protocol::ProtocolError> {
+        let events = self.client.read_message(message, sequence)?;
+        self.apply_events(&events, seconds);
+        Ok(events)
     }
 
     /// Seconds of playback.
@@ -267,6 +292,31 @@ impl DemoPlayer {
         }
     }
 
+    pub fn studio_model(&self, index: i32) -> Option<usize> {
+        match self.models.get(usize::try_from(index).ok()?)? {
+            NetModel::Studio(model) => Some(*model),
+            _ => None,
+        }
+    }
+
+    pub fn is_local_weapon_event(
+        &self,
+        index: u16,
+        packet: Option<u16>,
+        args: Option<&Fields>,
+    ) -> bool {
+        let Some(script) = self.event_scripts.get(&index) else {
+            return false;
+        };
+        let Some(server) = &self.client.server else {
+            return false;
+        };
+        crate::weapon_events::is_weapon(script)
+            && self
+                .complete_event(packet, args)
+                .is_some_and(|event| event.entity == usize::from(server.player_number) + 1)
+    }
+
     /// Reads the messages due by `seconds` of playback.
     pub fn advance(&mut self, seconds: f32) {
         while !self.stopped
@@ -328,92 +378,90 @@ impl DemoPlayer {
                 continue;
             };
 
+            let seconds = frame.time;
+            let view = ViewSample {
+                time: seconds,
+                origin: Vec3::from_array(info.view_origin),
+                angles: Vec3::from_array(info.view_angles),
+            };
             match self.client.read_message(message, *incoming_sequence) {
-                Ok(events) => {
-                    for event in events {
-                        match event {
-                            Event::Time(time) => {
-                                self.server_time = time;
-                                self.message_time = frame.time;
-                            }
-                            Event::LightStyle { index, pattern } => {
-                                self.light_styles.push((index, pattern));
-                            }
-                            Event::TempEntity(te) => {
-                                self.new_temp_entities.push((self.server_time, te));
-                            }
-                            // Sentences are spoken from lists this client
-                            // does not read; stopping is not kept track of.
-                            Event::Sound(sound)
-                                if sound.flags & (SOUND_SENTENCE | SOUND_STOP) == 0 =>
-                            {
-                                if let Some(name) = self.sound_names.get(&sound.index) {
-                                    self.new_sounds.push(HeardSound {
-                                        name: name.clone(),
-                                        entity: usize::from(sound.entity),
-                                        channel: i32::from(sound.channel),
-                                        origin: Some(Vec3::from_array(sound.origin)),
-                                        volume: sound.volume,
-                                        attenuation: sound.attenuation,
-                                        pitch: i32::from(sound.pitch),
-                                    });
-                                }
-                            }
-                            Event::PlaybackEvent {
-                                index,
-                                packet_index,
-                                args,
-                                delay,
-                            } => {
-                                if let Some(args) = self.complete_event(packet_index, args.as_ref())
-                                {
-                                    self.events.push(QueuedEvent {
-                                        fire_time: self.server_time + delay,
-                                        index,
-                                        args,
-                                    });
-                                }
-                            }
-                            Event::ReliableEvent { index, args, delay } => {
-                                let args = self.complete_event(None, Some(&args));
-                                if let Some(args) = args {
-                                    self.events.push(QueuedEvent {
-                                        fire_time: self.server_time + delay,
-                                        index,
-                                        args,
-                                    });
-                                }
-                            }
-                            Event::PacketEntities => {
-                                let max_velocity = match self.client.move_vars.max_velocity {
-                                    0.0 => DEFAULT_MAX_VELOCITY,
-                                    value => value,
-                                };
-                                let models = &self.models;
-                                self.tracks.update(
-                                    self.client.entities(),
-                                    self.server_time,
-                                    max_velocity,
-                                    |state| matches!(net_model(models, state), NetModel::Brush(_)),
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                Ok(events) => self.apply_events(&events, seconds),
                 Err(error) => {
-                    eprintln!(
-                        "demo: message at {:.2} s: {error}; playback stops",
-                        frame.time
-                    );
+                    eprintln!("demo: message at {seconds:.2} s: {error}; playback stops");
                     self.stopped = true;
                 }
             }
-            self.view = Some(ViewSample {
-                time: frame.time,
-                origin: Vec3::from_array(info.view_origin),
-                angles: Vec3::from_array(info.view_angles),
-            });
+            self.view = Some(view);
+        }
+    }
+
+    fn apply_events(&mut self, events: &[Event], seconds: f32) {
+        for event in events.iter().cloned() {
+            match event {
+                Event::Time(time) => {
+                    self.server_time = time;
+                    self.message_time = seconds;
+                }
+                Event::LightStyle { index, pattern } => {
+                    self.light_styles.push((index, pattern));
+                }
+                Event::TempEntity(te) => {
+                    self.new_temp_entities.push((self.server_time, te));
+                }
+                // Sentences are spoken from lists this client
+                // does not read; stopping is not kept track of.
+                Event::Sound(sound) if sound.flags & (SOUND_SENTENCE | SOUND_STOP) == 0 => {
+                    if let Some(name) = self.sound_names.get(&sound.index) {
+                        self.new_sounds.push(HeardSound {
+                            name: name.clone(),
+                            entity: usize::from(sound.entity),
+                            channel: i32::from(sound.channel),
+                            origin: Some(Vec3::from_array(sound.origin)),
+                            volume: sound.volume,
+                            attenuation: sound.attenuation,
+                            pitch: i32::from(sound.pitch),
+                        });
+                    }
+                }
+                Event::PlaybackEvent {
+                    index,
+                    packet_index,
+                    args,
+                    delay,
+                } => {
+                    if let Some(args) = self.complete_event(packet_index, args.as_ref()) {
+                        self.events.push(QueuedEvent {
+                            fire_time: self.server_time + delay,
+                            index,
+                            args,
+                        });
+                    }
+                }
+                Event::ReliableEvent { index, args, delay } => {
+                    let args = self.complete_event(None, Some(&args));
+                    if let Some(args) = args {
+                        self.events.push(QueuedEvent {
+                            fire_time: self.server_time + delay,
+                            index,
+                            args,
+                        });
+                    }
+                }
+                Event::PacketEntities => {
+                    let max_velocity = match self.client.move_vars.max_velocity {
+                        0.0 => DEFAULT_MAX_VELOCITY,
+                        value => value,
+                    };
+                    let models = &self.models;
+                    self.tracks.update(
+                        self.client.entities(),
+                        self.server_time,
+                        max_velocity,
+                        |state| matches!(net_model(models, state), NetModel::Brush(_)),
+                    );
+                }
+                _ => {}
+            }
         }
     }
 

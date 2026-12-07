@@ -179,6 +179,16 @@ mod tests {
     }
 
     #[test]
+    fn writes_low_bits_and_pads_to_a_byte_boundary() {
+        let mut writer = BitWriter::default();
+        writer.bits(0b101, 3);
+        writer.bits(0b11_10101, 7);
+        writer.align();
+        writer.bits(0x1234, 16);
+        assert_eq!(writer.into_bytes(), [0xad, 3, 0x34, 0x12]);
+    }
+
+    #[test]
     fn reads_numbers_and_strings_off_byte_boundaries() {
         // One bit of padding, then a short -2, then "a%".
         let mut packed: u64 = 1;
@@ -198,5 +208,38 @@ mod tests {
         let mut reader = BitReader::new(&[0b0000_1011]);
 
         assert_eq!(reader.signed_bits(4).unwrap(), -5);
+    }
+}
+
+/// Writes low bits first, leaving any unused bits of the final byte zero.
+#[derive(Default)]
+pub struct BitWriter {
+    data: Vec<u8>,
+    bit: usize,
+}
+
+impl BitWriter {
+    pub fn align(&mut self) {
+        self.bit = self.bit.next_multiple_of(8);
+    }
+
+    pub fn bits(&mut self, mut value: u32, mut count: u32) {
+        assert!(count <= 32);
+        while count != 0 {
+            let offset = self.bit % 8;
+            if offset == 0 {
+                self.data.push(0);
+            }
+            let take = (8 - offset).min(count as usize);
+            let part = value & ((1 << take) - 1);
+            self.data[self.bit / 8] |= (part as u8) << offset;
+            self.bit += take;
+            value >>= take;
+            count -= take as u32;
+        }
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.data
     }
 }

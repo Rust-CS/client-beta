@@ -137,6 +137,7 @@ pub struct Resource {
     pub index: u16,
     pub size: u32,
     pub flags: u8,
+    pub reserved: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -227,6 +228,11 @@ pub enum Event {
     ClientData,
     MoveVars,
     Resources,
+    ResourceRequest(i32),
+    CvarQuery {
+        request: Option<i32>,
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -258,6 +264,7 @@ struct DeltaHeader {
 pub struct Client {
     pub server: Option<ServerInfo>,
     pub resources: Vec<Resource>,
+    pub consistency: Vec<usize>,
     pub move_vars: MoveVars,
     /// The last server time, which time windows in deltas count back from.
     pub time: f32,
@@ -284,6 +291,7 @@ impl Default for Client {
         Client {
             server: None,
             resources: Vec::new(),
+            consistency: Vec::new(),
             move_vars: MoveVars::default(),
             time: 0.0,
             user_info: HashMap::new(),
@@ -538,8 +546,9 @@ impl Client {
                 events.push(Event::MoveVars);
             }
             svc::RESOURCE_REQUEST => {
-                let _server_count = reader.i32()?;
+                let server_count = reader.i32()?;
                 let _start = reader.i32()?;
+                events.push(Event::ResourceRequest(server_count));
             }
             svc::CUSTOMIZATION => {
                 let _player = reader.u8()?;
@@ -559,7 +568,11 @@ impl Client {
             svc::SOUND_FADE => {
                 let _fade = reader.bytes(4)?;
             }
-            svc::FILE_TRANSFER_FAILED | svc::RESOURCE_LOCATION | svc::SEND_CVAR_VALUE => {
+            svc::SEND_CVAR_VALUE => events.push(Event::CvarQuery {
+                request: None,
+                name: reader.string()?,
+            }),
+            svc::FILE_TRANSFER_FAILED | svc::RESOURCE_LOCATION => {
                 let _text = reader.string()?;
             }
             svc::HLTV => match reader.u8()? {
@@ -595,8 +608,11 @@ impl Client {
                 let _scale = reader.f32()?;
             }
             svc::SEND_CVAR_VALUE_2 => {
-                let _request = reader.i32()?;
-                let _name = reader.string()?;
+                let request = Some(reader.i32()?);
+                events.push(Event::CvarQuery {
+                    request,
+                    name: reader.string()?,
+                });
             }
             svc::EXEC => {
                 if reader.u8()? != 0 {
@@ -624,7 +640,7 @@ impl Client {
         Ok(())
     }
 
-    fn table(&self, name: &'static str) -> Result<&DeltaTable, ProtocolError> {
+    pub fn table(&self, name: &'static str) -> Result<&DeltaTable, ProtocolError> {
         self.tables
             .get(name)
             .ok_or(ProtocolError::MissingTable(name))
@@ -745,26 +761,39 @@ impl Client {
             if flags & RES_CUSTOM != 0 {
                 let _md5 = reader.bytes(16)?;
             }
-            if reader.bit()? {
-                let _reserved = reader.bytes(32)?;
-            }
+            let reserved = if reader.bit()? {
+                let mut bytes = [0; 32];
+                for byte in &mut bytes {
+                    *byte = reader.u8()?;
+                }
+                Some(bytes)
+            } else {
+                None
+            };
             resources.push(Resource {
                 kind,
                 name,
                 index,
                 size,
                 flags,
+                reserved,
             });
         }
 
         // The files whose consistency the server will check.
+        self.consistency.clear();
         if reader.bit()? {
+            let mut index = 0;
             while reader.bit()? {
-                if reader.bit()? {
-                    let _delta = reader.bits(5)?;
+                index = if reader.bit()? {
+                    index + reader.bits(5)? as usize
                 } else {
-                    let _index = reader.bits(CONSISTENCY_INDEX_BITS)?;
+                    reader.bits(CONSISTENCY_INDEX_BITS)? as usize
+                };
+                if index >= resources.len() {
+                    return Err(ProtocolError::Bad("consistency resource index"));
                 }
+                self.consistency.push(index);
             }
         }
 

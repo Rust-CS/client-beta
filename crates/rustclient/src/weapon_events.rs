@@ -132,6 +132,10 @@ impl Weapon {
 }
 
 /// The weapon an event script such as `events/ak47.sc` fires.
+pub fn is_weapon(script: &str) -> bool {
+    weapon(script).is_some()
+}
+
 fn weapon(script: &str) -> Option<Weapon> {
     use Bullet::*;
     use ShellModel::{Pistol, Rifle, Shotgun};

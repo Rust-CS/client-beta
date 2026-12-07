@@ -3,7 +3,8 @@
 //! descriptions themselves arrive delta-compressed by a fixed description.
 
 use crate::ProtocolError;
-use crate::bits::BitReader;
+use crate::bits::{BitReader, BitWriter};
+use crate::state::Fields;
 
 pub mod kind {
     pub const BYTE: u32 = 1 << 0;
@@ -88,6 +89,41 @@ impl DeltaTable {
             target.set(&field.name, value);
         }
 
+        Ok(())
+    }
+
+    /// Writes changed fields, treating absent values as zero or empty.
+    pub fn write(
+        &self,
+        writer: &mut BitWriter,
+        from: &Fields,
+        to: &Fields,
+    ) -> Result<(), ProtocolError> {
+        let mut mask = [0u8; 7];
+        for (index, field) in self.fields.iter().enumerate() {
+            if from.0.get(&field.name) != to.0.get(&field.name) {
+                let byte = mask
+                    .get_mut(index / 8)
+                    .ok_or(ProtocolError::Bad("delta mask width"))?;
+                *byte |= 1 << (index % 8);
+            }
+        }
+        let count = mask
+            .iter()
+            .rposition(|&byte| byte != 0)
+            .map_or(0, |i| i + 1);
+        writer.bits(count as u32, 3);
+        for &byte in &mask[..count] {
+            writer.bits(u32::from(byte), 8);
+        }
+        for (index, field) in self.fields.iter().enumerate() {
+            if mask
+                .get(index / 8)
+                .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+            {
+                write_field(writer, field, to.0.get(&field.name))?;
+            }
+        }
         Ok(())
     }
 
@@ -181,6 +217,53 @@ fn read_field(
     };
 
     Ok(value)
+}
+
+fn write_field(
+    writer: &mut BitWriter,
+    field: &Field,
+    value: Option<&Value>,
+) -> Result<(), ProtocolError> {
+    let kind = field.kind & !kind::SIGNED;
+    if kind == kind::STRING {
+        if let Some(Value::String(text)) = value {
+            for byte in text.bytes().take_while(|&byte| byte != 0) {
+                writer.bits(u32::from(byte), 8);
+            }
+        }
+        writer.bits(0, 8);
+        return Ok(());
+    }
+    if !(1..=32).contains(&field.bits) {
+        return Err(ProtocolError::BadDelta(field.name.clone()));
+    }
+    let number = match value {
+        Some(Value::Integer(value)) => *value as f64,
+        Some(Value::Float(value)) => f64::from(*value),
+        _ => 0.0,
+    };
+    if kind == kind::ANGLE {
+        let steps = (1u64 << field.bits) as f64;
+        let angle = (number % 360.0 * steps / 360.0) as i64;
+        writer.bits(angle as u32, field.bits);
+    } else if matches!(kind, kind::BYTE | kind::SHORT | kind::INTEGER | kind::FLOAT) {
+        let scaled = (number * f64::from(field.pre_multiply)) as i64;
+        let signed = field.kind & kind::SIGNED != 0;
+        let width = field.bits - u32::from(signed);
+        let max = (1u64 << width) - 1;
+        if signed {
+            writer.bits(u32::from(scaled < 0), 1);
+        }
+        let magnitude = if signed {
+            scaled.unsigned_abs()
+        } else {
+            scaled.max(0) as u64
+        };
+        writer.bits(magnitude.min(max) as u32, width);
+    } else {
+        return Err(ProtocolError::BadDelta(field.name.clone()));
+    }
+    Ok(())
 }
 
 /// One field description as the meta description decodes it.
@@ -301,6 +384,42 @@ mod tests {
 
         assert_eq!(pair.a, None);
         assert_eq!(pair.b, Some(Value::Float(12.5)));
+    }
+
+    #[test]
+    fn writes_sparse_delta_and_reads_it_back() {
+        let field = |name: &str, kind, bits, pre_multiply| Field {
+            name: name.into(),
+            kind,
+            bits,
+            pre_multiply,
+            post_multiply: 1.0,
+        };
+        let mut fields = vec![field("unchanged", kind::INTEGER, 32, 1.0); 8];
+        fields.extend([
+            field("move", kind::FLOAT | kind::SIGNED, 12, 8.0),
+            field("buttons", kind::SHORT, 16, 1.0),
+            field("yaw", kind::ANGLE, 16, 1.0),
+            field("name", kind::STRING, 1, 1.0),
+        ]);
+        let table = DeltaTable { fields };
+        let mut before = Fields::default();
+        before.set("unchanged", Value::Integer(0xf123_4567));
+        let mut after = before.clone();
+        after.set("move", Value::Float(-12.375));
+        after.set("buttons", Value::Integer(0x8201));
+        after.set("yaw", Value::Float(-90.0));
+        after.set("name", Value::String("RustPlayer".into()));
+
+        let mut writer = BitWriter::default();
+        writer.bits(5, 3);
+        table.write(&mut writer, &before, &after).unwrap();
+        let bytes = writer.into_bytes();
+        let mut reader = BitReader::new(&bytes);
+        assert_eq!(reader.bits(3).unwrap(), 5);
+        table.read(&mut reader, &mut before, 0.0).unwrap();
+        after.set("yaw", Value::Float(270.0));
+        assert_eq!(before, after);
     }
 
     #[test]

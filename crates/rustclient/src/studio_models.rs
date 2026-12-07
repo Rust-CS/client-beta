@@ -282,7 +282,7 @@ impl Loader<'_> {
             return *index;
         }
 
-        let index = match self.read(&key) {
+        let index = match read_model(self.files, &key) {
             Ok(model) => {
                 self.models.push(model);
                 Some(self.models.len() - 1)
@@ -295,28 +295,31 @@ impl Loader<'_> {
         self.loaded.insert(key, index);
         index
     }
+}
 
-    fn read(&self, path: &str) -> Result<StudioModel, Box<dyn std::error::Error>> {
-        let read = |path: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-            let found = self.files.find(path).ok_or("file not found")?;
-            Ok(std::fs::read(found)?)
-        };
-        let stem = path.strip_suffix(".mdl").unwrap_or(path);
+pub fn read_model(
+    files: &GameFiles,
+    path: &str,
+) -> Result<StudioModel, Box<dyn std::error::Error>> {
+    let read = |path: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let found = files.find(path).ok_or("file not found")?;
+        Ok(std::fs::read(found)?)
+    };
+    let stem = path.strip_suffix(".mdl").unwrap_or(path);
 
-        let data = read(path)?;
-        let companions = studio::companions(&data)?;
-        let textures = if companions.texture_file {
-            Some(read(&format!("{stem}t.mdl"))?)
-        } else {
-            None
-        };
-        let groups = (1..=companions.sequence_groups)
-            .map(|group| read(&format!("{stem}{group:02}.mdl")))
-            .collect::<Result<Vec<_>, _>>()?;
-        let group_slices: Vec<&[u8]> = groups.iter().map(Vec::as_slice).collect();
+    let data = read(path)?;
+    let companions = studio::companions(&data)?;
+    let textures = if companions.texture_file {
+        Some(read(&format!("{stem}t.mdl"))?)
+    } else {
+        None
+    };
+    let groups = (1..=companions.sequence_groups)
+        .map(|group| read(&format!("{stem}{group:02}.mdl")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let group_slices: Vec<&[u8]> = groups.iter().map(Vec::as_slice).collect();
 
-        Ok(studio::parse(&data, textures.as_deref(), &group_slices)?)
-    }
+    Ok(studio::parse(&data, textures.as_deref(), &group_slices)?)
 }
 
 fn spawn_one(

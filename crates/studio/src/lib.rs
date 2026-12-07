@@ -253,6 +253,45 @@ pub struct StudioModel {
 }
 
 impl StudioModel {
+    /// Bounds used by the GoldSrc file consistency check. It measures
+    /// untransformed vertices and includes the centered range of local
+    /// bone translations for each sequence.
+    pub fn consistency_bounds(&self) -> [[f32; 3]; 2] {
+        let mut bounds = None;
+        for point in self
+            .body_parts
+            .iter()
+            .flat_map(|part| &part.models)
+            .flat_map(|model| &model.vertices)
+        {
+            include_point(&mut bounds, *point);
+        }
+        for sequence in &self.sequences {
+            let Some(track) = sequence.blends.first() else {
+                continue;
+            };
+            let mut motion = None;
+            for bone in &self.bones {
+                for frame in 0..sequence.frame_count {
+                    // The consistency calculation samples the first bone's
+                    // track with each bone's default translation and scale.
+                    let point = std::array::from_fn(|axis| {
+                        let offset =
+                            f64::from(track.raw(0, axis, frame)) * f64::from(bone.scale[axis]);
+                        (f64::from(bone.value[axis]) + offset) as f32
+                    });
+                    include_point(&mut motion, point);
+                }
+            }
+            if let Some([low, high]) = motion {
+                let extent: [f32; 3] = std::array::from_fn(|axis| (high[axis] - low[axis]) * 0.5);
+                include_point(&mut bounds, extent.map(|value| -value));
+                include_point(&mut bounds, extent);
+            }
+        }
+        bounds.unwrap_or_default()
+    }
+
     /// The texture a mesh shows in `skin`; out-of-range skins fall back to
     /// the first family, as the engine does.
     pub fn texture(&self, skin: i32, skin_ref: usize) -> Option<&Texture> {
@@ -270,6 +309,14 @@ impl StudioModel {
             .iter()
             .map(|part| part.models.len().max(1))
             .product()
+    }
+}
+
+fn include_point(bounds: &mut Option<[[f32; 3]; 2]>, point: [f32; 3]) {
+    let [low, high] = bounds.get_or_insert([point, point]);
+    for (axis, value) in point.into_iter().enumerate() {
+        low[axis] = low[axis].min(value);
+        high[axis] = high[axis].max(value);
     }
 }
 

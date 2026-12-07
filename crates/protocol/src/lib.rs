@@ -4,8 +4,10 @@
 pub mod bits;
 pub mod client;
 pub mod delta;
+pub mod netchan;
 pub mod state;
 pub mod temp_entity;
+pub mod wire;
 
 use std::fmt;
 

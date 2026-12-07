@@ -295,6 +295,11 @@ impl<'a> Bsp<'a> {
         &self.data[lump.offset..lump.offset + lump.length]
     }
 
+    /// The map data covered by the multiplayer checksum, in header order.
+    pub fn checksum_lumps(&self) -> impl Iterator<Item = &'a [u8]> + '_ {
+        LUMP_KINDS[1..].iter().map(|&kind| self.lump(kind))
+    }
+
     /// The entity lump is NUL-terminated text.
     pub fn entities_text(&self) -> String {
         let bytes = self.lump(LumpKind::Entities);

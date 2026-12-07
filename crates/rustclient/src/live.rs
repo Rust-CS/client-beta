@@ -1,0 +1,702 @@
+//! A LAN session, from the connectionless challenge to regular player commands.
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::io::ErrorKind;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use bsp::Bsp;
+use glam::Vec3;
+use protocol::bits::BitWriter;
+use protocol::client::{Client, Event, ResourceKind};
+use protocol::delta::{DeltaTarget, Value};
+use protocol::netchan::Channel;
+use protocol::state::Fields;
+use protocol::wire::{Munge, crc32, move_checksum};
+
+use crate::demo_player::DemoPlayer;
+use crate::game_files::GameFiles;
+
+const CONNECTIONLESS: [u8; 4] = [255; 4];
+const USERINFO: &str = r"\name\RustPlayer\model\gsg9\topcolor\0\bottomcolor\0\rate\25000\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
+const TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Default, Clone, Copy)]
+pub struct Input {
+    pub angles: Vec3,
+    pub forward: f32,
+    pub side: f32,
+    pub buttons: u16,
+}
+
+pub mod button {
+    pub const ATTACK: u16 = 1;
+    pub const JUMP: u16 = 2;
+    pub const DUCK: u16 = 4;
+    pub const FORWARD: u16 = 8;
+    pub const BACK: u16 = 16;
+    pub const USE: u16 = 32;
+    pub const LEFT: u16 = 512;
+    pub const RIGHT: u16 = 1024;
+    pub const RELOAD: u16 = 8192;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Challenge,
+    Connect,
+    ServerInfo,
+    Resources,
+    Spawn,
+    Joined,
+}
+
+struct WeaponSlot {
+    name: String,
+    slot: u8,
+    position: u8,
+}
+
+pub struct Live {
+    socket: UdpSocket,
+    channel: Channel,
+    stage: Stage,
+    handshake: Vec<u8>,
+    received_at: Instant,
+    sent_at: Option<Instant>,
+    files: GameFiles,
+    map: Option<PathBuf>,
+    spawn_count: Option<i32>,
+    join_at: Option<Instant>,
+    backup: Vec<Fields>,
+    weapons: BTreeMap<u8, WeaponSlot>,
+    pub angle: Option<Vec3>,
+    pub data_serial: u64,
+    pub shots: usize,
+    pub weapon_anim: (u8, u8, f32),
+}
+
+impl Live {
+    pub fn connect(address: SocketAddr, files: GameFiles) -> Result<Self, Box<dyn Error>> {
+        let bind = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind)?;
+        socket.connect(address)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            channel: Channel::default(),
+            stage: Stage::Challenge,
+            handshake: b"getchallenge steam\n".to_vec(),
+            received_at: Instant::now(),
+            sent_at: None,
+            files,
+            map: None,
+            spawn_count: None,
+            join_at: None,
+            backup: Vec::new(),
+            weapons: BTreeMap::new(),
+            angle: None,
+            data_serial: 0,
+            shots: 0,
+            weapon_anim: (0, 0, 0.0),
+        })
+    }
+
+    pub fn map(&self) -> Option<&Path> {
+        self.map.as_deref().filter(|_| self.stage == Stage::Joined)
+    }
+
+    pub fn command(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
+        let mut message = vec![3];
+        message.extend_from_slice(text.as_bytes());
+        message.push(0);
+        self.channel.queue(&message)?;
+        Ok(())
+    }
+
+    /// Resolve the HUD slot to an owned weapon's server command.
+    pub fn select_slot(&mut self, slot: u8, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
+        let owned = player
+            .client()
+            .client_data()
+            .map_or(0, |data| data.i32("weapons") as u32);
+        let current = player
+            .client()
+            .client_data()
+            .map_or(0, |data| data.i32("m_iId") as u8);
+        let order = |(&id, weapon): (&u8, &WeaponSlot)| (weapon.position, id);
+        let active = self
+            .weapons
+            .get(&current)
+            .filter(|weapon| weapon.slot == slot)
+            .map(|weapon| (weapon.position, current));
+        let available = || {
+            self.weapons
+                .iter()
+                .filter(|&(id, weapon)| weapon.slot == slot && owned & (1 << id) != 0)
+        };
+        let weapon = available()
+            .filter(|&entry| active.is_none_or(|active| order(entry) > active))
+            .min_by_key(|&entry| order(entry))
+            .or_else(|| available().min_by_key(|&entry| order(entry)));
+        let command = weapon.map_or_else(
+            || format!("slot{}", slot + 1),
+            |(_, weapon)| weapon.name.clone(),
+        );
+        self.command(&command)
+    }
+
+    fn weapon_list(&mut self, data: &[u8]) {
+        let Some(end) = data.iter().position(|&byte| byte == 0) else {
+            return;
+        };
+        let [_, _, _, _, slot, position, id, _] = data[end + 1..] else {
+            return;
+        };
+        let name = &data[..end];
+        if id < 32
+            && name.starts_with(b"weapon_")
+            && name
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        {
+            self.weapons.insert(
+                id,
+                WeaponSlot {
+                    name: String::from_utf8_lossy(name).into_owned(),
+                    slot,
+                    position,
+                },
+            );
+        }
+    }
+
+    /// Drain incoming packets, then send a command or an acknowledgement
+    /// when the command-rate interval expires.
+    pub fn poll(
+        &mut self,
+        player: &mut DemoPlayer,
+        seconds: f32,
+        mut input: Input,
+    ) -> Result<Option<f32>, Box<dyn Error>> {
+        let now = Instant::now();
+        let mut packet = [0u8; 8192];
+        for _ in 0..128 {
+            match self.socket.recv(&mut packet) {
+                Ok(length) => {
+                    let packet = &mut packet[..length];
+                    if let Some(reply) = packet.strip_prefix(&CONNECTIONLESS) {
+                        self.connectionless(reply)?;
+                        self.received_at = now;
+                    } else if self.stage != Stage::Challenge
+                        && self.stage != Stage::Connect
+                        && let Some(received) = self.channel.receive(packet)?
+                    {
+                        self.received_at = now;
+                        self.message(player, &received.message, received.sequence, seconds)?;
+                        if let Some(message) = received.assembled {
+                            self.message(player, &message, received.sequence, seconds)?;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                Err(error)
+                    if error.kind() == ErrorKind::ConnectionRefused
+                        && matches!(self.stage, Stage::Challenge | Stage::Connect) =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if now.duration_since(self.received_at) > TIMEOUT {
+            return Err("LAN server timed out".into());
+        }
+
+        if self.join_at.is_some_and(|at| now >= at) {
+            self.join_at = None;
+            self.command("jointeam 2")?;
+            self.command("joinclass 1")?;
+            println!("LAN requested CT and class 1");
+        }
+
+        let elapsed = self
+            .sent_at
+            .map_or(Duration::MAX, |at| now.duration_since(at));
+        if matches!(self.stage, Stage::Challenge | Stage::Connect) {
+            if elapsed >= Duration::from_secs(1) {
+                let mut packet = CONNECTIONLESS.to_vec();
+                packet.extend(&self.handshake);
+                self.socket.send(&packet)?;
+                self.sent_at = Some(now);
+            }
+            return Ok(None);
+        }
+        if elapsed < COMMAND_INTERVAL {
+            return Ok(None);
+        }
+        let msec = elapsed.as_millis().clamp(1, 255) as u8;
+        let mut movement = Vec::new();
+        if self.stage == Stage::Joined {
+            if let Some(angle) = self.angle {
+                input.angles = angle;
+            }
+            movement = self.movement(player, input, msec)?;
+        }
+        self.socket.send(&self.channel.encode(&movement))?;
+        self.sent_at = Some(now);
+        Ok((!movement.is_empty()).then_some(f32::from(msec) / 1000.0))
+    }
+
+    fn connectionless(&mut self, reply: &[u8]) -> Result<(), Box<dyn Error>> {
+        let text = String::from_utf8_lossy(reply);
+        match (reply.first(), self.stage) {
+            (Some(b'A'), Stage::Challenge) => {
+                let challenge: u32 = text
+                    .split_whitespace()
+                    .nth(1)
+                    .ok_or("missing challenge")?
+                    .parse()?;
+                println!("LAN challenge received");
+                self.handshake = format!(
+                    "connect 48 {challenge} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"{USERINFO}\"\n"
+                ).into_bytes();
+                self.handshake.extend([0; 16]);
+                self.stage = Stage::Connect;
+                self.sent_at = None;
+            }
+            (Some(b'B'), Stage::Connect) => {
+                println!("LAN connection accepted");
+                self.stage = Stage::ServerInfo;
+                self.sent_at = None;
+                self.command("new")?;
+            }
+            (Some(b'9' | b'l'), Stage::Challenge | Stage::Connect) => {
+                return Err(format!(
+                    "LAN connection rejected: {}",
+                    text[1..].trim_matches(char::from(0)).trim()
+                )
+                .into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn message(
+        &mut self,
+        player: &mut DemoPlayer,
+        message: &[u8],
+        sequence: i32,
+        seconds: f32,
+    ) -> Result<(), Box<dyn Error>> {
+        for event in player.receive(message, sequence, seconds)? {
+            match event {
+                Event::ServerInfo if self.stage == Stage::ServerInfo => {
+                    let server = player
+                        .client()
+                        .server
+                        .as_ref()
+                        .ok_or("missing server info")?;
+                    let map = server.map.strip_prefix("maps/").unwrap_or(&server.map);
+                    let name = map.strip_suffix(".bsp").unwrap_or(map);
+                    if name.is_empty()
+                        || !name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-%".contains(&byte))
+                    {
+                        return Err(format!("invalid LAN map name {name:?}").into());
+                    }
+                    self.map = Some(
+                        self.files
+                            .find(&format!("maps/{name}.bsp"))
+                            .ok_or_else(|| format!("LAN map {name} is missing locally"))?,
+                    );
+                    self.spawn_count = Some(server.server_count);
+                    self.command("sendres")?;
+                    self.stage = Stage::Resources;
+                    println!("LAN server info received on {name}");
+                }
+                Event::ServerInfo => return Err("LAN map changed; reconnect to load it".into()),
+                Event::ResourceRequest(count) if self.stage == Stage::Resources => {
+                    self.spawn_count = Some(count)
+                }
+                Event::Resources if self.stage == Stage::Resources => {
+                    self.spawn(player)?;
+                }
+                Event::SignOn(number) if self.stage == Stage::Spawn => {
+                    self.command("sendents")?;
+                    self.stage = Stage::Joined;
+                    self.join_at = Some(Instant::now() + Duration::from_millis(350));
+                    println!("LAN sign-on {number} received, sent sendents");
+                }
+                Event::StuffText(text) => {
+                    for line in text.lines() {
+                        if let Some(command) = line.strip_prefix("cmd ") {
+                            self.command(command)?;
+                        } else {
+                            println!("LAN stufftext: {line}");
+                        }
+                    }
+                }
+                Event::CvarQuery { request, name } => self.cvar(request, &name)?,
+                Event::Disconnect(reason) => {
+                    return Err(format!("LAN disconnected: {reason}").into());
+                }
+                Event::Print(text) | Event::CenterPrint(text) => {
+                    println!("LAN server: {}", text.trim())
+                }
+                Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
+                Event::UserMessage { name, data } if name == "WeaponList" => {
+                    self.weapon_list(&data)
+                }
+                Event::ClientData => self.data_serial += 1,
+                Event::WeaponAnim { sequence, body } => {
+                    self.weapon_anim = (sequence, body, player.client().time)
+                }
+                Event::PlaybackEvent {
+                    index,
+                    packet_index,
+                    args,
+                    ..
+                } if player.is_local_weapon_event(index, packet_index, args.as_ref()) => {
+                    self.shots += 1;
+                }
+                Event::ReliableEvent { index, args, .. }
+                    if player.is_local_weapon_event(index, None, Some(&args)) =>
+                {
+                    self.shots += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
+        let map = self
+            .map
+            .as_ref()
+            .ok_or("resource list before server info")?;
+        let bytes = std::fs::read(map)?;
+        let map = Bsp::parse(&bytes)?;
+        let count = self.spawn_count.ok_or("missing spawn count")?;
+        let server = player
+            .client()
+            .server
+            .as_ref()
+            .ok_or("missing server info")?;
+        let map_crc = crc32(map.checksum_lumps());
+        let mut crc = server.map_checksum.to_le_bytes();
+        Munge::ServerInfo.decode(&mut crc, u32::from(!server.player_number));
+        let advertised = u32::from_le_bytes(crc);
+        // GoldSrc and ReHLDS keep the BSP accumulator before CRC finalization.
+        // Accept servers advertising the finalized CRC as well.
+        if advertised != !map_crc && advertised != map_crc && advertised != 0 {
+            return Err("local BSP checksum differs from the server map".into());
+        }
+        Munge::Channel.encode(&mut crc, (!count as u32) & 255);
+        self.channel.queue(&[5, 0, 0])?;
+        if !player.client().consistency.is_empty() {
+            let response = consistency_response(player.client(), &self.files, count)?;
+            self.channel.queue(&response)?;
+            println!(
+                "LAN sent consistency data for {} resources",
+                player.client().consistency.len()
+            );
+        }
+        self.command(&format!("spawn {count} {}", i32::from_le_bytes(crc)))?;
+        self.stage = Stage::Spawn;
+        println!(
+            "LAN received {} resources, sent spawn {count}",
+            player.client().resources.len()
+        );
+        Ok(())
+    }
+
+    fn cvar(&mut self, request: Option<i32>, name: &str) -> Result<(), Box<dyn Error>> {
+        let mut message = vec![if request.is_some() { 11 } else { 10 }];
+        if let Some(request) = request {
+            message.extend(request.to_le_bytes());
+            message.extend(name.as_bytes());
+            message.push(0);
+        }
+        let fields = USERINFO.split('\\').skip(1).collect::<Vec<_>>();
+        let value = fields
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find(|pair| pair[0].eq_ignore_ascii_case(name))
+            .map_or("Bad CVAR request", |pair| pair[1]);
+        message.extend(value.as_bytes());
+        message.push(0);
+        self.channel.queue(&message)?;
+        Ok(())
+    }
+
+    fn movement(
+        &mut self,
+        player: &DemoPlayer,
+        input: Input,
+        msec: u8,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let table = player.client().table("usercmd_t")?;
+        let mut current = Fields::default();
+        current.set("msec", Value::Integer(i64::from(msec)));
+        current.set("buttons", Value::Integer(i64::from(input.buttons)));
+        current.set("forwardmove", Value::Float(input.forward));
+        current.set("sidemove", Value::Float(input.side));
+        current.set("viewangles[0]", Value::Float(input.angles.x));
+        current.set("viewangles[1]", Value::Float(input.angles.y));
+
+        let mut writer = BitWriter::default();
+        writer.bits(0, 8);
+        writer.bits(self.backup.len() as u32, 8);
+        writer.bits(1, 8);
+        let zero = Fields::default();
+        let mut from = &zero;
+        for to in self.backup.iter().chain(std::iter::once(&current)) {
+            table.write(&mut writer, from, to)?;
+            writer.align();
+            from = to;
+        }
+        if self.backup.len() == 2 {
+            self.backup.remove(0);
+        }
+        self.backup.push(current);
+
+        let mut payload = writer.into_bytes();
+        let sequence = self.channel.outgoing_sequence();
+        let checksum = move_checksum(&payload, sequence);
+        Munge::Move.encode(&mut payload, sequence);
+        let mut message = vec![2, u8::try_from(payload.len())?, checksum];
+        message.extend(payload);
+        Ok(message)
+    }
+}
+
+/// Reply using the installed game files and local model geometry.
+fn consistency_response(
+    client: &Client,
+    files: &GameFiles,
+    count: i32,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut writer = BitWriter::default();
+    for &index in &client.consistency {
+        let resource = &client.resources[index];
+        let name = resource.name.replace('\\', "/").to_ascii_lowercase();
+        if name
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains(':'))
+        {
+            return Err(format!("invalid consistency resource path {name:?}").into());
+        }
+        let path = if resource.kind == ResourceKind::Sound {
+            format!("sound/{name}")
+        } else {
+            name
+        };
+        writer.bits(1, 1);
+        writer.bits(index as u32, 12);
+        if let Some(mut rule) = resource.reserved {
+            Munge::Move.decode(&mut rule, count as u32);
+            let bounds = match rule[0] {
+                3 if files.find(&path).is_none() => [[-1.0; 3]; 2],
+                1..=3 => crate::studio_models::read_model(files, &path)
+                    .map_err(|error| format!("consistency model {path}: {error}"))?
+                    .consistency_bounds(),
+                kind => return Err(format!("unknown consistency rule {kind} for {path}").into()),
+            };
+            for axis in bounds.into_iter().flatten() {
+                writer.bits(axis.to_bits(), 32);
+            }
+        } else {
+            let path = files
+                .find(&path)
+                .ok_or_else(|| format!("consistency file {path} is missing locally"))?;
+            let digest = md5::compute(std::fs::read(path)?);
+            for &byte in &digest.0[..4] {
+                writer.bits(u32::from(byte), 8);
+            }
+        }
+    }
+    writer.bits(0, 1);
+    let mut payload = writer.into_bytes();
+    Munge::Move.encode(&mut payload, count as u32);
+    let mut message = vec![7];
+    message.extend(u16::try_from(payload.len())?.to_le_bytes());
+    message.extend(payload);
+    Ok(message)
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if !matches!(self.stage, Stage::Challenge | Stage::Connect) {
+            let _ = self.socket.send(&self.channel.encode(b"\x03drop\0"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol::bits::BitReader;
+    use protocol::delta::kind;
+
+    const SERVER_INFO: u8 = 11;
+    const DELTA_DESCRIPTION: u8 = 14;
+    const SIGNON_NUM: u8 = 25;
+    const RESOURCE_LIST: u8 = 43;
+    const RESOURCE_REQUEST: u8 = 45;
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn signs_on_and_sends_a_checked_move_over_udp() -> Result<(), Box<dyn Error>> {
+        let fixture =
+            Fixture(std::env::temp_dir().join(format!("rustclient-lan-{}", std::process::id())));
+        std::fs::create_dir_all(fixture.0.join("maps"))?;
+        let mut map = 30u32.to_le_bytes().to_vec();
+        map.resize(124, 0);
+        std::fs::write(fixture.0.join("maps/test.bsp"), &map)?;
+
+        let server = UdpSocket::bind("127.0.0.1:0")?;
+        server.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let mut live = Live::connect(server.local_addr()?, GameFiles::for_game_dir(&fixture.0))?;
+        let mut player = DemoPlayer::live();
+        let input = Input {
+            angles: Vec3::new(-45.0, 90.0, 0.0),
+            forward: 400.0,
+            buttons: button::ATTACK,
+            side: 0.0,
+        };
+        let mut buf = [0; 2048];
+        let mut server_channel = Channel::default();
+
+        live.poll(&mut player, 0.0, input)?;
+        let (size, address) = server.recv_from(&mut buf)?;
+        assert_eq!(&buf[..size], b"\xff\xff\xff\xffgetchallenge steam\n");
+        server.connect(address)?;
+        server.send(b"\xff\xff\xff\xffA00000000 123 3 0 0\n")?;
+        live.poll(&mut player, 0.0, input)?;
+        let size = server.recv(&mut buf)?;
+        assert!(buf[..size].starts_with(b"\xff\xff\xff\xffconnect 48 123 "));
+        assert_eq!(
+            buf[..size].split(|&byte| byte == b'\n').nth(1).unwrap(),
+            [0; 16]
+        );
+
+        server.send(b"\xff\xff\xff\xffB 1\0")?;
+        let mut exchange = |live: &mut Live,
+                            player: &mut DemoPlayer,
+                            server_channel: &mut Channel|
+         -> Result<_, Box<dyn Error>> {
+            live.sent_at = None;
+            live.poll(player, 0.1, input)?;
+            let size = server.recv(&mut buf)?;
+            Ok(server_channel.receive(&mut buf[..size])?.unwrap())
+        };
+        assert!(
+            exchange(&mut live, &mut player, &mut server_channel)?
+                .message
+                .starts_with(b"\x03new\0")
+        );
+
+        let mut info = vec![SERVER_INFO];
+        info.extend(48i32.to_le_bytes());
+        info.extend(4i32.to_le_bytes());
+        let mut checksum = [255; 4];
+        Munge::ServerInfo.encode(&mut checksum, 255);
+        info.extend(checksum);
+        info.extend([0; 16]);
+        info.extend([4, 0, 1]);
+        info.extend(b"cstrike\0Test server\0maps/test.bsp\0\0\0");
+        server.send(&make_server_packet(&mut server_channel, &info)?)?;
+        assert!(
+            exchange(&mut live, &mut player, &mut server_channel)?
+                .message
+                .starts_with(b"\x03sendres\0")
+        );
+
+        let mut resources = vec![RESOURCE_REQUEST];
+        resources.extend(4i32.to_le_bytes());
+        resources.extend(0i32.to_le_bytes());
+        resources.extend([RESOURCE_LIST, 0, 0]);
+        server.send(&make_server_packet(&mut server_channel, &resources)?)?;
+        let spawn = exchange(&mut live, &mut player, &mut server_channel)?.message;
+        let mut crc = [255; 4];
+        Munge::Channel.encode(&mut crc, 251);
+        let expected = format!("\x05\0\0\x03spawn 4 {}\0", i32::from_le_bytes(crc));
+        assert!(spawn.starts_with(expected.as_bytes()));
+
+        let mut signon = vec![DELTA_DESCRIPTION];
+        let mut description = BitWriter::default();
+        for byte in b"usercmd_t\0" {
+            description.bits(u32::from(*byte), 8);
+        }
+        let fields = [
+            ("msec", kind::BYTE, 8),
+            ("forwardmove", kind::FLOAT | kind::SIGNED, 12),
+            ("buttons", kind::SHORT, 16),
+            ("viewangles[0]", kind::ANGLE, 16),
+            ("viewangles[1]", kind::ANGLE, 16),
+        ];
+        description.bits(fields.len() as u32, 16);
+        for (name, kind, bits) in fields {
+            description.bits(1, 3);
+            description.bits(0b0111_0011, 8);
+            description.bits(kind, 32);
+            for byte in name.bytes().chain([0]) {
+                description.bits(u32::from(byte), 8);
+            }
+            description.bits(bits, 8);
+            description.bits(4000, 32);
+            description.bits(4000, 32);
+        }
+        signon.extend(description.into_bytes());
+        signon.extend([SIGNON_NUM, 1]);
+        server.send(&make_server_packet(&mut server_channel, &signon)?)?;
+        let received = exchange(&mut live, &mut player, &mut server_channel)?;
+        let prefix = b"\x03sendents\0";
+        assert!(received.message.starts_with(prefix));
+        assert_eq!(live.map().unwrap(), fixture.0.join("maps/test.bsp"));
+        let movement = &received.message[prefix.len()..];
+        assert_eq!(movement[0], 2);
+        let mut plain = movement[3..3 + usize::from(movement[1])].to_vec();
+        Munge::Move.decode(&mut plain, received.sequence as u32);
+        assert_eq!(move_checksum(&plain, received.sequence as u32), movement[2]);
+
+        let mut reader = BitReader::new(&plain);
+        assert_eq!(reader.bytes(3)?, [0, 0, 1]);
+        let mut fields = Fields::default();
+        player
+            .client()
+            .table("usercmd_t")?
+            .read(&mut reader, &mut fields, 0.0)?;
+        assert_eq!(fields.f32("forwardmove"), 400.0);
+        assert_eq!(fields.i32("buttons"), i32::from(button::ATTACK));
+        assert_eq!(fields.vec3("viewangles"), [315.0, 90.0, 0.0]);
+        Ok(())
+    }
+
+    fn make_server_packet(
+        channel: &mut Channel,
+        message: &[u8],
+    ) -> Result<Vec<u8>, protocol::ProtocolError> {
+        channel.queue(message)?;
+        Ok(channel.encode(&[]))
+    }
+}
