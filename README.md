@@ -37,8 +37,9 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
 - [x] Sound: the game's WAV files mixed and placed in space, sent to the system through `pacat`, `pw-cat` or `aplay`; gunshots, the view model's reload sounds, footsteps by the floor's material, and a demo's sounds
 - [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on and local resource checks
-- [x] Live game view and controls: server entities and effects, local movement prediction with server corrections, server-driven weapon view model and health HUD
-- [ ] Other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text
+- [x] Live game view and controls with server-authoritative movement, a weapon view model, health, HUD messages, chat, scores and command-based buying
+- [x] Bullet marks and server decals from the installed decal WAD, blood stream particles and blood spray sprites
+- [ ] Other temp entities (models, rings and disks), rotated brush decals and custom sprays
 
 ## Run
 
@@ -53,11 +54,15 @@ Click the window to capture the mouse, Esc releases it. On a map you walk as a C
     cargo run --release -- --connect 127.0.0.1:27999
     cargo run --release -- --connect 127.0.0.1:27999 --check --shot target/lan.ppm
 
-The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client joins CT automatically. Use W/A/S/D to move, Space to jump, Ctrl to duck, Shift to walk, E to use, left click to fire and R to reload. Keys 1–5 select weapon slots. F2 requests an M4A1 and F3 requests an AK-47, subject to the server's team, money and buy-zone rules.
+The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client dismisses the briefing and joins CT automatically.
 
-The headless check waits for a spawn, walks forward, pulls the trigger and renders the live scene offscreen. It reports the server's player origin, the greatest displacement it observed, the entity count and the number of local weapon events. It exits with an error if it misses any of those gameplay signals.
+- W/A/S/D move, Space jumps, Ctrl ducks, Shift walks, E uses, left click fires and R reloads. Keys 1–5 select weapon slots.
+- T opens public chat. Enter sends the message, Backspace edits it and Esc cancels. Hold Tab for teams, kills and deaths.
+- F2 requests an M4A1, F3 an AK-47, F4 primary ammo and F5 secondary ammo. These keys send server console commands. The server decides what you can buy based on your team, balance, buy time and buy zone.
 
-LAN play uses full entity snapshots and server-driven weapons. Movement prediction uses local world and brush collision with position corrections from the server. Resource downloads and automatic level changes are pending.
+The headless LAN check waits for the playable spawn and saves that view with `--shot`. It briefly holds forward, then fires. The report includes movement along the spawn yaw, peak server velocity, the entity count and the number of local weapon events.
+
+The live camera uses the server's player origin plus its eye offset. LAN play uses full entity snapshots and server-driven weapons. Resource downloads, automatic map changes, local movement prediction, buy menus and spectator controls are pending. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads and can extend past face edges.
 
 ## Sources
 

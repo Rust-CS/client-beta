@@ -19,7 +19,8 @@ use crate::gamma::GammaTables;
 use crate::hud::{HUD_COLOR, HudRect, crosshair, number};
 use crate::light_styles::LightStyles;
 use crate::lightmaps::LightmapAtlas;
-use crate::live::{Input as LiveInput, Live, button};
+use crate::live::{Input as LiveInput, Live, button, player_is_playable};
+use crate::live_hud::say_command;
 use crate::mesh::Mesh;
 use crate::player_move::{MoveInput, MoveVars, Player, Solids};
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
@@ -47,8 +48,6 @@ const STEP_INTERVAL: f32 = 0.3;
 const STEP_VOLUME: f32 = 0.5;
 /// From a standing player's origin down to the feet.
 const STANDING_HALF_HEIGHT: f32 = 36.0;
-const ON_GROUND: i32 = 1 << 9;
-const DUCKING: i32 = 1 << 14;
 
 /// What the renderer uploads once the window exists. Dropped after the
 /// upload, so the CPU copies do not stay in memory.
@@ -79,14 +78,15 @@ pub struct MapState {
     pub live_player: LivePlayer,
 }
 
-/// The predicted player and the last state received from the server.
+/// The last authoritative player state received from the server.
 #[derive(Default)]
 pub struct LivePlayer {
-    predicted: Option<Player>,
     data_serial: u64,
     origin: Vec3,
     eye_offset: Vec3,
     health: i32,
+    playable: bool,
+    velocity: Vec3,
     punch: Vec3,
 }
 
@@ -134,7 +134,7 @@ impl MapState {
         let speed = if movement.walk { 400.0 * 0.52 } else { 400.0 };
         let forward = movement.forward * speed;
         let side = movement.side * speed;
-        let step = live.poll(
+        live.poll(
             demo,
             seconds,
             LiveInput {
@@ -151,16 +151,6 @@ impl MapState {
         let (sequence, body, anim_time) = live.weapon_anim;
         let state = &mut self.live_player;
         let data = demo.client().client_data();
-        let vars = &demo.client().move_vars;
-        let move_vars = MoveVars {
-            gravity: vars.gravity,
-            friction: vars.friction,
-            stop_speed: vars.stop_speed,
-            accelerate: vars.accelerate,
-            air_accelerate: vars.air_accelerate,
-            max_velocity: vars.max_velocity,
-            step_size: vars.step_size,
-        };
         let model = data.and_then(|data| demo.studio_model(data.i32("viewmodel")));
         if state.data_serial != live.data_serial
             && let Some(data) = data
@@ -168,51 +158,13 @@ impl MapState {
             state.data_serial = live.data_serial;
             state.origin = Vec3::from_array(data.vec3("origin"));
             state.eye_offset = Vec3::from_array(data.vec3("view_ofs"));
+            state.velocity = Vec3::from_array(data.vec3("velocity"));
             state.health = data.i32("health");
             state.punch = Vec3::from_array(data.vec3("punchangle"));
-            let flags = data.i32("flags");
-            let ducked = flags & DUCKING != 0;
-            let velocity = Vec3::from_array(data.vec3("velocity"));
-            let predicted = state.predicted.get_or_insert_with(|| {
-                let mut player = Player::standing_at(state.origin - Vec3::Z * STANDING_HALF_HEIGHT);
-                player.origin = state.origin;
-                player.velocity = velocity;
-                player
-            });
-            if predicted.origin.distance_squared(state.origin) > 4.0
-                || predicted.ducked != ducked
-                || state.health <= 0
-            {
-                predicted.origin = state.origin;
-                predicted.velocity = velocity;
-            }
-            predicted.on_ground = flags & ON_GROUND != 0;
-            predicted.ducked = ducked;
-            predicted.view_height = state.eye_offset.z;
-            predicted.max_speed = data.f32("maxspeed");
+            state.playable = player_is_playable(data);
+            camera.origin = state.origin + state.eye_offset;
         }
-
-        let solids = Self::movement_solids(&self.world_trace, &self.entities);
-        let state = &mut self.live_player;
-        if let Some(player) = &mut state.predicted {
-            if state.health > 0
-                && let Some(step) = step
-            {
-                // The offline mover takes axes scaled to the player's maximum speed.
-                // Live commands carry an absolute wish speed before the server clamps it.
-                let max_speed = player.max_speed.max(1.0);
-                let predicted_input = MoveInput {
-                    forward: forward / max_speed,
-                    side: side / max_speed,
-                    walk: false,
-                    ..movement
-                };
-                player.advance(&solids, &move_vars, camera.yaw, predicted_input, step);
-            }
-            camera.origin = player.origin
-                + Vec3::new(state.eye_offset.x, state.eye_offset.y, player.view_height);
-        }
-        self.view_model = model.filter(|_| state.health > 0).map(|model| ModelEntity {
+        self.view_model = model.filter(|_| state.playable).map(|model| ModelEntity {
             model,
             origin: camera.origin,
             angles: Vec3::new(
@@ -246,10 +198,10 @@ impl MapState {
 
     /// The crosshair and the rounds left, for a player with a gun.
     fn hud(&self, size: [f32; 2]) -> Vec<HudRect> {
-        if self.live.is_some() {
+        if let Some(live) = &self.live {
             let health = self.live_player.health;
             let height = (size[1] / 18.0).round();
-            let mut rects = if health > 0 {
+            let mut rects = if self.live_player.playable {
                 crosshair(size, 6.0)
             } else {
                 Vec::new()
@@ -261,6 +213,9 @@ impl MapState {
                 height,
                 HUD_COLOR,
             ));
+            if let Some(player) = &self.demo {
+                live.hud.draw(size, player.client(), &mut rects);
+            }
             return rects;
         }
         let Some(weapons) = &self.weapons else {
@@ -358,6 +313,11 @@ impl MapState {
         let particles = self.effects.particle_vertices(eye, forward, right, view.up);
         self.effects.listen(eye, right);
         let mut sprites = self.sprites.draws(seconds, &view, &self.world_light);
+        sprites.extend(
+            self.effects
+                .decals
+                .draws(eye, &self.sprites, &self.entities),
+        );
         // Beams draw added, so they sort with the translucent sprites.
         if let Some(demo) = &mut self.demo {
             sprites.extend(demo.beam_draws(seconds, &view, &self.sprites, &attachments));
@@ -426,11 +386,14 @@ pub fn check(
         let mut walking = None;
         let mut initial = Vec3::ZERO;
         let mut distance: f32 = 0.0;
+        let mut speed: f32 = 0.0;
+        let mut direction = Vec3::ZERO;
+        let mut rendered_spawn = false;
         loop {
             let time = start.elapsed().as_secs_f32();
             let walk = walking.map_or(0.0, |at| time - at);
             let movement = MoveInput {
-                forward: if walking.is_some() && walk < 2.5 {
+                forward: if walking.is_some() && (0.2..0.85).contains(&walk) {
                     1.0
                 } else {
                     0.0
@@ -438,7 +401,7 @@ pub fn check(
                 ..MoveInput::default()
             };
             // Release between trigger pulls so a semi-automatic pistol fires again.
-            let attack = walk > 2.5 && (walk - 2.5) % 0.35 < 0.15;
+            let attack = walk > 1.0 && (walk - 1.0) % 0.35 < 0.15;
             let buttons = if attack {
                 button::ATTACK
             } else if movement.forward > 0.0 {
@@ -447,18 +410,29 @@ pub fn check(
                 0
             };
             let draw_time = map.update_live(time, &mut camera, movement, buttons)?;
-            if walking.is_none() && map.live_player.health > 0 {
+            if walking.is_none() && map.live_player.playable {
                 initial = map.live_player.origin;
                 walking = Some(time);
+                direction =
+                    Vec3::new(camera.forward().x, camera.forward().y, 0.0).normalize_or_zero();
                 println!(
                     "LAN spawned with {} health at {initial}",
                     map.live_player.health
                 );
             }
-            if walking.is_some() {
-                distance = distance.max(initial.distance(map.live_player.origin));
+            if !rendered_spawn && walk >= 0.12 && map.live_player.playable {
+                let view = map.live_view(&camera);
+                if map.world_trace.point_contents(view.origin) == bsp::contents::SOLID {
+                    return Err("LAN spawn camera is inside the BSP world".into());
+                }
+                map.render(&mut renderer, &view, draw_time);
+                rendered_spawn = true;
             }
-            if walk >= 5.0 || time > 20.0 {
+            if walking.is_some() && walk <= 1.0 {
+                distance = distance.max((map.live_player.origin - initial).dot(direction));
+                speed = speed.max(map.live_player.velocity.truncate().length());
+            }
+            if walk >= 2.5 || time > 20.0 {
                 let live = map.live.as_ref().expect("LAN check has a session");
                 let count = map
                     .demo
@@ -468,15 +442,13 @@ pub fn check(
                     .entities()
                     .count();
                 println!(
-                    "LAN server origin {}, moved {distance:.1} units, {count} entities, {} local weapon events",
+                    "LAN server origin {}, moved {distance:.1} units along spawn yaw, peak speed {speed:.1} units/s, {count} entities, {} local weapon events",
                     map.live_player.origin, live.shots
                 );
-                if distance <= 2.0 || live.shots == 0 || count == 0 {
+                if !rendered_spawn || distance <= 2.0 || live.shots == 0 || count == 0 {
                     return Err("LAN check did not observe movement, entities and a shot".into());
                 }
-                let view = map.live_view(&camera);
-                map.render(&mut renderer, &view, draw_time);
-                println!("rendered one LAN frame offscreen");
+                println!("rendered LAN spawn frame offscreen");
                 break;
             }
             std::thread::sleep(Duration::from_millis(4));
@@ -753,6 +725,56 @@ impl App {
             return;
         };
 
+        if let Some(live) = &mut self.map.live {
+            if event.state == ElementState::Released {
+                self.held_keys.remove(&code);
+                if code == KeyCode::Tab {
+                    live.hud.scoreboard = false;
+                }
+                return;
+            }
+            if let Some(chat) = &mut live.hud.chat {
+                match code {
+                    KeyCode::Escape => live.hud.chat = None,
+                    KeyCode::Backspace => {
+                        chat.pop();
+                    }
+                    KeyCode::Enter | KeyCode::NumpadEnter => {
+                        if let Some(command) = live.hud.chat.take().as_deref().and_then(say_command)
+                            && let Err(error) = live.command(&command)
+                        {
+                            eprintln!("LAN chat: {error}");
+                        }
+                    }
+                    _ => {
+                        if let Some(text) = &event.text {
+                            for ch in text.chars().filter(|ch| !ch.is_control()) {
+                                if chat.len() + ch.len_utf8() > 110 {
+                                    break;
+                                }
+                                chat.push(ch);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            match code {
+                KeyCode::KeyT if !event.repeat => {
+                    live.hud.chat = Some(String::new());
+                    live.hud.scoreboard = false;
+                    self.held_keys.clear();
+                    self.firing = false;
+                    return;
+                }
+                KeyCode::Tab => {
+                    live.hud.scoreboard = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match event.state {
             ElementState::Pressed => {
                 if code == KeyCode::Escape {
@@ -775,6 +797,8 @@ impl App {
                             ),
                             (_, KeyCode::F2) => live.command("m4a1"),
                             (_, KeyCode::F3) => live.command("ak47"),
+                            (_, KeyCode::F4) => live.command("primammo"),
+                            (_, KeyCode::F5) => live.command("secammo"),
                             _ => Ok(()),
                         };
                         if let Err(error) = result {
@@ -860,6 +884,10 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(false) => {
                 self.held_keys.clear();
+                self.firing = false;
+                if let Some(live) = &mut self.map.live {
+                    live.hud.scoreboard = false;
+                }
                 self.set_mouse_captured(false);
             }
             WindowEvent::MouseInput {
@@ -867,6 +895,14 @@ impl ApplicationHandler for App {
                 button: MouseButton::Left,
                 ..
             } => {
+                if self
+                    .map
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.hud.chat.is_some())
+                {
+                    return;
+                }
                 let pressed = state == ElementState::Pressed;
                 if pressed && !self.mouse_captured {
                     self.set_mouse_captured(true);
@@ -925,6 +961,11 @@ impl ApplicationHandler for App {
         // Raw motion, unaffected by pointer acceleration or the window edge.
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.mouse_captured
+            && !self
+                .map
+                .live
+                .as_ref()
+                .is_some_and(|live| live.hud.chat.is_some())
         {
             self.camera.turn(
                 dy as f32 * MOUSE_DEGREES_PER_COUNT,

@@ -18,11 +18,22 @@ use protocol::wire::{Munge, crc32, move_checksum};
 
 use crate::demo_player::DemoPlayer;
 use crate::game_files::GameFiles;
+use crate::live_hud::LiveHud;
 
 const CONNECTIONLESS: [u8; 4] = [255; 4];
 const USERINFO: &str = r"\name\RustPlayer\model\gsg9\topcolor\0\bottomcolor\0\rate\25000\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
 const TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_INTERVAL: Duration = Duration::from_millis(16);
+const FL_SPECTATOR: i32 = 1 << 26;
+
+/// The game DLL initially reports an intro camera with positive health.
+pub fn player_is_playable(data: &Fields) -> bool {
+    data.i32("health") > 0
+        && data.i32("deadflag") == 0
+        && data.i32("flags") & FL_SPECTATOR == 0
+        && data.i32("iuser1") == 0
+        && data.f32("view_ofs[2]") > 0.0
+}
 
 #[derive(Default, Clone, Copy)]
 pub struct Input {
@@ -54,6 +65,13 @@ enum Stage {
     Joined,
 }
 
+#[derive(PartialEq, Eq)]
+enum Join {
+    Briefing,
+    TeamRequested,
+    ClassRequested,
+}
+
 struct WeaponSlot {
     name: String,
     slot: u8,
@@ -70,9 +88,10 @@ pub struct Live {
     files: GameFiles,
     map: Option<PathBuf>,
     spawn_count: Option<i32>,
-    join_at: Option<Instant>,
+    join: Join,
     backup: Vec<Fields>,
     weapons: BTreeMap<u8, WeaponSlot>,
+    pub hud: LiveHud,
     pub angle: Option<Vec3>,
     pub data_serial: u64,
     pub shots: usize,
@@ -96,10 +115,11 @@ impl Live {
             handshake: b"getchallenge steam\n".to_vec(),
             received_at: Instant::now(),
             sent_at: None,
+            hud: LiveHud::new(&files),
             files,
             map: None,
             spawn_count: None,
-            join_at: None,
+            join: Join::Briefing,
             backup: Vec::new(),
             weapons: BTreeMap::new(),
             angle: None,
@@ -185,7 +205,7 @@ impl Live {
         player: &mut DemoPlayer,
         seconds: f32,
         mut input: Input,
-    ) -> Result<Option<f32>, Box<dyn Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         let now = Instant::now();
         let mut packet = [0u8; 8192];
         for _ in 0..128 {
@@ -220,13 +240,6 @@ impl Live {
             return Err("LAN server timed out".into());
         }
 
-        if self.join_at.is_some_and(|at| now >= at) {
-            self.join_at = None;
-            self.command("jointeam 2")?;
-            self.command("joinclass 1")?;
-            println!("LAN requested CT and class 1");
-        }
-
         let elapsed = self
             .sent_at
             .map_or(Duration::MAX, |at| now.duration_since(at));
@@ -237,14 +250,28 @@ impl Live {
                 self.socket.send(&packet)?;
                 self.sent_at = Some(now);
             }
-            return Ok(None);
+            return Ok(());
         }
         if elapsed < COMMAND_INTERVAL {
-            return Ok(None);
+            return Ok(());
         }
-        let msec = elapsed.as_millis().clamp(1, 255) as u8;
+        let msec = if self.sent_at.is_none() {
+            COMMAND_INTERVAL.as_millis() as u8
+        } else {
+            elapsed.as_millis().clamp(1, 100) as u8
+        };
         let mut movement = Vec::new();
         if self.stage == Stage::Joined {
+            if self.join == Join::Briefing && self.data_serial > 0 {
+                // Dismiss the game DLL's briefing before selecting a team.
+                input.buttons = if ((seconds * 8.0) as u32).is_multiple_of(2) {
+                    button::JUMP
+                } else {
+                    0
+                };
+                input.forward = 0.0;
+                input.side = 0.0;
+            }
             if let Some(angle) = self.angle {
                 input.angles = angle;
             }
@@ -252,7 +279,7 @@ impl Live {
         }
         self.socket.send(&self.channel.encode(&movement))?;
         self.sent_at = Some(now);
-        Ok((!movement.is_empty()).then_some(f32::from(msec) / 1000.0))
+        Ok(())
     }
 
     fn connectionless(&mut self, reply: &[u8]) -> Result<(), Box<dyn Error>> {
@@ -334,7 +361,6 @@ impl Live {
                 Event::SignOn(number) if self.stage == Stage::Spawn => {
                     self.command("sendents")?;
                     self.stage = Stage::Joined;
-                    self.join_at = Some(Instant::now() + Duration::from_millis(350));
                     println!("LAN sign-on {number} received, sent sendents");
                 }
                 Event::StuffText(text) => {
@@ -350,14 +376,55 @@ impl Live {
                 Event::Disconnect(reason) => {
                     return Err(format!("LAN disconnected: {reason}").into());
                 }
-                Event::Print(text) | Event::CenterPrint(text) => {
-                    println!("LAN server: {}", text.trim())
+                Event::Print(text) => {
+                    println!("LAN server: {}", text.trim());
+                    self.hud.print(&text, false);
+                }
+                Event::CenterPrint(text) => {
+                    println!("LAN server: {}", text.trim());
+                    self.hud.print(&text, true);
+                }
+                Event::TempEntity(te) => {
+                    if let Some(text) = te.text {
+                        self.hud.timed_text(text);
+                    }
                 }
                 Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
                 Event::UserMessage { name, data } if name == "WeaponList" => {
                     self.weapon_list(&data)
                 }
-                Event::ClientData => self.data_serial += 1,
+                Event::UserMessage { name, data } => {
+                    if name == "ShowMenu" {
+                        match data.get(4..) {
+                            Some(b"#Team_Select\0" | b"#Team_Select_Spect\0")
+                                if self.join == Join::Briefing =>
+                            {
+                                self.command("jointeam 2")?;
+                                self.join = Join::TeamRequested;
+                                println!("LAN requested CT");
+                            }
+                            Some(b"#CT_Select\0" | b"#Terrorist_Select\0")
+                                if self.join != Join::ClassRequested =>
+                            {
+                                self.command("joinclass 1")?;
+                                self.join = Join::ClassRequested;
+                                println!("LAN requested class 1");
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.hud.user_message(&name, &data, player.client());
+                }
+                Event::ClientData => {
+                    self.data_serial += 1;
+                    if player
+                        .client()
+                        .client_data()
+                        .is_some_and(player_is_playable)
+                    {
+                        self.join = Join::ClassRequested;
+                    }
+                }
                 Event::WeaponAnim { sequence, body } => {
                     self.weapon_anim = (sequence, body, player.client().time)
                 }

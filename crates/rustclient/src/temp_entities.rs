@@ -42,6 +42,7 @@ struct TempSprite {
     model: usize,
     origin: Vec3,
     velocity: Vec3,
+    acceleration: Vec3,
     roll: f32,
     scale: f32,
     render: Render,
@@ -67,12 +68,12 @@ impl TempEntities {
         &mut self,
         te: &TempEntity,
         time: f32,
-        sprite: impl Fn(i32) -> Option<usize>,
+        sprite_model: impl Fn(i32) -> Option<usize>,
         scene: &SpriteScene,
         palette: &Palette,
     ) {
         let origin = Vec3::from_array(te.origin);
-        let Some(model) = sprite(te.model) else {
+        let Some(model) = sprite_model(te.model) else {
             return;
         };
         // The engine's `frameMax`: an animation ends as it reaches the
@@ -88,6 +89,7 @@ impl TempEntities {
                 model,
                 origin,
                 velocity: Vec3::ZERO,
+                acceleration: Vec3::ZERO,
                 roll: 0.0,
                 scale: 1.0,
                 render: Render::default(),
@@ -175,6 +177,29 @@ impl TempEntities {
                     color: palette[color],
                     fx: FX_CLAMP_MIN_SCALE,
                 };
+                if let Some(model) = sprite_model(te.secondary_model) {
+                    let count = (size as u32 / 4).clamp(1, 12);
+                    for _ in 0..count {
+                        let velocity = Vec3::new(
+                            self.uniform(-55.0, 55.0),
+                            self.uniform(-55.0, 55.0),
+                            self.uniform(25.0, 100.0),
+                        );
+                        self.sprites.push(TempSprite {
+                            model,
+                            velocity,
+                            acceleration: Vec3::NEG_Z * 400.0,
+                            scale: sprite.scale * 0.4,
+                            frame_rate: None,
+                            die: time + 0.45,
+                            ..sprite.clone()
+                        });
+                    }
+                }
+                if frame_max == 0 {
+                    sprite.frame_rate = None;
+                    sprite.die = time + BLOOD_SPRAY_TIME;
+                }
                 sprite
             }
             _ => return,
@@ -193,7 +218,7 @@ impl TempEntities {
             scene.entities.push(SpriteEntity::network(
                 0,
                 sprite.model,
-                sprite.origin + sprite.velocity * age,
+                sprite.origin + sprite.velocity * age + sprite.acceleration * (0.5 * age * age),
                 Vec3::new(0.0, 0.0, sprite.roll),
                 sprite.scale,
                 Render {
@@ -270,6 +295,7 @@ mod tests {
             model: 0,
             origin: Vec3::ZERO,
             velocity: Vec3::ZERO,
+            acceleration: Vec3::ZERO,
             roll: 0.0,
             scale: 1.0,
             render: Render {

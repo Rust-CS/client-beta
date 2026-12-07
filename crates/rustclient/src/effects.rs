@@ -2,8 +2,10 @@
 //! when a demo's players or the local player fire.
 
 use glam::Vec3;
+use protocol::temp_entity::{TempEntity, kind};
 use studio::pose::estimate_frame;
 
+use crate::decals::Decals;
 use crate::game_files::GameFiles;
 use crate::impacts::{Impacts, Material, Materials, WALL_PUFFS};
 use crate::particles::{ParticleVertex, Particles};
@@ -21,6 +23,7 @@ use crate::world_trace::WorldTrace;
 
 pub struct Effects {
     temp_models: TempModels,
+    pub decals: Decals,
     impacts: Impacts,
     materials: Materials,
     /// The loaded wall puff sprites.
@@ -162,6 +165,7 @@ impl Effects {
             eye: Vec3::ZERO,
             sound: None,
             temp_models: TempModels::default(),
+            decals: Decals::load(files, sprites),
             impacts: Impacts::default(),
             materials,
             wall_puffs,
@@ -206,6 +210,14 @@ impl Effects {
             );
         }
         for impact in &shot.impacts {
+            if impact
+                .texture
+                .as_deref()
+                .is_some_and(|name| !name.eq_ignore_ascii_case("sky"))
+            {
+                self.decals
+                    .bullet(self.random.next() as usize, impact.point, impact.normal);
+            }
             let Some(material) =
                 self.impacts
                     .strike(impact, &self.materials, &self.wall_puffs, sprites)
@@ -242,6 +254,18 @@ impl Effects {
             }
         }
         true
+    }
+
+    pub fn blood(&mut self, te: &TempEntity, time: f32) {
+        if matches!(te.kind, kind::BLOOD_STREAM | kind::BLOOD) {
+            self.particles.blood(
+                Vec3::from_array(te.origin),
+                Vec3::from_array(te.end),
+                te.count,
+                self.palette[usize::from(te.color[0])],
+                time,
+            );
+        }
     }
 
     /// Moves everything on to `time` and puts it into the scenes' lists of
