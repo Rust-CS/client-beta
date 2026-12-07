@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 /// The game directories a map's resources are looked up in, in priority
 /// order: `<game>`, `<game>_downloads`, then `valve`.
+#[derive(Clone)]
 pub struct GameFiles {
     dirs: Vec<PathBuf>,
 }

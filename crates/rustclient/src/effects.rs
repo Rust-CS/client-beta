@@ -9,6 +9,7 @@ use crate::impacts::{Impacts, Material, Materials, WALL_PUFFS};
 use crate::particles::{ParticleVertex, Particles};
 use crate::render_fx::FxRandom;
 use crate::render_fx::{Render, RenderMode};
+use crate::sound::{ATTENUATION_NORMAL, Sound, channel};
 use crate::sprites::SpriteEntity;
 use crate::sprites::SpriteScene;
 use crate::studio_models::Attachments;
@@ -34,7 +35,94 @@ pub struct Effects {
     palette: Palette,
     /// Where the view was last drawn from.
     eye: Vec3,
+    /// Silent until a window opens one.
+    pub sound: Option<Sound>,
     random: FxRandom,
+}
+
+/// The firing sounds of a gun's event script, one picked at random.
+fn fire_sounds(script: &str) -> &'static [&'static str] {
+    match script.trim_start_matches("events/").trim_end_matches(".sc") {
+        "ak47" => &["weapons/ak47-1.wav", "weapons/ak47-2.wav"],
+        "m4a1" => &["weapons/m4a1_unsil-1.wav", "weapons/m4a1_unsil-2.wav"],
+        "sg552" => &["weapons/sg552-1.wav", "weapons/sg552-2.wav"],
+        "galil" => &["weapons/galil-1.wav", "weapons/galil-2.wav"],
+        "aug" => &["weapons/aug-1.wav"],
+        "famas" => &["weapons/famas-1.wav", "weapons/famas-2.wav"],
+        "m249" => &["weapons/m249-1.wav", "weapons/m249-2.wav"],
+        "g3sg1" => &["weapons/g3sg1-1.wav"],
+        "sg550" => &["weapons/sg550-1.wav"],
+        "awp" => &["weapons/awp1.wav"],
+        "scout" => &["weapons/scout_fire-1.wav"],
+        "deagle" => &["weapons/deagle-1.wav", "weapons/deagle-2.wav"],
+        "usp" => &["weapons/usp_unsil-1.wav"],
+        "glock18" => &["weapons/glock18-1.wav", "weapons/glock18-2.wav"],
+        "p228" => &["weapons/p228-1.wav"],
+        "fiveseven" => &["weapons/fiveseven-1.wav"],
+        "elite_left" | "elite_right" => &["weapons/elite_fire.wav"],
+        "mac10" => &["weapons/mac10-1.wav"],
+        "tmp" => &["weapons/tmp-1.wav", "weapons/tmp-2.wav"],
+        "mp5n" => &["weapons/mp5-1.wav", "weapons/mp5-2.wav"],
+        "ump45" => &["weapons/ump45-1.wav"],
+        "p90" => &["weapons/p90-1.wav"],
+        "m3" => &["weapons/m3-1.wav"],
+        "xm1014" => &["weapons/xm1014-1.wav"],
+        _ => &[],
+    }
+}
+
+/// The footstep sounds of a material.
+fn step_sounds(material: Material) -> &'static [&'static str] {
+    match material {
+        Material::Metal => &[
+            "player/pl_metal1.wav",
+            "player/pl_metal2.wav",
+            "player/pl_metal3.wav",
+            "player/pl_metal4.wav",
+        ],
+        Material::Dirt => &[
+            "player/pl_dirt1.wav",
+            "player/pl_dirt2.wav",
+            "player/pl_dirt3.wav",
+            "player/pl_dirt4.wav",
+        ],
+        Material::Vent => &[
+            "player/pl_duct1.wav",
+            "player/pl_duct2.wav",
+            "player/pl_duct3.wav",
+            "player/pl_duct4.wav",
+        ],
+        Material::Grate => &[
+            "player/pl_grate1.wav",
+            "player/pl_grate2.wav",
+            "player/pl_grate3.wav",
+            "player/pl_grate4.wav",
+        ],
+        Material::Tile => &[
+            "player/pl_tile1.wav",
+            "player/pl_tile2.wav",
+            "player/pl_tile3.wav",
+            "player/pl_tile4.wav",
+        ],
+        Material::Slosh => &[
+            "player/pl_slosh1.wav",
+            "player/pl_slosh2.wav",
+            "player/pl_slosh3.wav",
+            "player/pl_slosh4.wav",
+        ],
+        Material::Snow => &[
+            "player/pl_snow1.wav",
+            "player/pl_snow2.wav",
+            "player/pl_snow3.wav",
+            "player/pl_snow4.wav",
+        ],
+        _ => &[
+            "player/pl_step1.wav",
+            "player/pl_step2.wav",
+            "player/pl_step3.wav",
+            "player/pl_step4.wav",
+        ],
+    }
 }
 
 /// `EVENT_CLIENT`: studio events from here on are the client's.
@@ -43,6 +131,8 @@ const CLIENT_EVENTS: i32 = 5000;
 const MUZZLE_FLASH_EVENTS: [i32; 4] = [5001, 5011, 5021, 5031];
 /// Sparks on attachment 0.
 const SPARK_EVENT: i32 = 5002;
+/// A sound named in the options, such as a magazine going in.
+const SOUND_EVENT: i32 = 5004;
 
 impl Effects {
     /// Loads the models, sprites and materials the effects use.
@@ -70,6 +160,7 @@ impl Effects {
             particles: Particles::default(),
             palette,
             eye: Vec3::ZERO,
+            sound: None,
             temp_models: TempModels::default(),
             impacts: Impacts::default(),
             materials,
@@ -97,6 +188,23 @@ impl Effects {
         else {
             return false;
         };
+        let sounds = fire_sounds(script);
+        if let Some(sound) = &mut self.sound
+            && !sounds.is_empty()
+        {
+            let name = sounds[self.random.long(0, sounds.len() as i32 - 1) as usize];
+            let pitch = 94 + self.random.long(0, 15);
+            let origin = (!local).then_some(args.origin);
+            sound.play(
+                name,
+                args.entity,
+                channel::WEAPON,
+                origin,
+                1.0,
+                ATTENUATION_NORMAL,
+                pitch,
+            );
+        }
         for impact in &shot.impacts {
             let Some(material) =
                 self.impacts
@@ -150,6 +258,52 @@ impl Effects {
         self.particles.step(time, gravity);
         self.temp_models.step(time, gravity, world);
         self.temp_models.place(studio);
+    }
+
+    /// A footstep on the surface under `feet`: the material of the
+    /// texture there picks the sound.
+    pub fn footstep(&mut self, world: &WorldTrace, feet: Vec3, volume: f32) {
+        let Some(sound) = &mut self.sound else {
+            return;
+        };
+        let material = world
+            .texture(feet, feet - Vec3::Z * 64.0)
+            .map_or(Material::Concrete, |texture| self.materials.of(texture));
+        let sounds = step_sounds(material);
+        let name = sounds[self.random.long(0, sounds.len() as i32 - 1) as usize];
+        sound.play(
+            name,
+            crate::weapons::LOCAL_PLAYER,
+            channel::BODY,
+            None,
+            volume,
+            ATTENUATION_NORMAL,
+            100,
+        );
+    }
+
+    /// Plays `sound/<name>`, if there is sound.
+    #[allow(clippy::too_many_arguments)]
+    pub fn play(
+        &mut self,
+        name: &str,
+        entity: usize,
+        channel: i32,
+        origin: Option<Vec3>,
+        volume: f32,
+        attenuation: f32,
+        pitch: i32,
+    ) {
+        if let Some(sound) = &mut self.sound {
+            sound.play(name, entity, channel, origin, volume, attenuation, pitch);
+        }
+    }
+
+    /// Where the listener is, for the sounds.
+    pub fn listen(&self, eye: Vec3, right: Vec3) {
+        if let Some(sound) = &self.sound {
+            sound.set_listener(eye, right);
+        }
     }
 
     /// The particles' triangles seen from `eye`, which also sets where the
@@ -211,6 +365,21 @@ impl Effects {
                 {
                     let kind = crate::c_parse::atoi(&event.options);
                     self.muzzle_flash(point, kind, sprites);
+                } else if event.event == SOUND_EVENT
+                    && let Some(sound) = &mut self.sound
+                {
+                    let name = event.options.trim();
+                    let origin = (!entity.view_model).then_some(entity.origin);
+                    let number = entity.number.unwrap_or(0);
+                    sound.play(
+                        name,
+                        number,
+                        channel::AUTO,
+                        origin,
+                        1.0,
+                        ATTENUATION_NORMAL,
+                        100,
+                    );
                 } else if event.event == SPARK_EVENT
                     && let Some(&point) = attached.points.first()
                 {

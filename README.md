@@ -35,7 +35,8 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Weapon events as Counter-Strike's client plays them: the arguments completed from the firing entity, shells that fall, spin and bounce off the world, bullets traced through the world and thin walls, wall puffs in the color of the material from `sound/materials.txt`
 - [x] Client studio events: muzzle flashes on the attachments of view and player models, sparks
 - [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
-- [ ] Other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text, sounds
+- [x] Sound: the game's WAV files mixed and placed in space, sent to the system through `pacat`, `pw-cat` or `aplay`; gunshots, the view model's reload sounds, footsteps by the floor's material, and a demo's sounds
+- [ ] Other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text
 
 ## Run
 

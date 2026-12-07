@@ -39,6 +39,12 @@ const FLY_SPEED: f32 = 320.0;
 const FAST_MULTIPLIER: f32 = 3.0;
 /// `sv_gravity` on a map with no server.
 const DEFAULT_GRAVITY: f32 = 800.0;
+/// Steps are heard above this speed, every `STEP_INTERVAL` seconds.
+const STEP_SPEED: f32 = 150.0;
+const STEP_INTERVAL: f32 = 0.3;
+const STEP_VOLUME: f32 = 0.5;
+/// From a standing player's origin down to the feet.
+const STANDING_HALF_HEIGHT: f32 = 36.0;
 
 /// What the renderer uploads once the window exists. Dropped after the
 /// upload, so the CPU copies do not stay in memory.
@@ -189,6 +195,7 @@ impl MapState {
         self.effects
             .studio_events(&self.studio, &attachments, seconds, &mut self.sprites);
         let particles = self.effects.particle_vertices(eye, forward, right, view.up);
+        self.effects.listen(eye, right);
         let mut sprites = self.sprites.draws(seconds, &view, &self.world_light);
         // Beams draw added, so they sort with the translucent sprites.
         if let Some(demo) = &mut self.demo {
@@ -311,6 +318,8 @@ pub struct App {
     /// Flies through walls instead of walking.
     noclip: bool,
     move_vars: MoveVars,
+    /// Seconds until the next footstep may sound.
+    step_time: f32,
     /// The fire button is down.
     firing: bool,
     /// A weapon slot picked since the last frame.
@@ -350,6 +359,7 @@ impl App {
             player,
             noclip: false,
             move_vars: MoveVars::default(),
+            step_time: 0.0,
             firing: false,
             selected: None,
         }
@@ -395,6 +405,21 @@ impl App {
                 let solids = self.map.solids();
                 player.advance(&solids, &self.move_vars, self.camera.yaw, input, seconds);
                 self.camera.origin = player.eyes();
+                // Counter-Strike's steps: only running on the ground is
+                // heard, a step every 0.3 seconds.
+                let speed = player.velocity.truncate().length();
+                self.step_time -= seconds;
+                if player.on_ground && !player.ducked && speed > STEP_SPEED {
+                    if self.step_time <= 0.0 {
+                        self.step_time = STEP_INTERVAL;
+                        let feet = player.origin - Vec3::Z * STANDING_HALF_HEIGHT;
+                        self.map
+                            .effects
+                            .footstep(&self.map.world_trace, feet, STEP_VOLUME);
+                    }
+                } else {
+                    self.step_time = self.step_time.max(0.0);
+                }
             }
             _ => self.fly(seconds),
         }

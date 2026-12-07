@@ -57,6 +57,23 @@ struct ViewSample {
     angles: Vec3,
 }
 
+/// `SND_SENTENCE`: the sound index is a sentence's; `SND_STOP` stops a
+/// sound instead.
+const SOUND_SENTENCE: u32 = 1 << 4;
+const SOUND_STOP: u32 = 1 << 5;
+
+/// A sound the demo plays.
+struct HeardSound {
+    name: String,
+    entity: usize,
+    channel: i32,
+    /// `None` for the recording client's own, heard where it was.
+    origin: Option<Vec3>,
+    volume: f32,
+    attenuation: f32,
+    pitch: i32,
+}
+
 pub struct DemoPlayer {
     /// The frames after loading, played by their time.
     frames: Vec<Frame>,
@@ -83,6 +100,10 @@ pub struct DemoPlayer {
     /// Temp entities received and not yet started, with the server time
     /// they came at.
     new_temp_entities: Vec<(f32, TempEntity)>,
+    /// Sounds heard since the last placement.
+    new_sounds: Vec<HeardSound>,
+    /// Sound precache indices to their names.
+    sound_names: HashMap<u16, String>,
     temp_entities: TempEntities,
     beams: Beams,
     palette: Palette,
@@ -158,6 +179,8 @@ impl DemoPlayer {
                 light_styles,
                 placed_at: None,
                 new_temp_entities: Vec::new(),
+                new_sounds: Vec::new(),
+                sound_names: HashMap::new(),
                 temp_entities: TempEntities::default(),
                 beams: Beams::default(),
                 palette: read_palette(None),
@@ -185,6 +208,10 @@ impl DemoPlayer {
         sprites: &mut SpriteScene,
     ) {
         for resource in &self.client.resources {
+            if resource.kind == ResourceKind::Sound {
+                self.sound_names
+                    .insert(resource.index, resource.name.clone());
+            }
             if resource.kind == ResourceKind::EventScript {
                 self.event_scripts
                     .insert(resource.index, resource.name.to_ascii_lowercase());
@@ -248,6 +275,26 @@ impl DemoPlayer {
         {
             let frame = &self.frames[self.next];
             self.next += 1;
+            // The recording client's own sounds, heard where it was.
+            if let FrameData::Sound {
+                channel,
+                sample,
+                attenuation,
+                volume,
+                pitch,
+                ..
+            } = &frame.data
+            {
+                self.new_sounds.push(HeardSound {
+                    name: sample.clone(),
+                    entity: 0,
+                    channel: *channel,
+                    origin: None,
+                    volume: *volume,
+                    attenuation: *attenuation,
+                    pitch: *pitch,
+                });
+            }
             // The recording client's own events, which it predicted
             // instead of getting them from the server.
             if let FrameData::Event {
@@ -294,6 +341,23 @@ impl DemoPlayer {
                             }
                             Event::TempEntity(te) => {
                                 self.new_temp_entities.push((self.server_time, te));
+                            }
+                            // Sentences are spoken from lists this client
+                            // does not read; stopping is not kept track of.
+                            Event::Sound(sound)
+                                if sound.flags & (SOUND_SENTENCE | SOUND_STOP) == 0 =>
+                            {
+                                if let Some(name) = self.sound_names.get(&sound.index) {
+                                    self.new_sounds.push(HeardSound {
+                                        name: name.clone(),
+                                        entity: usize::from(sound.entity),
+                                        channel: i32::from(sound.channel),
+                                        origin: Some(Vec3::from_array(sound.origin)),
+                                        volume: sound.volume,
+                                        attenuation: sound.attenuation,
+                                        pitch: i32::from(sound.pitch),
+                                    });
+                                }
                             }
                             Event::PlaybackEvent {
                                 index,
@@ -403,6 +467,17 @@ impl DemoPlayer {
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
     ) {
+        for sound in self.new_sounds.drain(..) {
+            effects.play(
+                &sound.name,
+                sound.entity,
+                sound.channel,
+                sound.origin,
+                sound.volume,
+                sound.attenuation,
+                sound.pitch,
+            );
+        }
         for entity in &mut brushes.list {
             entity.hidden = true;
         }

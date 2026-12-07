@@ -21,6 +21,7 @@ mod render_fx;
 mod renderer;
 mod rgba_texture;
 mod sky;
+mod sound;
 mod sprite_renderer;
 mod sprites;
 mod studio_models;
@@ -53,6 +54,7 @@ use crate::light_styles::LightStyles;
 use crate::lightmaps::LightmapAtlas;
 use crate::mesh::Mesh;
 use crate::sky::SkyBox;
+use crate::sound::Sound;
 use crate::sprites::SpriteScene;
 use crate::studio_models::StudioScene;
 use crate::textures::Image;
@@ -216,7 +218,10 @@ fn run_map(
     if let Some(demo) = &mut demo {
         demo.load_models(&files, &entities, &mut studio, &mut sprites);
     }
-    let effects = Effects::load(&files, &mut studio, &mut sprites);
+    let mut effects = Effects::load(&files, &mut studio, &mut sprites);
+    if !options.check {
+        effects.sound = Some(Sound::start(files.clone()));
+    }
     let weapons = demo.is_none().then(|| Weapons::load(&files, &mut studio));
     println!(
         "sprites: {} entities, {} models",
