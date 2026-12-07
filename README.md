@@ -7,13 +7,57 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] BSP v30: header, vertices, faces, edges, surface edges
 - [x] Face outlines with index checks, triangle fans
 - [x] Entity lump, spawn point
-- [x] wgpu window: flat-shaded world, free camera
+- [x] wgpu window, free camera, back-face culling
+- [x] Textures from the BSP and WAD3 files, masked `{` textures, world model only
+- [x] Lightmaps (style 0) in one atlas, extents computed bit for bit as the map compiler did
+- [x] Sky box from `gfx/env` TGA files (plain and RLE), drawn on the sky faces
+- [x] Light styles: all four slots per face, animated presets 0-12, switchable lights 32-62 in their spawn state
+- [x] Animated textures (`+0`..`+9`, 10 frames a second) and warped liquids (`!name`, `water*`, `laser*`)
+- [x] Brush entities in their spawn state: render modes and effects, sorted translucency, waving `func_water`, conveyors, doors and plats placed as the game places them
+- [x] GoldSrc gamma: `texgamma` on Half-Life textures, lightmaps built with the engine's integer steps and `lightgamma` table on the GPU
+- [x] Studio models (`.mdl` v10 with `T.mdl` textures and `01.mdl` sequence groups): bones, controllers, blends, skins and body groups, skinned on the GPU
+- [x] Model lighting as the engine does it: floor light with its gradient, sky light from `light_environment`, Lambert shading through `lightgamma`
+- [x] Map models: hostages, `armoury_entity` weapons, `cycler` and `cycler_sprite` models; `--dump-models` prints them with pose and light
+- [x] Sprites: `env_sprite`, `env_glow` and `cycler_sprite` with all five orientations, the four palette formats, frame groups, render modes and glow fading through walls
+- [ ] Chrome skins, model render modes and effects
+- [x] Alternate texture frames (`+a`..`+j`) on entities whose `frame` is set, random tiling of `-0`..`-9` textures by face position
+- [ ] Dynamic lights, entity motion (needs a server or demo)
+- [x] Player movement as `pm_shared` does it: the clipping hulls of the world and solid brush entities, gravity, friction, ground and air acceleration, sliding, steps, jumping and ducking
+- [x] Guns in the hands: the view model mirrored into the right hand and kept in front of walls, its draw, shoot and reload animations, Counter-Strike's fire rates, spread and recoil, shots played as weapon events; a crosshair and the rounds left
+- [x] Demo files (`.dem`): segments and every frame kind
+- [x] Protocol 48 server messages: all `svc_*` commands, delta descriptions, baselines, packet entities with deltas, client data, events, resources, temp entities and user messages
+- [x] Demo playback (`--demo` by file extension): the recorded view, brush entities, models and sprites placed from packet entities, the watched player hidden in first-person spectating
+- [x] Players as Counter-Strike's client draws them: the model from the player's info, legs from the gait sequence turned toward the movement, the upper body aimed through the nine-blend grid, the weapon model on the hand bones
+- [x] Entity interpolation: position history, drawn `ex_interp` (0.1 s) in the past, teleports not smoothed
+- [x] Light styles the server sets, sequence transitions (0.2 s fade from the old sequence)
+- [x] Sprite temp entities: explosions, smoke, sprites, glows and blood sprays, made and aged as the engine and client library do it
+- [x] Temp entity beams: between points, entities and model attachments, with fractal noise and scrolling textures; trails behind entities, growing cylinders, `TE_KILLBEAM`
+- [x] Weapon events as Counter-Strike's client plays them: the arguments completed from the firing entity, shells that fall, spin and bounce off the world, bullets traced through the world and thin walls, wall puffs in the color of the material from `sound/materials.txt`
+- [x] Client studio events: muzzle flashes on the attachments of view and player models, sparks
+- [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
+- [x] Sound: the game's WAV files mixed and placed in space, sent to the system through `pacat`, `pw-cat` or `aplay`; gunshots, the view model's reload sounds, footsteps by the floor's material, and a demo's sounds
+- [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on and local resource checks
+- [x] Live game view and controls: server entities and effects, local movement prediction with server corrections, server-driven weapon view model and health HUD
+- [ ] Other temp entities (models, blood drops, rings and disks), beam entities, decals, HUD text
 
 ## Run
 
-    cargo run --release -- ~/.steam/steam/steamapps/common/Half-Life/cstrike/maps/de_dust2.bsp
+    cargo run --release -- [--novsync] [--dump-models] [--check [--shot frame.ppm]] [--view "x y z pitch yaw"] [--at <seconds>] ~/.steam/steam/steamapps/common/Half-Life/cstrike/maps/de_dust2.bsp
 
-Click the window to capture the mouse, Esc releases it. W/A/S/D fly, Space goes up, Ctrl goes down, Shift flies three times faster.
+Click the window to capture the mouse, Esc releases it. On a map you walk as a Counter-Strike player: W/A/S/D move, Space jumps, Ctrl ducks, Shift walks. The left button fires once the mouse is captured, R reloads, 1, 2 and 3 take the AK-47, the USP and the knife. V toggles noclip, where W/A/S/D fly, Space goes up, Ctrl goes down and Shift flies three times faster.
+
+`--check` renders 120 frames into a texture without opening a window and quits; a wgpu validation error aborts it. `--shot` saves its last frame as a PPM image, and `--view` puts the camera somewhere other than the spawn point. `--dump-models` prints the placed studio models and quits. Given a `.dem` file instead of a map, it plays the demo on its map, found in the game directory the demo lies in; `--at` starts the map or the demo that many seconds in.
+
+### LAN play
+
+    cargo run --release -- --connect 127.0.0.1:27999
+    cargo run --release -- --connect 127.0.0.1:27999 --check --shot target/lan.ppm
+
+The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client joins CT automatically. Use W/A/S/D to move, Space to jump, Ctrl to duck, Shift to walk, E to use, left click to fire and R to reload. Keys 1–5 select weapon slots. F2 requests an M4A1 and F3 requests an AK-47, subject to the server's team, money and buy-zone rules.
+
+The headless check waits for a spawn, walks forward, pulls the trigger and renders the live scene offscreen. It reports the server's player origin, the greatest displacement it observed, the entity count and the number of local weapon events. It exits with an error if it misses any of those gameplay signals.
+
+LAN play uses full entity snapshots and server-driven weapons. Movement prediction uses local world and brush collision with position corrections from the server. Resource downloads and automatic level changes are pending.
 
 ## Sources
 
@@ -26,6 +70,7 @@ This client would be far harder to build without the people who opened up GoldSr
 - [Xash3D FWGS](https://github.com/FWGS/xash3d-fwgs), an open GoldSrc-compatible engine, for showing how the engine side works: traces, hulls, the network channel and delta encoding.
 - [ReHLDS](https://github.com/rehlds/ReHLDS), a reverse-engineered Half-Life dedicated server, for the details of protocol 48.
 - [ReGameDLL_CS](https://github.com/rehlds/ReGameDLL_CS), the reverse-engineered Counter-Strike game library, for player movement and game rules.
+- [cs16-client](https://github.com/FWGS/cs16-client), a reconstruction of the Counter-Strike client library, for how players are animated.
 
 ## License
 

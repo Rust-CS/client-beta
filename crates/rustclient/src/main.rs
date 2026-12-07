@@ -1,7 +1,40 @@
+mod animation;
 mod app;
+mod beams;
+mod brush_entities;
+mod c_parse;
 mod camera;
+mod demo_player;
+mod effects;
+mod entity_tracks;
+mod game_files;
+mod gamma;
+mod hud;
+mod impacts;
+mod light_styles;
+mod lightmaps;
+mod live;
 mod mesh;
+mod particles;
+mod player_animation;
+mod player_move;
+mod render_fx;
 mod renderer;
+mod rgba_texture;
+mod sky;
+mod sound;
+mod sprite_renderer;
+mod sprites;
+mod studio_models;
+mod studio_renderer;
+mod temp_entities;
+mod temp_models;
+mod textures;
+mod tga;
+mod weapon_events;
+mod weapons;
+mod world_light;
+mod world_trace;
 
 use std::error::Error;
 use std::path::Path;
@@ -11,50 +44,337 @@ use bsp::{Bsp, Outlines};
 use glam::Vec3;
 use winit::event_loop::EventLoop;
 
-use crate::app::App;
+use crate::app::{App, MapState, Scene};
+use crate::brush_entities::BrushEntities;
 use crate::camera::Camera;
+use crate::demo_player::DemoPlayer;
+use crate::effects::Effects;
+use crate::game_files::GameFiles;
+use crate::gamma::GammaTables;
+use crate::light_styles::LightStyles;
+use crate::lightmaps::LightmapAtlas;
 use crate::mesh::Mesh;
+use crate::sky::SkyBox;
+use crate::sound::Sound;
+use crate::sprites::SpriteScene;
+use crate::studio_models::StudioScene;
+use crate::textures::Image;
+use crate::weapons::Weapons;
+use crate::world_light::WorldLight;
+use crate::world_trace::WorldTrace;
+
+/// Frames `--check` renders: 12 seconds of map time.
+const CHECK_FRAMES: u32 = 120;
 
 /// Eye height above the player origin when standing, the stock `view_ofs`.
 const STANDING_VIEW_HEIGHT: f32 = 17.0;
 
 fn main() -> ExitCode {
-    let Some(path) = std::env::args().nth(1) else {
-        eprintln!("usage: rustclient <map.bsp>");
-        return ExitCode::FAILURE;
+    let mut path = None;
+    let mut connect = None;
+    let mut game_dir = None;
+    let mut options = Options {
+        vsync: true,
+        dump_models: false,
+        check: false,
+        shot: None,
+        view: None,
+        start: 0.0,
+        fire: false,
+    };
+    let mut args = std::env::args().skip(1);
+    let mut bad = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--connect" => {
+                connect = args.next();
+                bad |= connect.is_none();
+            }
+            "--game-dir" => {
+                game_dir = args.next();
+                bad |= game_dir.is_none();
+            }
+            "--novsync" => options.vsync = false,
+            "--dump-models" => options.dump_models = true,
+            "--check" => options.check = true,
+            "--fire" => options.fire = true,
+            "--shot" => options.shot = args.next(),
+            "--view" => match args.next().as_deref().and_then(parse_view) {
+                Some(view) => options.view = Some(view),
+                None => bad = true,
+            },
+            "--at" => match args.next().and_then(|text| text.parse().ok()) {
+                Some(seconds) => options.start = seconds,
+                None => bad = true,
+            },
+            _ if path.is_none() && !arg.starts_with("--") => path = Some(arg),
+            _ => bad = true,
+        }
+    }
+
+    let result = match (bad, path, connect) {
+        (false, None, Some(address)) => run_live(&address, game_dir.as_deref(), &options),
+        (false, Some(path), None) if game_dir.is_none() => run(&path, &options),
+        _ => {
+            eprintln!(
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] <map.bsp | demo.dem | --connect IP:PORT [--game-dir DIR]>"
+            );
+            return ExitCode::FAILURE;
+        }
     };
 
-    match run(&path) {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("{path}: {err}");
+            eprintln!("rustclient: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(path: &str) -> Result<(), Box<dyn Error>> {
+fn run_live(
+    address: &str,
+    game_dir: Option<&str>,
+    options: &Options,
+) -> Result<(), Box<dyn Error>> {
+    let game_dir = match game_dir {
+        Some(path) => path.into(),
+        None => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
+            .join(".steam/steam/steamapps/common/Half-Life/cstrike"),
+    };
+    let files = GameFiles::for_game_dir(&game_dir);
+    let mut live = live::Live::connect(address.parse()?, files.clone())?;
+    let mut player = DemoPlayer::live();
+    let path = loop {
+        live.poll(&mut player, 0.0, live::Input::default())?;
+        if let Some(path) = live.map() {
+            break path.to_string_lossy().into_owned();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(4));
+    };
+    run_map(&path, files, Some(player), Some(live), options)
+}
+
+struct Options {
+    vsync: bool,
+    /// Print the placed studio models with their pose and light, then quit.
+    dump_models: bool,
+    /// Render frames without a window, then quit.
+    check: bool,
+    /// Where `--check` saves its last frame.
+    shot: Option<String>,
+    /// The camera instead of the spawn point.
+    view: Option<Camera>,
+    /// Map or demo time to start at.
+    start: f32,
+    /// `--check` on a map holds the trigger down.
+    fire: bool,
+}
+
+/// `"x y z pitch yaw"`.
+fn parse_view(text: &str) -> Option<Camera> {
+    let values: Vec<f32> = text
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let [x, y, z, pitch, yaw] = values[..] else {
+        return None;
+    };
+
+    Some(Camera {
+        origin: Vec3::new(x, y, z),
+        pitch,
+        yaw,
+    })
+}
+
+fn run(path: &str, options: &Options) -> Result<(), Box<dyn Error>> {
+    if !path.to_ascii_lowercase().ends_with(".dem") {
+        return run_map(
+            path,
+            GameFiles::for_map(Path::new(path)),
+            None,
+            None,
+            options,
+        );
+    }
+
+    let opened = DemoPlayer::open(&std::fs::read(path)?)?;
+    // Demos are recorded into the game directory.
+    let game_dir = Path::new(path).parent().unwrap_or(Path::new("."));
+    let files = GameFiles::for_game_dir(game_dir);
+    let map_path = files
+        .find(&format!("maps/{}.bsp", opened.map))
+        .ok_or_else(|| format!("map {} not found in {}", opened.map, game_dir.display()))?;
+    println!(
+        "demo: {} on {} ({}), {:.1} s",
+        path,
+        opened.map,
+        opened.game_dir,
+        opened.player.duration()
+    );
+
+    run_map(
+        &map_path.to_string_lossy(),
+        files,
+        Some(opened.player),
+        None,
+        options,
+    )
+}
+
+fn run_map(
+    path: &str,
+    files: GameFiles,
+    demo: Option<DemoPlayer>,
+    live: Option<live::Live>,
+    options: &Options,
+) -> Result<(), Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let map = Bsp::parse(&data)?;
-    let outlines = Outlines::build(&map)?;
-    let mesh = Mesh::from_outlines(&outlines);
-    let camera = spawn_camera(&map);
+    let gamma = GammaTables::stock();
+    let images = textures::load(&map, &files, &gamma.texture)?;
+    let sky = SkyBox::load(&map, &files);
+    let entity_list = bsp::parse_entities(&map.entities_text());
+    let light_styles = LightStyles::for_map(&entity_list);
+    // A demo's server places the entities; the map's own are left out.
+    let spawned_entities: &[bsp::Entity] = if demo.is_some() { &[] } else { &entity_list };
+    let entities = match demo {
+        Some(_) => BrushEntities::for_network(&map.models()?),
+        None => BrushEntities::spawn(&entity_list, &map.models()?),
+    };
+    let tex_infos = map.tex_infos()?;
+
+    let mut parts = vec![Outlines::world(&map)?];
+    for entity in &entities.list {
+        parts.push(entity_outlines(&map, entity, &tex_infos, &images)?);
+    }
+    let (outlines, part_faces) = mesh::concat(parts);
+    let lightmaps = LightmapAtlas::build(&map, &outlines, &tex_infos)?;
+    let mesh = Mesh::build(&outlines, &part_faces, &tex_infos, &images, &lightmaps)?;
+    let camera = match &options.view {
+        Some(view) => Camera { ..*view },
+        None => spawn_camera(&map),
+    };
+    let world_light = WorldLight::build(&map, &entity_list)?;
+    let mut studio = StudioScene::spawn(spawned_entities, &files, &world_light);
+    let mut sprites = SpriteScene::spawn(spawned_entities, &files);
+    let mut demo = demo;
+    if let Some(demo) = &mut demo {
+        demo.load_models(&files, &entities, &mut studio, &mut sprites);
+    }
+    let mut effects = Effects::load(&files, &mut studio, &mut sprites);
+    if !options.check {
+        effects.sound = Some(Sound::start(files.clone()));
+    }
+    let weapons = demo.is_none().then(|| Weapons::load(&files, &mut studio));
+    println!(
+        "sprites: {} entities, {} models",
+        sprites.entities.len(),
+        sprites.models.len()
+    );
 
     println!(
-        "{path}: {} faces, {} triangles",
+        "{path}: {} faces, {} triangles, {} textures, {} brush entities, lightmaps {}x{}",
         outlines.faces.len(),
-        mesh.indices.len() / 3
+        mesh.indices.len() / 3,
+        images.len(),
+        entities.list.len(),
+        lightmaps.width,
+        lightmaps.height
     );
+    println!(
+        "studio models: {} entities, {} models",
+        studio.entities.len(),
+        studio.models.len()
+    );
+    if options.dump_models {
+        studio.dump(&world_light, &light_styles.values(0.0));
+        return Ok(());
+    }
+    if let Some(sky) = &sky {
+        println!("sky: {} ({}x{})", sky.name, sky.size, sky.size);
+    }
 
     let map_name = Path::new(path)
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut app = App::new(format!("RustClient - {map_name}"), mesh, camera);
+    let scene = Scene {
+        mesh,
+        images,
+        lightmaps,
+        sky,
+        gamma,
+    };
+    let map_state = MapState {
+        light_styles,
+        entities,
+        studio,
+        sprites,
+        world_light,
+        world_trace: WorldTrace::build(&map)?,
+        effects,
+        weapons,
+        view_model: None,
+        demo,
+        live,
+        live_player: Default::default(),
+    };
+    if options.check {
+        return app::check(
+            scene,
+            map_state,
+            camera,
+            options.start,
+            CHECK_FRAMES,
+            options.shot.as_deref(),
+            options.fire,
+        );
+    }
+
+    let mut app = App::new(
+        format!("RustClient - {map_name}"),
+        scene,
+        map_state,
+        camera,
+        options.start,
+        options.vsync,
+    );
 
     EventLoop::new()?.run_app(&mut app)?;
 
     Ok(())
+}
+
+/// The faces of an entity's model the engine draws. Of its liquid faces
+/// only those of the top surface count: horizontal, and above the bottom
+/// of the model as placed.
+fn entity_outlines(
+    map: &Bsp,
+    entity: &brush_entities::BrushEntity,
+    tex_infos: &[bsp::TexInfo],
+    images: &[Image],
+) -> Result<Outlines, bsp::BspError> {
+    const PLANE_Z: i32 = 2;
+
+    let mut outlines = Outlines::model(map, entity.model)?;
+    let faces = map.faces()?;
+    let planes = map.planes()?;
+    let bottom = entity.origin.z + map.models()?[entity.model].mins[2];
+
+    outlines.faces.retain(|span| {
+        let texture = tex_infos[usize::from(span.tex_info)].texture as usize;
+        if !images.get(texture).is_some_and(Image::is_water) {
+            return true;
+        }
+
+        let plane = &planes[usize::from(faces[span.face as usize].plane)];
+        plane.kind == PLANE_Z && bottom < plane.distance
+    });
+
+    Ok(outlines)
 }
 
 /// Places the camera at the eyes of the first spawn point, or at the world

@@ -5,11 +5,12 @@ pub struct Entity {
 }
 
 impl Entity {
-    /// The value of the first pair with this key.
+    /// The value of the last pair with this key: the game library receives
+    /// the pairs in order, so a repeated key ends up with its last value.
     pub fn get(&self, key: &str) -> Option<&str> {
         self.pairs
             .iter()
-            .find(|(k, _)| k == key)
+            .rfind(|(k, _)| k == key)
             .map(|(_, v)| v.as_str())
     }
 
@@ -99,6 +100,13 @@ mod tests {
 
         assert_eq!(entities.len(), 1);
         assert_eq!(entities[0].get("a"), Some("b"));
+    }
+
+    #[test]
+    fn repeated_key_keeps_last_value() {
+        let entities = parse_entities("{ \"style\" \"32\" \"style\" \"33\" }");
+
+        assert_eq!(entities[0].get("style"), Some("33"));
     }
 
     #[test]
