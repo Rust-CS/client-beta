@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 
 use glam::Vec3;
 use winit::application::ApplicationHandler;
-use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
+use winit::dpi::PhysicalPosition;
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -50,7 +51,14 @@ const STANDING_HALF_HEIGHT: f32 = 36.0;
 
 fn movement_sound(effects: &mut Effects, player: &Player) {
     let sound = if player.jumped {
-        ("player/pl_jump1.wav", 0.6)
+        (
+            if player.origin.x.to_bits() & 1 == 0 {
+                "player/pl_jump1.wav"
+            } else {
+                "player/pl_jump2.wav"
+            },
+            0.6,
+        )
     } else if player.landed >= 580.0 {
         ("player/pl_fallpain3.wav", 1.0)
     } else if player.landed >= 200.0 {
@@ -139,6 +147,74 @@ pub struct LivePlayer {
     samples: usize,
     jump_held: bool,
     last_sound_command: u32,
+    /// Previous viewmodel sequence for a short blend into the new pose.
+    view_blend: Option<ViewBlend>,
+}
+
+/// Hands fading from one weapon sequence into another.
+#[derive(Clone, Copy)]
+struct ViewBlend {
+    sequence: usize,
+    started: f32,
+    /// Sequence left behind, its frame, and when the change happened.
+    previous: Option<(usize, f32, f32)>,
+}
+
+fn live_view_transition(
+    blend: &mut Option<ViewBlend>,
+    model: Option<usize>,
+    studio: &StudioScene,
+    sequence: usize,
+    anim_time: f32,
+    time: f32,
+) -> Option<studio::pose::Transition> {
+    const BLEND: f32 = 0.2;
+    let Some(model) = model else {
+        *blend = None;
+        return None;
+    };
+    let studio_model = studio.models.get(model)?;
+    match blend {
+        Some(state) if state.sequence != sequence => {
+            let previous_sequence = state.sequence;
+            let previous_started = state.started;
+            let frame = studio::pose::sequence_frame(
+                studio_model,
+                &AnimationState {
+                    sequence: previous_sequence,
+                    anim_time: previous_started,
+                    frame_rate: 1.0,
+                    ..AnimationState::default()
+                },
+                anim_time.max(time),
+            );
+            *state = ViewBlend {
+                sequence,
+                started: anim_time,
+                previous: Some((previous_sequence, frame, time)),
+            };
+        }
+        Some(state) => {
+            state.started = anim_time;
+        }
+        None => {
+            *blend = Some(ViewBlend {
+                sequence,
+                started: anim_time,
+                previous: None,
+            });
+        }
+    }
+    blend.as_ref().and_then(|state| {
+        let (sequence, frame, started) = state.previous?;
+        let weight = 1.0 - (time - started) / BLEND;
+        (weight > 0.0).then_some(studio::pose::Transition {
+            sequence,
+            frame,
+            blending: [0; 2],
+            weight,
+        })
+    })
 }
 
 impl MapState {
@@ -155,16 +231,40 @@ impl MapState {
         let Some(weapons) = &mut self.weapons else {
             return Vec3::ZERO;
         };
-        if let Some((script, args)) = weapons.update(time, frame_time, input, shooter) {
-            self.effects.fire(
-                script,
-                &args,
-                true,
-                &self.world_trace,
-                &[],
-                time,
-                &self.sprites,
-            );
+        if let Some(event) = weapons.update(time, frame_time, input, shooter) {
+            match event {
+                crate::weapons::WeaponEvent::Fire { script, args } => {
+                    self.effects.fire(
+                        script,
+                        &args,
+                        true,
+                        &self.world_trace,
+                        &[],
+                        time,
+                        &self.sprites,
+                    );
+                }
+                crate::weapons::WeaponEvent::Sound { name, hit_check } => {
+                    let hit = hit_check && {
+                        let forward = crate::sprites::angle_vectors(shooter.angles).0;
+                        self.world_trace.trace(eyes, eyes + forward * 48.0).fraction < 1.0
+                    };
+                    let name = if hit {
+                        crate::effects::knife_hitwall_sound()
+                    } else {
+                        name
+                    };
+                    self.effects.play(
+                        name,
+                        crate::weapons::LOCAL_PLAYER,
+                        crate::sound::channel::WEAPON,
+                        None,
+                        1.0,
+                        crate::sound::ATTENUATION_NORMAL,
+                        100,
+                    );
+                }
+            }
         }
         let punch = weapons.punch();
         self.view_model = weapons.view_model(eyes, shooter.angles + punch, time, &self.studio);
@@ -200,6 +300,7 @@ impl MapState {
             camera.yaw = angles.y;
         }
         let (sequence, body, anim_time) = live.weapon_anim;
+        let weapon_sequence = usize::from(sequence);
         let state = &mut self.live_player;
         let solids = Self::movement_solids(&self.world_trace, &self.entities);
         let server = &demo.client().move_vars;
@@ -287,6 +388,14 @@ impl MapState {
             model_offset = self.view_motion.update(seconds, camera, &predicted);
             camera.origin.z += self.view_motion.bob;
         }
+        let transition = live_view_transition(
+            &mut state.view_blend,
+            model.filter(|_| state.playable),
+            &self.studio,
+            weapon_sequence,
+            anim_time,
+            seconds,
+        );
         self.view_model = model.filter(|_| state.playable).map(|model| ModelEntity {
             model,
             origin: camera.origin + model_offset,
@@ -298,13 +407,13 @@ impl MapState {
             skin: 0,
             body: i32::from(body),
             state: AnimationState {
-                sequence: usize::from(sequence),
+                sequence: weapon_sequence,
                 anim_time,
                 ..AnimationState::default()
             },
             gait: None,
             carried: None,
-            transition: None,
+            transition,
             number: None,
             view_model: true,
         });
@@ -346,7 +455,12 @@ impl MapState {
         let Some(weapons) = &self.weapons else {
             return Vec::new();
         };
-        let mut rects = crosshair(size, weapons.crosshair_gap(), style);
+        let gap = if settings.get("cl_dynamiccrosshair") == "1" {
+            weapons.crosshair_gap()
+        } else {
+            6.0
+        };
+        let mut rects = crosshair(size, gap, style);
         if let Some(clip) = weapons.clip() {
             let height = (size[1] / 18.0).round();
             rects.extend(number(
@@ -448,13 +562,20 @@ impl MapState {
 
     /// Draws the map as `camera` sees it at `seconds` since the map started.
     pub fn render(&mut self, renderer: &mut Renderer, camera: &Camera, seconds: f32) {
-        let (fov, volume, vsync) = {
+        let (fov, wide, volume, vsync) = {
             let settings = self.settings.borrow();
             (
                 settings.number("fov"),
+                settings.get("cl_widescreen_fov") == "1",
                 settings.number("volume"),
                 settings.vsync(),
             )
+        };
+        let aspect = renderer.aspect();
+        let fov = if wide {
+            (2.0 * ((fov.to_radians() * 0.5).tan() * aspect * 0.75).atan()).to_degrees()
+        } else {
+            fov
         };
         renderer.set_vsync(vsync);
         if let Some(sound) = &self.effects.sound {
@@ -468,7 +589,7 @@ impl MapState {
             forward,
             right,
             up: right.cross(forward),
-            view_projection: camera.view_projection(renderer.aspect(), fov),
+            view_projection: camera.view_projection(aspect, fov),
         };
 
         let visible = self.entities.visible(seconds, eye, forward);
@@ -713,6 +834,9 @@ pub struct App {
     held_keys: HashMap<String, String>,
     command: Option<Effect>,
     mouse_captured: bool,
+    mouse_uses_raw: bool,
+    previous_motion: [f32; 2],
+    wheel_key: Option<String>,
     last_frame: Instant,
     /// When the map was shown, the zero of light style animation.
     map_start: Instant,
@@ -756,6 +880,9 @@ impl App {
             held_keys: HashMap::new(),
             command: None,
             mouse_captured: false,
+            mouse_uses_raw: true,
+            previous_motion: [0.0; 2],
+            wheel_key: None,
             last_frame: now,
             map_start: now,
             start_seconds,
@@ -789,6 +916,16 @@ impl App {
 
     pub fn session(&self) -> crate::menu::Session {
         crate::menu::Session { active: true }
+    }
+
+    pub fn player_roster(&self) -> Vec<(String, String, i16, i16)> {
+        let Some(live) = &self.map.live else {
+            return Vec::new();
+        };
+        let Some(demo) = &self.map.demo else {
+            return Vec::new();
+        };
+        live.hud.roster(demo.client())
     }
 
     pub fn session_failed(&self) -> bool {
@@ -827,10 +964,32 @@ impl App {
         };
 
         if captured {
-            // Wayland supports Locked, X11 only Confined.
-            let grabbed = window
-                .set_cursor_grab(CursorGrabMode::Locked)
-                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            self.mouse_uses_raw = self.map.settings.borrow().get("m_rawinput") == "1";
+            let grabbed = if self.mouse_uses_raw {
+                window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            } else {
+                window
+                    .set_cursor_grab(CursorGrabMode::Confined)
+                    .and_then(|()| {
+                        let size = window.inner_size();
+                        window.set_cursor_position(PhysicalPosition::new(
+                            size.width / 2,
+                            size.height / 2,
+                        ))
+                    })
+                    .or_else(|_| {
+                        self.mouse_uses_raw = true;
+                        self.map
+                            .settings
+                            .borrow_mut()
+                            .print("Pointer warping is unavailable. Using device motion.");
+                        window
+                            .set_cursor_grab(CursorGrabMode::Locked)
+                            .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+                    })
+            };
             if let Err(err) = grabbed {
                 eprintln!("cannot capture the mouse: {err}");
                 return;
@@ -841,6 +1000,33 @@ impl App {
 
         window.set_cursor_visible(!captured);
         self.mouse_captured = captured;
+        self.previous_motion = [0.0; 2];
+    }
+
+    fn mouse_motion(&mut self, delta: [f32; 2]) {
+        if self.chatting() {
+            return;
+        }
+        let settings = self.map.settings.borrow();
+        if settings.get("mlook") != "1" && !self.held("+mlook") {
+            return;
+        }
+        let scale = MOUSE_DEGREES_PER_COUNT * settings.number("sensitivity");
+        let sign = if settings.get("m_reverse") == "1" {
+            -1.0
+        } else {
+            1.0
+        };
+        let [dx, dy] = if settings.get("m_filter") == "1" {
+            [
+                (delta[0] + self.previous_motion[0]) * 0.5,
+                (delta[1] + self.previous_motion[1]) * 0.5,
+            ]
+        } else {
+            delta
+        };
+        self.previous_motion = delta;
+        self.camera.turn(dy * scale * sign, -dx * scale);
     }
 
     /// Walks the player with the keys held, or flies in noclip.
@@ -893,17 +1079,24 @@ impl App {
                 );
                 self.camera.origin = player.eyes();
                 movement_sound(&mut self.map.effects, player);
-                // Counter-Strike's steps: only running on the ground is
-                // heard, a step every 0.3 seconds.
-                let speed = player.velocity.truncate().length();
+                // Counter-Strike's steps: running on ground, climbing, or
+                // moving through water, a step every 0.3 seconds.
+                let speed = player.velocity.length();
                 self.step_time -= seconds;
-                if player.on_ground && !player.ducked && speed > STEP_SPEED {
+                let stepping = player.ladder
+                    || player.water_level >= 2
+                    || (player.on_ground && !player.ducked && speed > STEP_SPEED);
+                if stepping && speed > 50.0 {
                     if self.step_time <= 0.0 {
                         self.step_time = STEP_INTERVAL;
                         let feet = player.origin - Vec3::Z * STANDING_HALF_HEIGHT;
-                        self.map
-                            .effects
-                            .footstep(&self.map.world_trace, feet, STEP_VOLUME);
+                        self.map.effects.footstep(
+                            &self.map.world_trace,
+                            feet,
+                            STEP_VOLUME,
+                            player.ladder,
+                            player.water_level,
+                        );
                     }
                 } else {
                     self.step_time = self.step_time.max(0.0);
@@ -1023,7 +1216,8 @@ impl App {
         };
         match action.as_str() {
             "+forward" | "+back" | "+moveleft" | "+moveright" | "+jump" | "+duck" | "+walk"
-            | "+attack" | "+reload" | "+use" | "+showscores" => {
+            | "+attack" | "+reload" | "+use" | "+showscores" | "+mlook" | "+left" | "+right"
+            | "+lookup" | "+lookdown" => {
                 if action == "+showscores"
                     && let Some(live) = &mut self.map.live
                 {
@@ -1031,6 +1225,7 @@ impl App {
                 }
                 self.held_keys.insert(key, action);
             }
+            "force_centerview" => self.camera.pitch = 0.0,
             "messagemode" => {
                 if let Some(live) = &mut self.map.live {
                     live.hud.chat = Some(String::new());
@@ -1121,6 +1316,44 @@ impl ApplicationHandler for App {
                 }
                 self.set_mouse_captured(false);
             }
+            WindowEvent::CursorMoved { position, .. }
+                if self.mouse_captured && !self.mouse_uses_raw =>
+            {
+                if let Some(window) = &self.window {
+                    let size = window.inner_size();
+                    let center = PhysicalPosition::new(
+                        f64::from(size.width / 2),
+                        f64::from(size.height / 2),
+                    );
+                    if position != center && window.set_cursor_position(center).is_ok() {
+                        self.mouse_motion([
+                            (position.x - center.x) as f32,
+                            (position.y - center.y) as f32,
+                        ]);
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.mouse_captured && !self.chatting() => {
+                let vertical = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(y),
+                    MouseScrollDelta::PixelDelta(position) => position.y,
+                };
+                if vertical != 0.0 {
+                    let key = if vertical > 0.0 {
+                        "WheelUp"
+                    } else {
+                        "WheelDown"
+                    }
+                    .to_owned();
+                    self.bound_input(key.clone(), true, false);
+                    // Keep held actions active through the next simulation frame.
+                    if let Some(previous) = self.wheel_key.replace(key.clone())
+                        && previous != key
+                    {
+                        self.bound_input(previous, false, false);
+                    }
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.chatting() {
                     return;
@@ -1137,6 +1370,10 @@ impl ApplicationHandler for App {
                 let now = Instant::now();
                 let seconds = (now - self.last_frame).as_secs_f32();
                 self.last_frame = now;
+                self.camera.turn(
+                    self.axis("+lookdown", "+lookup") * 150.0 * seconds.min(0.1),
+                    self.axis("+left", "+right") * 210.0 * seconds.min(0.1),
+                );
 
                 if self.map.live.is_some() {
                     let time = (now - self.map_start).as_secs_f32();
@@ -1174,23 +1411,20 @@ impl ApplicationHandler for App {
                 }
 
                 self.count_frame(now);
+                if let Some(key) = self.wheel_key.take() {
+                    self.bound_input(key, false, false);
+                }
             }
             _ => {}
         }
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        // Raw motion, unaffected by pointer acceleration or the window edge.
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
             && self.mouse_captured
-            && !self
-                .map
-                .live
-                .as_ref()
-                .is_some_and(|live| live.hud.chat.is_some())
+            && self.mouse_uses_raw
         {
-            let scale = MOUSE_DEGREES_PER_COUNT * self.map.settings.borrow().number("sensitivity");
-            self.camera.turn(dy as f32 * scale, -dx as f32 * scale);
+            self.mouse_motion([dx as f32, dy as f32]);
         }
     }
 

@@ -30,9 +30,6 @@ const REFRESH: usize = 8;
 const ADD: usize = 9;
 const REMOVE: usize = 10;
 const COMBO: usize = 11;
-const SLIDER: usize = 12;
-const VSYNC: usize = 13;
-const SIZE: usize = 14;
 const APPLY: usize = 25;
 const MAP: usize = 26;
 const FAVOURITE: usize = 17;
@@ -40,18 +37,26 @@ const SCROLL_UP: usize = 18;
 const SCROLL_DOWN: usize = 19;
 const SCROLL_IDS: [usize; 3] = [SCROLL, SCROLL_UP, SCROLL_DOWN];
 const TABS: usize = 20;
+const SERVER_TABS: &[&str] = &["Internet", "Favorites", "History", "LAN"];
 const HEADERS: usize = 30;
 const CHOICES: usize = 40;
 const ROWS: usize = 100;
 
-const TABS_LABELS: &[&str] = &["Keyboard", "Mouse", "Audio", "Video", "Multiplayer"];
-const COLORS: &[(&str, &str)] = &[
-    ("Green", "50 250 50"),
-    ("Red", "250 50 50"),
-    ("Blue", "50 100 250"),
-    ("Yellow", "250 250 50"),
-    ("White", "255 255 255"),
-];
+mod options;
+use options::*;
+
+pub(super) fn options_tab(value: &str) -> Option<usize> {
+    PAGES
+        .iter()
+        .position(|label| label.eq_ignore_ascii_case(value))
+}
+
+fn server_tab_index(value: &str) -> usize {
+    SERVER_TABS
+        .iter()
+        .position(|label| label.eq_ignore_ascii_case(value))
+        .unwrap_or(1)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
@@ -62,6 +67,7 @@ pub enum Kind {
     Loading,
     Quit,
     About,
+    Players,
 }
 
 impl Kind {
@@ -74,6 +80,7 @@ impl Kind {
             "loading" => Some(Self::Loading),
             "quit" => Some(Self::Quit),
             "about" => Some(Self::About),
+            "players" => Some(Self::Players),
             _ => None,
         }
     }
@@ -144,22 +151,31 @@ pub struct Utility {
     scroll: usize,
     max_scroll: usize,
     page: usize,
-    binding: Option<&'static str>,
+    binding: Option<(String, bool)>,
+    key_rows: Vec<(String, String)>,
+    selected_key: usize,
+    option_field: &'static str,
+    detail: usize,
+    logos: Vec<(String, PathBuf)>,
+    preview: Option<(String, Arc<Tga>)>,
+
     editing_favourite: bool,
     combo: bool,
     browser: Browser,
+    recent_servers: Vec<SocketAddr>,
     selected: Option<SocketAddr>,
     sort: ListPanel,
     rows: Vec<SocketAddr>,
     error: Option<String>,
     mouse_drag: Option<usize>,
     options: Option<(Settings, Settings)>,
-    option_layouts: [ResourceLayout; 5],
+    option_layouts: [ResourceLayout; 8],
     server_layout: ResourceLayout,
     create_layout: ResourceLayout,
     loading_layout: ResourceLayout,
     maps: Vec<String>,
     map_index: usize,
+    players: Vec<(String, String, i16, i16)>,
     pub loading: crate::live::Loading,
     clipboard: String,
     pointer: bool,
@@ -167,21 +183,9 @@ pub struct Utility {
 
 impl Utility {
     pub fn new(files: &GameFiles, client: Client) -> Self {
-        let mut theme = Theme::default();
-        for name in ["ClientScheme.res", "SourceScheme.res"] {
-            for path in [
-                files.platform_resource(&format!("resource/{name}")),
-                files.valve_fallback().find(&format!("resource/{name}")),
-                files.find(&format!("resource/{name}")),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if let Some(value) = load_resource(path) {
-                    theme.0.import(&value);
-                }
-            }
-        }
+        // GameUI uses TrackerScheme / ClassicPlus. Never load cstrike ClientScheme —
+        // that orange HUD scheme pollutes dialog colors.
+        let theme = Theme(super::gameui_scheme(files));
         let fonts = Fonts::custom(files, &theme.0);
         Self {
             kind: None,
@@ -210,9 +214,16 @@ impl Utility {
             max_scroll: 0,
             page: 0,
             binding: None,
+            key_rows: actions(files),
+            selected_key: 0,
+            option_field: "name",
+            detail: 0,
+            logos: files.spray_logos(),
+            preview: None,
             editing_favourite: false,
             combo: false,
             browser: Browser::default(),
+            recent_servers: Vec::new(),
             selected: None,
             sort: ListPanel::default(),
             rows: Vec::new(),
@@ -220,13 +231,22 @@ impl Utility {
             mouse_drag: None,
             options: None,
             option_layouts: [
+                "OptionsSubMultiplayer.res",
+                "", // Game (NextClient-specific; drawn from GAME rows)
                 "OptionsSubKeyboard.res",
                 "OptionsSubMouse.res",
                 "OptionsSubAudio.res",
                 "OptionsSubVideo.res",
-                "OptionsSubMultiplayer.res",
+                "OptionsSubVoice.res",
+                "OptionsSubMiscellaneous.res",
             ]
-            .map(|name| ResourceLayout::new(resource(files, name))),
+            .map(|name| {
+                ResourceLayout::new(if name.is_empty() {
+                    None
+                } else {
+                    resource(files, name).or_else(|| super::bundled_resource(name))
+                })
+            }),
             server_layout: ResourceLayout::new(
                 files
                     .platform_resource("servers/DialogServerBrowser.res")
@@ -239,10 +259,15 @@ impl Utility {
             loading_layout: ResourceLayout::new(resource(files, "LoadingDialogNoBanner.res")),
             maps: files.installed_maps(),
             map_index: 0,
+            players: Vec::new(),
             loading: Default::default(),
             clipboard: String::new(),
             pointer: false,
         }
+    }
+
+    pub fn set_players(&mut self, players: Vec<(String, String, i16, i16)>) {
+        self.players = players;
     }
 
     pub fn open(&mut self, kind: Kind) {
@@ -258,8 +283,19 @@ impl Utility {
                 self.input.focus = Some(FIELD);
             }
             Kind::Options => {
-                let client = self.client.borrow();
-                self.options = Some((client.options_snapshot(), client.options_snapshot()));
+                {
+                    let client = self.client.borrow();
+                    self.options = Some((client.options_snapshot(), client.options_snapshot()));
+                }
+                self.selected_key = self
+                    .key_rows
+                    .iter()
+                    .position(|(key, _)| key != "blank")
+                    .unwrap_or(0);
+                self.options_page(0);
+            }
+            Kind::Servers => {
+                self.page = server_tab_index(self.client.borrow().get("ui_server_tab"));
             }
             Kind::Loading => self.input.focus = Some(CANCEL),
             _ => {}
@@ -285,13 +321,17 @@ impl Utility {
     }
 
     pub fn refresh(&mut self) {
-        let lan = self.page == 1;
         let empty = Default::default();
         let client = self.client.borrow();
-        let result = self
-            .browser
-            .refresh(if lan { &empty } else { &client.favourites }, lan);
-        if lan {
+        let result = match self.page {
+            1 => self.browser.refresh(&client.favourites, false),
+            3 => self.browser.refresh(&empty, true),
+            _ => {
+                self.browser.servers.clear();
+                Ok(())
+            }
+        };
+        if self.page == 3 {
             self.selected = None;
         }
         self.error = result.err().map(|error| error.to_string());
@@ -304,15 +344,33 @@ impl Utility {
         self.caret = Instant::now();
     }
 
-    fn options_page(&mut self, page: usize) {
+    pub fn options_page(&mut self, page: usize) {
         self.page = page;
+        self.detail = 0;
         self.scroll = 0;
+        self.max_scroll = 0;
         self.combo = false;
         self.error = None;
-        if page == 4 {
-            let name = self.options.as_ref().unwrap().1.get("name").to_owned();
-            self.replace(&name);
+        if page == PAGE_MULTIPLAYER {
+            self.load_option_field("name");
         }
+    }
+
+    fn load_option_field(&mut self, key: &'static str) {
+        self.option_field = key;
+        let value = self.options.as_ref().unwrap().1.get(key).to_owned();
+        self.replace(&value);
+    }
+
+    fn save_option_field(&mut self) {
+        if self.page == PAGE_MULTIPLAYER && self.detail == 0 {
+            let value = self.field.text().to_owned();
+            self.set(self.option_field, &value);
+        }
+    }
+
+    fn option(&self, id: usize) -> Option<&'static OptionRow> {
+        controls(self.page, self.detail).get(id.checked_sub(CONTROLS)?)
     }
 
     fn set(&mut self, key: &str, value: &str) {
@@ -323,10 +381,7 @@ impl Utility {
     }
 
     fn apply_options(&mut self) {
-        if self.page == 4 {
-            let name = self.field.text().to_owned();
-            self.set("name", &name);
-        }
+        self.save_option_field();
         if self.error.is_none()
             && let Some((before, draft)) = &mut self.options
             && !before.same_options(draft)
@@ -336,26 +391,17 @@ impl Utility {
         }
     }
 
-    fn slider(&self) -> (&'static str, f32, f32, f32, &'static str) {
-        match self.page {
-            1 => ("sensitivity", 0.1, 20.0, 0.1, "Mouse sensitivity"),
-            2 => ("volume", 0.0, 1.0, 0.01, "Master volume"),
-            3 => ("fov", 60.0, 120.0, 1.0, "Horizontal field of view"),
-            _ => ("rate", 1000.0, 100000.0, 1000.0, "Network rate (bytes/s)"),
-        }
-    }
-
-    fn set_slider(&mut self, fraction: f32) {
-        let (key, min, max, step, _) = self.slider();
-        let value = ((min + (max - min) * fraction.clamp(0.0, 1.0)) / step).round() * step;
-        self.set(
-            key,
-            &if key == "rate" {
+    fn set_slider(&mut self, id: usize, fraction: f32) {
+        if let Some(OptionRow(key, _, _, Control::Range(min, max, step))) = self.option(id) {
+            let value =
+                (min + ((max - min) * fraction.clamp(0.0, 1.0) / step).round() * step).min(*max);
+            let value = if *key == "rate" {
                 format!("{value:.0}")
             } else {
                 format!("{value:.2}")
-            },
-        );
+            };
+            self.set(key, &value);
+        }
     }
 
     fn adjust(&mut self, id: usize, direction: f32) -> bool {
@@ -368,12 +414,15 @@ impl Utility {
                 }
                 .min(self.max_scroll);
             }
-            SLIDER => {
-                let (key, min, max, step, _) = self.slider();
-                let value = self.client.borrow().number(key);
-                self.set_slider((value + step * direction - min) / (max - min));
+            _ => {
+                if let Some(OptionRow(key, _, _, Control::Range(min, max, step))) = self.option(id)
+                {
+                    let value = self.options.as_ref().unwrap().1.number(key);
+                    self.set_slider(id, (value + step * direction - min) / (max - min));
+                } else {
+                    return false;
+                }
             }
-            _ => return false,
         }
         true
     }
@@ -382,8 +431,11 @@ impl Utility {
         let Some(r) = self.targets.iter().find(|t| t.id == id).map(|t| t.clip) else {
             return;
         };
-        if id == SLIDER {
-            self.set_slider((self.point[0] - r.x - 6.0) / (r.w - 12.0).max(1.0));
+        if matches!(
+            self.option(id),
+            Some(OptionRow(_, _, _, Control::Range(..)))
+        ) {
+            self.set_slider(id, (self.point[0] - r.x - 6.0) / (r.w - 12.0).max(1.0));
         } else if id == SCROLL {
             let mut f = ((self.point[1] - r.y) / r.h.max(1.0)).clamp(0.0, 1.0);
             if matches!(self.kind, Some(Kind::Console)) {
@@ -395,13 +447,8 @@ impl Utility {
 
     fn action(&mut self, id: usize) -> Option<Action> {
         let kind = self.kind?;
-        if let Some(command) = self.binding {
-            if id == CANCEL || id == CLOSE {
-                self.binding = None;
-            } else if id == OK {
-                if let Some((_, draft)) = &mut self.options {
-                    draft.unbind_command(command);
-                }
+        if self.binding.is_some() {
+            if matches!(id, CANCEL | CLOSE) {
                 self.binding = None;
             }
             return None;
@@ -416,8 +463,9 @@ impl Utility {
                             client.persist();
                         }
                         self.selected = Some(address);
+                        self.remember_server(address);
                         self.editing_favourite = false;
-                        self.page = 0;
+                        self.page = 1;
                         self.refresh();
                     }
                     Err(error) => self.error = Some(error.into()),
@@ -484,17 +532,10 @@ impl Utility {
                 return client.user_command(&line).map(Action::Command);
             }
             Kind::Options => match id {
-                TABS..=24 => {
-                    let page = id - TABS;
-                    if self.page == 4 && page != 4 {
-                        let name = self.field.text().to_owned();
-                        self.set("name", &name);
-                        if self.error.is_some() {
-                            return None;
-                        }
-                    }
-                    if self.page != page {
-                        self.options_page(page);
+                OPTION_TABS..=OPTION_TAB_LAST => {
+                    self.save_option_field();
+                    if self.error.is_none() && self.page != id - OPTION_TABS {
+                        self.options_page(id - OPTION_TABS);
                     }
                 }
                 OK | APPLY => {
@@ -503,29 +544,85 @@ impl Utility {
                         self.close();
                     }
                 }
-                FIELD if self.page == 4 => {
-                    let name = self.field.text().to_owned();
-                    self.set("name", &name);
+                FIELD => self.save_option_field(),
+                NAME | PASSWORD => {
+                    self.save_option_field();
+                    if self.error.is_none() {
+                        self.load_option_field(if id == NAME { "name" } else { "_pw" });
+                        self.input.focus = Some(FIELD);
+                    }
                 }
-                VSYNC => {
-                    let enabled = self.options.as_ref().unwrap().1.get("vsync") == "1";
-                    self.set("vsync", if enabled { "0" } else { "1" });
+                CROSSHAIR | RADAR | ADVANCED => {
+                    self.save_option_field();
+                    if self.error.is_none() {
+                        self.detail = id;
+                    }
                 }
-                SIZE..=16 => self.set("crosshair_size", ["0.75", "1", "1.5"][id - SIZE]),
-                COMBO => self.combo = !self.combo,
-                CHOICES..=44 => {
-                    self.set("crosshair_color", COLORS[id - CHOICES].1);
-                    self.combo = false;
-                    self.input.focus = Some(COMBO);
+                BACK => self.options_page(0),
+                LOGO if !self.logos.is_empty() => {
+                    let current = self.options.as_ref().unwrap().1.get("cl_logofile");
+                    let next = self
+                        .logos
+                        .iter()
+                        .position(|(name, _)| name == current)
+                        .map_or(0, |index| (index + 1) % self.logos.len());
+                    let name = self.logos[next].0.clone();
+                    self.set("cl_logofile", &name);
                 }
-                ROWS.. if self.page == 0 => {
-                    self.binding = key_actions().nth(id - ROWS).map(|&(_, command, _)| command);
-                    self.input.focus = None;
+                DEFAULTS => self.options.as_mut().unwrap().1.reset_binds(),
+                EDIT_KEY | ALTERNATE | CLEAR_KEY => {
+                    if let Some((command, _)) = self.key_rows.get(self.selected_key)
+                        && command != "blank"
+                    {
+                        if id == CLEAR_KEY {
+                            self.options.as_mut().unwrap().1.unbind_command(command);
+                        } else {
+                            self.binding = Some((command.clone(), id == ALTERNATE));
+                            self.input.focus = None;
+                        }
+                    }
+                }
+                MIC_TEST => self
+                    .client
+                    .borrow_mut()
+                    .print("Microphone testing is unavailable."),
+                id if self.page == PAGE_KEYBOARD
+                    && (ALTERNATE_ROWS..OPTION_TABS).contains(&id) =>
+                {
+                    let line = id - ALTERNATE_ROWS;
+                    if let Some((command, _)) = self.key_rows.get(line)
+                        && command != "blank"
+                    {
+                        self.selected_key = line;
+                        self.binding = Some((command.clone(), true));
+                        self.input.focus = None;
+                    }
+                }
+                ROWS..ALTERNATE_ROWS if self.page == PAGE_KEYBOARD => {
+                    self.selected_key = id - ROWS
+                }
+                CONTROLS.. => {
+                    if let Some(OptionRow(key, _, _, kind)) = self.option(id) {
+                        let current = self.options.as_ref().unwrap().1.get(key);
+                        match kind {
+                            Control::Toggle => {
+                                self.set(key, if current == "1" { "0" } else { "1" })
+                            }
+                            Control::Choice(values) => {
+                                let next = values
+                                    .iter()
+                                    .position(|value| *value == current)
+                                    .map_or(0, |index| (index + 1) % values.len());
+                                self.set(key, values[next]);
+                            }
+                            Control::Range(..) => {}
+                        }
+                    }
                 }
                 _ => {}
             },
             Kind::Servers => match id {
-                TABS..=21 => {
+                id if (TABS..TABS + SERVER_TABS.len()).contains(&id) => {
                     self.page = id - TABS;
                     self.scroll = 0;
                     self.selected = None;
@@ -559,22 +656,34 @@ impl Utility {
                 }
                 OK => {
                     if let Some(address) = self.selected {
+                        self.remember_server(address);
                         return Some(Action::Command(Effect::Connect(address)));
                     }
                 }
                 ROWS.. => self.selected = self.rows.get(id - ROWS).copied(),
                 _ => {}
             },
-            Kind::Create | Kind::Loading | Kind::Quit | Kind::Console | Kind::About => {}
+            Kind::Create | Kind::Loading | Kind::Quit | Kind::Console | Kind::About
+            | Kind::Players => {}
         }
         None
     }
 
+    fn remember_server(&mut self, address: SocketAddr) {
+        self.recent_servers.retain(|entry| *entry != address);
+        self.recent_servers.insert(0, address);
+        self.recent_servers.truncate(32);
+    }
+
+    fn history_servers(&self) -> Vec<SocketAddr> {
+        self.recent_servers.clone()
+    }
+
     fn bind(&mut self, key: &str) {
-        if let Some(command) = self.binding.take()
+        if let Some((command, alternate)) = self.binding.take()
             && let Some((_, draft)) = &mut self.options
         {
-            draft.rebind(key, command);
+            draft.rebind(key, &command, alternate);
         }
     }
 
@@ -630,6 +739,10 @@ impl Utility {
                     MouseScrollDelta::LineDelta(_, y) => *y * 3.0,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 / 15.0,
                 };
+                if self.binding.is_some() && amount != 0.0 {
+                    self.bind(if amount > 0.0 { "WheelUp" } else { "WheelDown" });
+                    return None;
+                }
                 let amount = if matches!(self.kind, Some(Kind::Console)) {
                     amount
                 } else {
@@ -670,7 +783,13 @@ impl Utility {
                 if down {
                     match self.input.hover {
                         Some(id @ (DRAG | RESIZE)) => self.frame.grab(id == RESIZE, self.point),
-                        Some(id @ (SLIDER | SCROLL)) => {
+                        Some(id)
+                            if id == SCROLL
+                                || matches!(
+                                    self.option(id),
+                                    Some(OptionRow(_, _, _, Control::Range(..)))
+                                ) =>
+                        {
                             self.mouse_drag = Some(id);
                             self.drag_control(id);
                         }
@@ -682,8 +801,7 @@ impl Utility {
                     }
                 } else {
                     self.end_drag();
-                    if let Some(id) = activated.filter(|id| !matches!(*id, FIELD | SLIDER | SCROLL))
-                    {
+                    if let Some(id) = activated.filter(|id| !matches!(*id, FIELD | SCROLL)) {
                         return self.action(id);
                     }
                 }
@@ -934,7 +1052,7 @@ impl Utility {
         let reference = rect(0.0, 0.0, 1280.0, 720.0);
         let dimensions = match kind {
             Kind::Console => [560.0, 400.0],
-            Kind::Options => [540.0, 430.0],
+            Kind::Options => [599.0, 466.0],
             Kind::Servers => {
                 let frame = self.server_layout.bounds(
                     "CServerBrowserDialog",
@@ -943,22 +1061,24 @@ impl Utility {
                 );
                 [frame.w, frame.h]
             }
-            Kind::Create => [380.0, 286.0],
+            Kind::Create => [384.0, 300.0],
             Kind::Loading => {
                 let frame = self.loading_layout.bounds(
                     "LoadingDialog",
                     reference,
-                    rect(0.0, 0.0, 380.0, 112.0),
+                    rect(0.0, 0.0, 400.0, 120.0),
                 );
-                [frame.w, frame.h]
+                [frame.w.max(400.0), frame.h.max(120.0)]
             }
             Kind::Quit => [320.0, 125.0],
             Kind::About => [340.0, 135.0],
+            Kind::Players => [420.0, 280.0],
         };
         let modal = self.editing_favourite || self.binding.is_some();
         let minimum = match kind {
             Kind::Console => [340.0, 190.0],
             Kind::Servers => [460.0, 260.0],
+            Kind::Players => [360.0, 220.0],
             _ => dimensions,
         };
         let scale = fit_scale(size, dpi, minimum.map(|dimension| dimension + 16.0));
@@ -988,29 +1108,40 @@ impl Utility {
         let title = match kind {
             Kind::Console => "Console",
             Kind::Options => "Options",
-            Kind::Servers => "Servers",
+            Kind::Servers => "Server Browser",
             Kind::Create => "Create Server",
             Kind::Loading => "Loading…",
             Kind::Quit => "Quit Game",
             Kind::About => "About RustClient",
+            Kind::Players => "Current Players",
         };
         if matches!(kind, Kind::Loading | Kind::Quit) {
             widgets.fill(screen, [0, 0, 0, 105]);
         }
         let resize = matches!(kind, Kind::Console | Kind::Servers).then_some(RESIZE);
-        let body = widgets.frame(
-            bounds,
-            title,
-            (DRAG, CLOSE, resize),
-            if modal { 0.0 } else { fade },
-        );
+        let body = if matches!(kind, Kind::Options) {
+            options::frame(
+                &mut widgets,
+                bounds,
+                self.page,
+                if modal { 0.0 } else { fade },
+            )
+        } else {
+            widgets.frame(
+                bounds,
+                title,
+                (DRAG, Some(CLOSE), resize),
+                if modal { 0.0 } else { fade },
+            )
+        };
         let client = self.client.borrow();
         let settings = self.options.as_ref().map_or(&*client, |(_, draft)| draft);
         let mut field = None;
+        let mut logo_draw = None;
         match kind {
             Kind::Console => {
-                let well = rect(body.x, body.y, body.w, body.h - 33.0);
-                widgets.inset(well);
+                let well = rect(body.x, body.y, body.w, body.h - 32.0);
+                widgets.list_panel(well);
                 let scroll = rect(well.x + well.w - 17.0, well.y + 2.0, 15.0, well.h - 4.0);
                 let lines = ((well.h - 8.0) / console_row).max(1.0) as usize;
                 let cols = ((well.w - 26.0) / (console_row * 0.54)).max(12.0) as usize;
@@ -1042,148 +1173,433 @@ impl Utility {
                     lines,
                     wrapped.len(),
                 );
-                field = Some(rect(body.x, body.y + body.h - 26.0, body.w - 88.0, 25.0));
+                field = Some(rect(body.x, body.y + body.h - 26.0, body.w - 80.0, 24.0));
                 widgets.button(
                     OK,
-                    rect(body.x + body.w - 80.0, body.y + body.h - 26.0, 80.0, 25.0),
+                    rect(body.x + body.w - 72.0, body.y + body.h - 26.0, 72.0, 24.0),
                     "Submit",
                     false,
                     "Run command",
                 );
             }
             Kind::Options => {
-                let content = widgets.property_sheet(
-                    rect(body.x, body.y, body.w, body.h - 39.0),
-                    TABS,
-                    TABS_LABELS,
-                    self.page,
-                );
+                let content = body;
                 let layout = &self.option_layouts[self.page];
-                if self.page == 0 {
-                    let list = layout.bounds("listpanel_keybindlist", content, content);
-                    self.max_scroll = keyboard_list(&mut widgets, list, settings, self.scroll, row);
+                let x = content.x;
+                let y = content.y;
+                if self.page == PAGE_KEYBOARD {
+                    self.max_scroll = keyboard(
+                        &mut widgets,
+                        rect(content.x, content.y, content.w, content.h - 36.0),
+                        settings,
+                        &self.key_rows,
+                        self.scroll,
+                        self.selected_key,
+                    );
                     self.scroll = self.scroll.min(self.max_scroll);
-                } else {
-                    let (key, min, max, _, label) = self.slider();
-                    let y = content.y + if self.page == 4 { 95.0 } else { 12.0 };
-                    let label_bounds = rect(content.x + 12.0, y, content.w - 20.0, row);
-                    let slider = rect(
-                        content.x + 12.0,
-                        y + row + 3.0,
-                        (content.w - 90.0).min(330.0),
-                        row,
+                    let use_defaults = layout.bounds(
+                        "UseDefaults",
+                        content,
+                        rect(content.x + 12.0, content.y + content.h - 30.0, 105.0, 24.0),
                     );
-                    let (label_bounds, slider) = match self.page {
-                        1 => (
-                            layout.bounds("Label3", content, label_bounds),
-                            layout.bounds("Slider", content, slider),
-                        ),
-                        2 => (
-                            layout.bounds("sfx label", content, label_bounds),
-                            layout.bounds("SFX Slider", content, slider),
-                        ),
-                        _ => (label_bounds, slider),
-                    };
-                    widgets.label(label_bounds, label, Role::Normal);
-                    widgets.slider(
-                        SLIDER,
-                        slider,
-                        (settings.number(key) - min) / (max - min),
-                        label,
+                    let clear = layout.bounds(
+                        "ClearKeyButton",
+                        content,
+                        rect(content.x + 408.0, content.y + content.h - 30.0, 84.0, 24.0),
                     );
-                    widgets.label(
-                        rect(slider.x + slider.w + 8.0, slider.y, 50.0, slider.h),
-                        settings.get(key),
-                        Role::Normal,
+                    let edit = layout.bounds(
+                        "ChangeKeyButton",
+                        content,
+                        rect(content.x + 310.0, content.y + content.h - 30.0, 84.0, 24.0),
                     );
-                    if self.page == 3 {
-                        let vsync = layout.bounds(
-                            "VSync",
-                            content,
-                            rect(content.x + 12.0, content.y + 164.0, content.w - 24.0, row),
-                        );
-                        widgets.toggle(
-                            VSYNC,
-                            vsync,
-                            "Wait for vertical sync",
-                            settings.get("vsync") == "1",
-                            false,
-                        );
-                        let y = slider.y + row + 12.0;
+                    widgets.button(DEFAULTS, use_defaults, "Use Defaults", false, "");
+                    widgets.button(EDIT_KEY, edit, "Edit key", false, "");
+                    widgets.button(CLEAR_KEY, clear, "Clear Key", false, "");
+                }
+                if self.page == PAGE_MULTIPLAYER && self.detail == 0 {
+                    let name_label = layout.bounds(
+                        "NameLabel",
+                        content,
+                        rect(content.x + 40.0, content.y + 28.0, 150.0, 24.0),
+                    );
+                    let name_entry = layout.bounds(
+                        "NameEntry",
+                        content,
+                        rect(content.x + 40.0, content.y + 52.0, 196.0, 24.0),
+                    );
+                    widgets.label(name_label, "Player name", Role::Normal);
+                    if self.option_field == "name" {
+                        field = Some(name_entry);
+                    } else {
+                        widgets.text_entry(NAME, name_entry, "");
                         widgets.label(
-                            rect(content.x + 12.0, y, content.w - 24.0, row),
-                            "Crosshair size",
+                            rect(
+                                name_entry.x + 5.0,
+                                name_entry.y,
+                                name_entry.w - 10.0,
+                                name_entry.h,
+                            ),
+                            settings.get("name"),
                             Role::Normal,
                         );
-                        for (i, (name, value)) in
-                            [("Small", 0.875), ("Medium", 1.25), ("Large", f32::INFINITY)]
-                                .into_iter()
-                                .enumerate()
-                        {
-                            let actual = settings.number("crosshair_size");
-                            let previous = [0.0, 0.875, 1.25][i];
-                            widgets.toggle(
-                                SIZE + i,
-                                rect(content.x + 12.0 + i as f32 * 86.0, y + row, 82.0, row),
-                                name,
-                                (previous..value).contains(&actual),
-                                true,
+                    }
+                    let password_label = layout.bounds(
+                        "PasswordLabel",
+                        content,
+                        rect(content.x + 282.0, content.y + 28.0, 150.0, 24.0),
+                    );
+                    let password_entry = layout.bounds(
+                        "PasswordEntry",
+                        content,
+                        rect(content.x + 282.0, content.y + 52.0, 192.0, 24.0),
+                    );
+                    if password_entry.w > 0.0 {
+                        widgets.label(password_label, "Admin/VIP password", Role::Normal);
+                        if self.option_field == "_pw" {
+                            field = Some(password_entry);
+                        } else {
+                            widgets.text_entry(PASSWORD, password_entry, "");
+                            let hidden = "•".repeat(settings.get("_pw").chars().count());
+                            widgets.label(
+                                rect(
+                                    password_entry.x + 5.0,
+                                    password_entry.y,
+                                    password_entry.w - 10.0,
+                                    password_entry.h,
+                                ),
+                                &hidden,
+                                Role::Normal,
                             );
                         }
-                        let selector = rect(content.x + 12.0, y + row * 2.0 + 6.0, 164.0, row);
-                        let color = COLORS
+                    }
+                    let spray_label = layout.bounds(
+                        "Label2",
+                        content,
+                        rect(content.x + 40.0, content.y + 94.0, 150.0, 24.0),
+                    );
+                    widgets.label(spray_label, "Spraypaint image", Role::Normal);
+                    let preview_area = layout.bounds(
+                        "LogoImage",
+                        content,
+                        rect(content.x + 40.0, content.y + 120.0, 64.0, 64.0),
+                    );
+                    widgets.inset(preview_area);
+                    let name = settings.get("cl_logofile");
+                    let color = settings.get("cl_logocolor");
+                    let preview_key = format!("spray:{name}:{color}");
+                    if self
+                        .preview
+                        .as_ref()
+                        .is_none_or(|(key, _)| *key != preview_key)
+                    {
+                        self.preview = self
+                            .logos
                             .iter()
-                            .find(|(_, value)| *value == settings.get("crosshair_color"))
-                            .map_or("Custom", |(name, _)| name);
-                        widgets.combo_box(COMBO, selector, color, self.combo);
-                        if self.combo {
-                            // Open upwards so all entries stay inside the frame at the default size.
-                            for (i, (name, _)) in COLORS.iter().enumerate() {
-                                widgets.button(
-                                    CHOICES + i,
-                                    rect(
-                                        selector.x,
-                                        selector.y - (COLORS.len() - i) as f32 * row,
-                                        selector.w,
-                                        row,
-                                    ),
-                                    name,
-                                    *name == color,
-                                    "",
+                            .find(|(logo, _)| logo == name)
+                            .and_then(|(_, path)| std::fs::read(path).ok())
+                            .and_then(|bytes| logo(&bytes, color))
+                            .map(|image| (preview_key, Arc::new(image)));
+                    }
+                    if let Some((key, image)) = &self.preview {
+                        logo_draw = Some(Draw {
+                            clip: preview_area,
+                            paint: Paint::Image(preview_area, key.clone(), image.clone()),
+                        });
+                    }
+                    let spray_list = layout.bounds(
+                        "SpraypaintList",
+                        content,
+                        rect(content.x + 112.0, content.y + 120.0, 124.0, 24.0),
+                    );
+                    let spray_color = layout.bounds(
+                        "SpraypaintColor",
+                        content,
+                        rect(content.x + 112.0, content.y + 160.0, 124.0, 24.0),
+                    );
+                    widgets.button(
+                        LOGO,
+                        spray_list,
+                        &format!("{name}  ▾"),
+                        false,
+                        "Select next spray",
+                    );
+                    let advanced = layout.bounds(
+                        "Advanced",
+                        content,
+                        rect(content.x + 40.0, content.y + 260.0, 120.0, 24.0),
+                    );
+                    widgets.button(ADVANCED, advanced, "Advanced...", false, "");
+                    let crosshair = layout.bounds(
+                        "CrosshairSettings",
+                        content,
+                        rect(content.x + 283.0, content.y + 118.0, 192.0, 24.0),
+                    );
+                    let radar = layout.bounds(
+                        "HudRadar",
+                        content,
+                        rect(content.x + 283.0, content.y + 150.0, 192.0, 24.0),
+                    );
+                    widgets.button(CROSSHAIR, crosshair, "Crosshair settings...", false, "");
+                    widgets.button(RADAR, radar, "HUD Radar...", false, "");
+                    let note = layout.bounds(
+                        "Label3",
+                        content,
+                        rect(content.x + 40.0, content.y + 188.0, 400.0, 40.0),
+                    );
+                    widgets.label(
+                        note,
+                        "Spraypaint images must be 256x256 and under 64KB.",
+                        Role::Normal,
+                    );
+                    let _ = spray_color;
+                }
+                if self.detail != 0 {
+                    let label = match self.detail {
+                        CROSSHAIR => "Crosshair settings",
+                        RADAR => "HUD Radar",
+                        _ => "Advanced",
+                    };
+                    widgets.label(rect(x, y, 300.0, 24.0), label, Role::Title);
+                    widgets.button(
+                        BACK,
+                        rect(x, content.y + content.h - 26.0, 90.0, 24.0),
+                        "Back",
+                        false,
+                        "",
+                    );
+                }
+                for (i, spec @ OptionRow(key, label, resource_name, kind)) in
+                    controls(self.page, self.detail).iter().enumerate()
+                {
+                    let (fallback, inline) = match (self.page, self.detail, kind) {
+                        (PAGE_MULTIPLAYER, 0, _) => (
+                            layout.bounds(
+                                "SpraypaintColor",
+                                content,
+                                rect(content.x + 112.0, content.y + 160.0, 124.0, 24.0),
+                            ),
+                            false,
+                        ),
+                        (PAGE_GAME, _, Control::Toggle) => {
+                            if i == 0 {
+                                widgets.label(
+                                    rect(content.x + 24.0, content.y + 8.0, 280.0, 22.0),
+                                    "Gameplay",
+                                    Role::Title,
                                 );
                             }
+                            let top = content.y + 36.0 + i as f32 * 28.0;
+                            (rect(content.x + 24.0, top, 360.0, 24.0), false)
                         }
-                    }
-                    if self.page == 4 {
+                        (PAGE_GAME, _, _) => {
+                            (rect(content.x + 24.0, content.y + 212.0, 360.0, 24.0), true)
+                        }
+                        (PAGE_MOUSE, _, Control::Toggle) => {
+                            let top = content.y + 8.0 + i as f32 * 22.0;
+                            options::caption(
+                                &mut widgets,
+                                rect(content.x + 166.0, top, 335.0, 22.0),
+                                resource_name,
+                                [160, 170, 149, 255],
+                            );
+                            (rect(content.x, top, 166.0, 22.0), false)
+                        }
+                        (PAGE_MOUSE, _, _) => {
+                            (rect(content.x, content.y + 197.0, 328.0, 23.0), true)
+                        }
+                        (PAGE_MISC, _, Control::Choice(_)) => (
+                            rect(content.x + [40.0, 249.0][i], content.y + 52.0, 160.0, 24.0),
+                            true,
+                        ),
+                        (PAGE_MISC, _, _) => (
+                            rect(content.x + 240.0, content.y + 96.0, 312.0, 24.0),
+                            false,
+                        ),
+                        (PAGE_AUDIO, _, Control::Range(..)) => {
+                            let n = controls(self.page, self.detail)
+                                .iter()
+                                .take(i)
+                                .filter(|row| matches!(row.3, Control::Range(..)))
+                                .count();
+                            (rect(content.x, content.y + 28.0 + n as f32 * 64.0, 280.0, 24.0), true)
+                        }
+                        (PAGE_AUDIO, _, Control::Choice(_)) => {
+                            (rect(content.x + 320.0, content.y + 52.0, 160.0, 24.0), true)
+                        }
+                        (PAGE_VOICE, _, Control::Toggle) => {
+                            let n = controls(self.page, self.detail)
+                                .iter()
+                                .take(i)
+                                .filter(|row| matches!(row.3, Control::Toggle))
+                                .count();
+                            (rect(content.x, content.y + 8.0 + n as f32 * 24.0, 280.0, 22.0), false)
+                        }
+                        (PAGE_VOICE, _, Control::Range(..)) => {
+                            let n = controls(self.page, self.detail)
+                                .iter()
+                                .take(i)
+                                .filter(|row| matches!(row.3, Control::Range(..)))
+                                .count();
+                            (rect(content.x, content.y + 72.0 + n as f32 * 56.0, 360.0, 24.0), true)
+                        }
+                        (PAGE_VIDEO, _, Control::Toggle) => {
+                            let n = controls(self.page, self.detail)
+                                .iter()
+                                .take(i)
+                                .filter(|row| matches!(row.3, Control::Toggle))
+                                .count();
+                            (
+                                rect(content.x + 318.0, content.y + 10.0 + n as f32 * 22.0, 230.0, 22.0),
+                                false,
+                            )
+                        }
+                        (PAGE_VIDEO, _, Control::Choice(_)) => {
+                            let n = controls(self.page, self.detail)
+                                .iter()
+                                .take(i)
+                                .filter(|row| matches!(row.3, Control::Choice(_)))
+                                .count();
+                            (
+                                rect(content.x + 8.0, content.y + 28.0 + n as f32 * 48.0, 200.0, 24.0),
+                                true,
+                            )
+                        }
+                        (PAGE_VIDEO, _, Control::Range(..)) => {
+                            let n = controls(self.page, self.detail)
+                                .iter()
+                                .take(i)
+                                .filter(|row| matches!(row.3, Control::Range(..)))
+                                .count();
+                            (
+                                rect(content.x + 8.0, content.y + 188.0 + n as f32 * 48.0, 260.0, 23.0),
+                                true,
+                            )
+                        }
+                        (_, _, _) => (
+                            rect(content.x + 158.0, content.y + 32.0 + i as f32 * 49.0, 294.0, 24.0),
+                            false,
+                        ),
+                    };
+                    let r = layout.bounds(resource_name, content, fallback);
+                    if !inline
+                        && !matches!(kind, Control::Toggle)
+                        && !(self.page == PAGE_MULTIPLAYER && self.detail == 0)
+                    {
                         widgets.label(
-                            layout.bounds(
-                                "NameLabel",
-                                content,
-                                rect(content.x + 12.0, content.y + 10.0, 150.0, row),
+                            rect(
+                                content.x + 3.0,
+                                r.y,
+                                (r.x - content.x - 9.0).max(0.0),
+                                r.h.min(24.0),
                             ),
-                            "Player name",
+                            label,
                             Role::Normal,
                         );
-                        field = Some(layout.bounds(
-                            "NameEntry",
-                            content,
-                            rect(content.x + 12.0, content.y + 13.0 + row, 196.0, 24.0),
-                        ));
                     }
+                    draw_control(&mut widgets, CONTROLS + i, r, spec, settings, inline);
+                    if self.page == PAGE_MOUSE && matches!(kind, Control::Range(..)) {
+                        for (offset, label) in [(0.0, "0.20"), (228.0, "20.00")] {
+                            options::caption(
+                                &mut widgets,
+                                rect(r.x + offset, r.y + 24.0, 45.0, 20.0),
+                                label,
+                                [164, 175, 166, 255],
+                            );
+                        }
+                    }
+                    if self.page == PAGE_VIDEO && matches!(kind, Control::Range(..)) {
+                        let ends = if *key == "gamma" {
+                            ("Low", "High")
+                        } else {
+                            ("Dark", "Light")
+                        };
+                        for (offset, label) in [(0.0, ends.0), (220.0, ends.1)] {
+                            options::caption(
+                                &mut widgets,
+                                rect(r.x + offset, r.y + 24.0, 45.0, 20.0),
+                                label,
+                                [164, 175, 166, 255],
+                            );
+                        }
+                    }
+                }
+                if self.page == PAGE_VIDEO {
+                    options::caption(
+                        &mut widgets,
+                        rect(content.x + 8.0, content.y + content.h - 48.0, content.w - 16.0, 18.0),
+                        "Note: changing video options will cause the game to exit and restart.",
+                        [160, 170, 149, 255],
+                    );
+                }
+                if self.page == PAGE_AUDIO {
+                    options::caption(
+                        &mut widgets,
+                        rect(content.x + 8.0, content.y + content.h - 72.0, content.w - 20.0, 56.0),
+                        "* MPEG Layer-3 playback supplied with the Miles Sound System.\n  Copyright © 1991-2001 by RAD Game Tools, Inc.",
+                        [160, 170, 149, 255],
+                    );
+                }
+                if self.page == PAGE_VOICE {
+                    let r = layout.bounds(
+                        "TestMicrophone",
+                        content,
+                        rect(content.x, content.y + 200.0, 156.0, 24.0),
+                    );
+                    widgets.button(MIC_TEST, r, "Test Microphone", false, "");
+                    let meter =
+                        layout.bounds("MicMeter", content, rect(r.x + 168.0, r.y + 4.0, 210.0, 16.0));
+                    // Retail Miles mic meter: discrete green→yellow→red LED segments.
+                    widgets.inset(meter);
+                    let segs = 28;
+                    for i in 0..segs {
+                        let t = i as f32 / (segs - 1) as f32;
+                        let color = if t < 0.45 {
+                            [48, 170, 48, 255]
+                        } else if t < 0.75 {
+                            [210, 190, 48, 255]
+                        } else {
+                            [200, 48, 40, 255]
+                        };
+                        let x = meter.x + 3.0 + i as f32 * ((meter.w - 6.0) / segs as f32);
+                        widgets.fill(rect(x, meter.y + 3.0, 4.0, meter.h - 6.0), color);
+                    }
+                    options::caption(
+                        &mut widgets,
+                        rect(content.x + 8.0, content.y + content.h - 48.0, 360.0, 36.0),
+                        "* Uses Miles Sound System.\nCopyright © 1991-2001 by RAD Game Tools, Inc.",
+                        [160, 170, 149, 255],
+                    );
                 }
                 let dirty = self.options.as_ref().is_some_and(|(before, draft)| {
                     !before.same_options(draft)
-                        || (self.page == 4 && self.field.text() != draft.get("name"))
+                        || (self.page == PAGE_MULTIPLAYER
+                            && self.detail == 0
+                            && self.field.text() != draft.get(self.option_field))
                 });
-                footer(
-                    &mut widgets,
-                    body,
-                    &[
-                        (OK, "OK", true),
-                        (CANCEL, "Cancel", true),
-                        (APPLY, "Apply", dirty),
-                    ],
-                );
+                // PropertyDialog footer: 72×24 buttons, 80px stride from right.
+                let footer_y = bounds.y + bounds.h - 30.0;
+                for (i, (id, label, enabled)) in [
+                    (APPLY, "Apply", dirty),
+                    (CANCEL, "Cancel", true),
+                    (OK, "OK", true),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    widgets.button_enabled(
+                        id,
+                        rect(
+                            bounds.x + bounds.w - 16.0 - 72.0 - i as f32 * 80.0,
+                            footer_y,
+                            72.0,
+                            24.0,
+                        ),
+                        label,
+                        false,
+                        "",
+                        enabled,
+                    );
+                }
             }
             Kind::Servers => {
                 let fallback = rect(body.x, body.y, body.w, body.h - 35.0);
@@ -1194,11 +1610,12 @@ impl Utility {
                     (bounds.x + bounds.w - tabs.x - 8.0).max(0.0),
                     (bounds.y + bounds.h - tabs.y - 46.0).max(0.0),
                 );
-                let area = widgets.property_sheet(tabs, TABS, &["Favorites", "LAN"], self.page);
-                let mut addresses: Vec<_> = if self.page == 0 {
-                    settings.favourites.iter().copied().collect()
-                } else {
-                    self.browser.servers.keys().copied().collect()
+                let area = widgets.property_sheet(tabs, TABS, SERVER_TABS, self.page);
+                let mut addresses: Vec<_> = match self.page {
+                    1 => settings.favourites.iter().copied().collect(),
+                    2 => self.history_servers(),
+                    3 => self.browser.servers.keys().copied().collect(),
+                    _ => Vec::new(),
                 };
                 self.sort.sort(&mut addresses, |a, b, column| {
                     server_order(&self.browser, a, b, column)
@@ -1222,12 +1639,12 @@ impl Utility {
                     &self.sort,
                 );
                 if empty {
-                    let message = if self.page == 0 {
-                        "No favourites. Use Add Server to save an address."
-                    } else if self.browser.refreshing() {
-                        "Searching the local network…"
-                    } else {
-                        "No LAN servers found."
+                    let message = match self.page {
+                        0 => "Master server queries are unavailable.",
+                        1 => "No favourites. Use Add Server to save an address.",
+                        2 => "No recent servers.",
+                        _ if self.browser.refreshing() => "Searching the local network…",
+                        _ => "No LAN servers found.",
                     };
                     widgets.label(
                         rect(area.x + 8.0, area.y + row + 4.0, area.w - 30.0, row),
@@ -1242,34 +1659,46 @@ impl Utility {
                     visible,
                     self.max_scroll + visible,
                 );
-                let mut x = body.x;
-                let y = body.y + body.h - 27.0;
-                let action = if self.page == 0 {
+                let y = body.y + body.h - 28.0;
+                let action = if self.page == 1 {
                     (REMOVE, "Remove")
                 } else {
-                    (FAVOURITE, "Favourite")
+                    (FAVOURITE, "Add to Favorites")
                 };
+                let mut x = body.x;
                 for (id, label, width) in [
-                    (REFRESH, "Refresh", 70.0),
-                    (ADD, "Add Server", 85.0),
-                    (action.0, action.1, 76.0),
+                    (REFRESH, "Refresh", 72.0),
+                    (ADD, "Add a Server", 96.0),
+                    (action.0, action.1, 110.0),
                 ] {
-                    widgets.button(id, rect(x, y, width, 25.0), label, false, "");
-                    x += width + 5.0;
+                    widgets.button(id, rect(x, y, width, 24.0), label, false, "");
+                    x += width + 6.0;
                 }
                 if self.browser.refreshing() {
                     widgets.label(
-                        rect(x + 2.0, y, body.x + body.w - x - 88.0, 25.0),
+                        rect(x + 2.0, y, body.x + body.w - x - 88.0, 24.0),
                         "Refreshing…",
                         Role::Normal,
                     );
                 }
                 widgets.button(
                     OK,
-                    rect(body.x + body.w - 80.0, y, 80.0, 25.0),
+                    rect(body.x + body.w - 72.0, y, 72.0, 24.0),
                     "Connect",
                     false,
                     "Connect to the selected server",
+                );
+                // Status sits above the footer buttons (DialogServerBrowser StatusLabel).
+                let status_text = match self.page {
+                    0 => "Internet games require a master server.",
+                    1 => "Favorite servers",
+                    2 => "Recently joined servers",
+                    _ => "Local area network",
+                };
+                widgets.label(
+                    rect(body.x, y - 20.0, (body.w - 90.0).max(0.0), 18.0),
+                    status_text,
+                    Role::Normal,
                 );
             }
             Kind::Create => {
@@ -1280,9 +1709,13 @@ impl Utility {
                     0,
                 );
                 let caption = self.create_layout.bounds(
-                    "Label1",
+                    "MapLabel",
                     content,
-                    rect(content.x + 18.0, content.y + 24.0, 42.0, 24.0),
+                    self.create_layout.bounds(
+                        "Label1",
+                        content,
+                        rect(content.x + 18.0, content.y + 24.0, 42.0, 24.0),
+                    ),
                 );
                 let selector = self.create_layout.bounds(
                     "MapList",
@@ -1290,6 +1723,25 @@ impl Utility {
                     rect(content.x + 64.0, content.y + 24.0, 194.0, 24.0),
                 );
                 widgets.label(caption, "Map", Role::Normal);
+                let host = self.create_layout.bounds(
+                    "ServerNameEdit",
+                    content,
+                    rect(content.x + 64.0, content.y + 58.0, 194.0, 24.0),
+                );
+                let host_label = self.create_layout.bounds(
+                    "ServerNameLabel",
+                    content,
+                    rect(content.x + 8.0, content.y + 58.0, 54.0, 24.0),
+                );
+                if host.w > 0.0 {
+                    widgets.label(host_label, "Name", Role::Normal);
+                    widgets.text_entry(FIELD, host, "");
+                    widgets.label(
+                        rect(host.x + 5.0, host.y, host.w - 10.0, host.h),
+                        "RustClient",
+                        Role::Normal,
+                    );
+                }
                 let map = self
                     .maps
                     .get(self.map_index)
@@ -1372,7 +1824,12 @@ impl Utility {
             Kind::About => {
                 widgets.label(
                     rect(body.x + 8.0, body.y + 5.0, body.w - 16.0, 24.0),
-                    VERSION,
+                    concat!(
+                        "RustClient ",
+                        env!("CARGO_PKG_VERSION"),
+                        " ",
+                        env!("RUSTCLIENT_REVISION")
+                    ),
                     Role::Normal,
                 );
                 widgets.label(
@@ -1383,6 +1840,75 @@ impl Utility {
                 footer(
                     &mut widgets,
                     rect(body.x, body.y + body.h - 24.0, body.w, 24.0),
+                    &[(CANCEL, "Close", true)],
+                );
+            }
+            Kind::Players => {
+                let list = rect(body.x + 8.0, body.y + 8.0, body.w - 16.0, body.h - 44.0);
+                widgets.inset(list);
+                let row = 20.0;
+                widgets.label(
+                    rect(list.x + 8.0, list.y + 4.0, 160.0, row),
+                    "Name",
+                    Role::Title,
+                );
+                widgets.label(
+                    rect(list.x + 176.0, list.y + 4.0, 80.0, row),
+                    "Team",
+                    Role::Title,
+                );
+                widgets.label(
+                    rect(list.x + 264.0, list.y + 4.0, 48.0, row),
+                    "K",
+                    Role::Title,
+                );
+                widgets.label(
+                    rect(list.x + 312.0, list.y + 4.0, 48.0, row),
+                    "D",
+                    Role::Title,
+                );
+                if self.players.is_empty() {
+                    widgets.label(
+                        rect(list.x + 8.0, list.y + 28.0, list.w - 16.0, row),
+                        "No players to display.",
+                        Role::Normal,
+                    );
+                } else {
+                    let visible = ((list.h - 56.0) / row).max(1.0) as usize;
+                    for (index, (name, team, frags, deaths)) in
+                        self.players.iter().enumerate().take(visible)
+                    {
+                        let y = list.y + 28.0 + index as f32 * row;
+                        widgets.label(
+                            rect(list.x + 8.0, y, 160.0, row),
+                            name,
+                            Role::Normal,
+                        );
+                        widgets.label(
+                            rect(list.x + 176.0, y, 80.0, row),
+                            team,
+                            Role::Normal,
+                        );
+                        widgets.label(
+                            rect(list.x + 264.0, y, 48.0, row),
+                            &frags.to_string(),
+                            Role::Normal,
+                        );
+                        widgets.label(
+                            rect(list.x + 312.0, y, 48.0, row),
+                            &deaths.to_string(),
+                            Role::Normal,
+                        );
+                    }
+                }
+                widgets.label(
+                    rect(list.x + 8.0, list.y + list.h - 24.0, list.w - 16.0, row),
+                    "Player muting is unavailable.",
+                    Role::Normal,
+                );
+                footer(
+                    &mut widgets,
+                    rect(body.x, body.y + body.h - 28.0, body.w, 28.0),
                     &[(CANCEL, "Close", true)],
                 );
             }
@@ -1406,7 +1932,7 @@ impl Utility {
             } else {
                 "Change binding"
             };
-            let area = widgets.frame(window, title, (DRAG, CLOSE, None), fade);
+            let area = widgets.frame(window, title, (DRAG, Some(CLOSE), None), fade);
             widgets
                 .targets
                 .retain(|target| !matches!(target.id, DRAG | RESIZE));
@@ -1414,13 +1940,12 @@ impl Utility {
                 widgets.message_box(area, "IP address and optional port", OK, CANCEL, "Add");
                 field = Some(rect(area.x + 4.0, area.y + 38.0, area.w - 8.0, 25.0));
             } else {
-                widgets.message_box(
-                    area,
+                widgets.label(
+                    rect(area.x, area.y, area.w, 28.0),
                     "Press the new key or mouse button.",
-                    OK,
-                    CANCEL,
-                    "Unbind",
+                    Role::Normal,
                 );
+                footer(&mut widgets, area, &[(CANCEL, "Cancel", true)]);
             }
         }
         if let Some(field) = field {
@@ -1497,8 +2022,7 @@ impl Utility {
             self.input.sync(&self.targets);
         }
 
-        let regular = self.font(Role::Normal);
-        let title = self.font(Role::Title);
+        let (regular, title) = (self.font(Role::Normal), self.font(Role::Title));
         let console = self.font(Role::Console);
         for paint in paints {
             match paint {
@@ -1547,7 +2071,11 @@ impl Utility {
                 clip: bounds.intersect(screen),
                 paint: Paint::Text(
                     bounds,
-                    self.field.text().into(),
+                    if matches!(kind, Kind::Options) && self.option_field == "_pw" {
+                        "*".repeat(self.field.text().len())
+                    } else {
+                        self.field.text().into()
+                    },
                     face,
                     color,
                     Align::Left,
@@ -1556,6 +2084,7 @@ impl Utility {
                 ),
             });
         }
+        out.extend(logo_draw);
         let to_pixels = |bounds: Rect| {
             rect(
                 bounds.x * scale,
@@ -1635,68 +2164,6 @@ fn face_font(face: &Face) -> Option<FontArc> {
     FontArc::try_from_vec(fs::read(&face.path).ok()?).ok()
 }
 
-fn key_actions() -> impl Iterator<Item = &'static (&'static str, &'static str, &'static str)> {
-    BINDS
-        .iter()
-        .enumerate()
-        .filter_map(|(i, bind)| (!BINDS[..i].iter().any(|item| item.1 == bind.1)).then_some(bind))
-}
-
-fn keyboard_list(
-    ui: &mut Widgets<'_>,
-    area: Rect,
-    data: &Settings,
-    scroll: usize,
-    row: f32,
-) -> usize {
-    ui.inset(area);
-    let count = key_actions().count();
-    let visible = ((area.h - row) / row).max(0.0) as usize;
-    let split = area.w * 0.50;
-    ui.button(
-        HEADERS,
-        rect(area.x, area.y, split, row),
-        "Action",
-        false,
-        "",
-    );
-    ui.button(
-        HEADERS + 1,
-        rect(area.x + split, area.y, area.w - split, row),
-        "Key / Button",
-        false,
-        "",
-    );
-    let maximum = count.saturating_sub(visible);
-    for (index, &(_, command, label)) in key_actions()
-        .enumerate()
-        .skip(scroll.min(maximum))
-        .take(visible)
-    {
-        let r = rect(
-            area.x + 2.0,
-            area.y + row * (index - scroll.min(maximum) + 1) as f32,
-            area.w - 19.0,
-            row,
-        );
-        ui.list_row(ROWS + index, r, false);
-        ui.label(rect(r.x + 5.0, r.y, split - 6.0, row), label, Role::Normal);
-        ui.label(
-            rect(r.x + split + 4.0, r.y, r.w - split - 6.0, row),
-            &data.keys_for(command),
-            Role::Normal,
-        );
-    }
-    ui.scroll_bar(
-        SCROLL_IDS,
-        rect(area.x + area.w - 15.0, area.y + row, 15.0, area.h - row),
-        scroll.min(maximum),
-        visible,
-        count,
-    );
-    maximum
-}
-
 fn server_order(browser: &Browser, a: &SocketAddr, b: &SocketAddr, column: usize) -> Ordering {
     let get = |address| browser.servers.get(address);
     let (a_info, b_info) = (get(a), get(b));
@@ -1727,10 +2194,11 @@ fn server_list(
     selected: Option<SocketAddr>,
     sort: &ListPanel,
 ) {
-    ui.inset(area);
-    let widths = [0.29, 0.19, 0.13, 0.10, 0.29].map(|width| width * (area.w - 15.0));
+    ui.list_panel(area);
+    let scroll = 17.0;
+    let widths = [0.34, 0.20, 0.14, 0.10, 0.22].map(|width| width * (area.w - scroll));
     let mut x = area.x;
-    for (i, (title, width)) in ["Server", "Map", "Players", "Ping", "Address"]
+    for (i, (title, width)) in ["Game", "Map", "Players", "Latency", "Address"]
         .into_iter()
         .zip(widths)
         .enumerate()
@@ -1745,10 +2213,11 @@ fn server_list(
     }
     for (index, address) in rows.iter().enumerate() {
         let y = area.y + (index + 1) as f32 * row;
+        let selected_row = selected == Some(*address);
         ui.list_row(
             ROWS + index,
-            rect(area.x + 1.0, y, area.w - 16.0, row),
-            selected == Some(*address),
+            rect(area.x + 1.0, y, area.w - scroll - 1.0, row),
+            selected_row,
         );
         let info = browser.servers.get(address);
         let cells = [
@@ -1763,7 +2232,18 @@ fn server_list(
         ];
         let mut x = area.x;
         for (label, width) in cells.iter().zip(widths) {
-            ui.label(rect(x + 4.0, y, width - 8.0, row), label, Role::Normal);
+            // Selected rows keep OffWhite/White text over Orange.
+            if selected_row {
+                ui.paints.push(WidgetPaint::Text(
+                    rect(x + 4.0, y, width - 8.0, row),
+                    label.clone(),
+                    [255, 255, 255, 255],
+                    Align::Left,
+                    Role::Normal,
+                ));
+            } else {
+                ui.label(rect(x + 4.0, y, width - 8.0, row), label, Role::Normal);
+            }
             x += width;
         }
     }
@@ -1855,22 +2335,22 @@ mod tests {
         );
 
         ui.open(Kind::Options);
-        click(&mut ui, TABS + 3);
-        click(&mut ui, VSYNC);
+        click(&mut ui, OPTION_TABS + PAGE_VIDEO);
+        // Wait for vertical sync is the 2nd checkbox on the Video page.
+        click(&mut ui, CONTROLS + 6);
         assert_eq!(client.borrow().get("vsync"), "1");
         click(&mut ui, APPLY);
         assert_eq!(client.borrow().get("vsync"), "0");
         assert!(matches!(ui.kind, Some(Kind::Options)));
-        click(&mut ui, VSYNC);
+        click(&mut ui, CONTROLS + 6);
         click(&mut ui, CANCEL);
         assert_eq!(client.borrow().get("vsync"), "0");
 
         ui.open(Kind::Options);
-        click(&mut ui, TABS + 3);
-        click(&mut ui, COMBO);
-        click(&mut ui, CHOICES + 1);
-        click(&mut ui, TABS);
-        click(&mut ui, ROWS);
+        click(&mut ui, CROSSHAIR);
+        click(&mut ui, CONTROLS + 1);
+        click(&mut ui, OPTION_TABS + PAGE_KEYBOARD);
+        click(&mut ui, EDIT_KEY);
         assert!(ui.binding_key());
         ui.bind("KeyZ");
         assert_eq!(client.borrow().binding("KeyZ"), None);
@@ -1878,6 +2358,18 @@ mod tests {
         assert_eq!(client.borrow().get("crosshair_color"), "250 50 50");
         assert_eq!(client.borrow().binding("KeyZ"), Some("+forward"));
         assert_eq!(client.borrow().binding("KeyW"), None);
+
+        ui.open(Kind::Options);
+        click(&mut ui, OPTION_TABS + PAGE_KEYBOARD);
+        // Retail has no Edit alternate button — click the ALTERNATE column cell.
+        let alternate = ALTERNATE_ROWS + ui.selected_key;
+        click(&mut ui, alternate);
+        ui.bind("ArrowUp");
+        click(&mut ui, APPLY);
+        assert_eq!(
+            client.borrow().keys_for("+forward").collect::<Vec<_>>(),
+            ["keyz", "arrowup"],
+        );
 
         ui.open(Kind::Loading);
         assert!(matches!(
@@ -1887,6 +2379,7 @@ mod tests {
         assert!(ui.kind.is_none());
 
         ui.open(Kind::Servers);
+        assert_eq!(ui.page, 0);
         click(&mut ui, ADD);
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let favourite = socket.local_addr().unwrap();
@@ -1895,5 +2388,23 @@ mod tests {
         assert!(
             matches!(click(&mut ui, OK), Some(Action::Command(Effect::Connect(address))) if address == favourite)
         );
+
+        client.borrow_mut().set("ui_server_tab", "LAN").unwrap();
+        ui.open(Kind::Servers);
+        assert_eq!(ui.page, 3);
+        client.borrow_mut().set("ui_server_tab", "Favorites").unwrap();
+        ui.open(Kind::Servers);
+        assert_eq!(ui.page, 1);
+    }
+
+    #[test]
+    fn server_browser_opens_on_the_saved_initial_tab() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
+        let client = Client::default();
+        client.borrow_mut().set("ui_server_tab", "LAN").unwrap();
+        let mut ui = Utility::new(&files, client);
+        ui.open(Kind::Servers);
+        assert_eq!(ui.page, 3);
     }
 }

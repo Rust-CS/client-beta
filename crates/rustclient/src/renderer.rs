@@ -439,14 +439,28 @@ impl Renderer {
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
         });
 
+        let (filter, mipmap, anisotropy_clamp) =
+            if map.settings.borrow().get("gl_texture_filter") == "1" {
+                (
+                    wgpu::FilterMode::Linear,
+                    wgpu::MipmapFilterMode::Linear,
+                    ANISOTROPY,
+                )
+            } else {
+                (
+                    wgpu::FilterMode::Nearest,
+                    wgpu::MipmapFilterMode::Nearest,
+                    1,
+                )
+            };
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("world"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: ANISOTROPY,
+            mag_filter: filter,
+            min_filter: filter,
+            mipmap_filter: mipmap,
+            anisotropy_clamp,
             ..Default::default()
         });
 

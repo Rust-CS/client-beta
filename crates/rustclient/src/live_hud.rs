@@ -212,6 +212,26 @@ impl LiveHud {
         }
     }
 
+    /// Name, team, frags and deaths for the Current Players dialog.
+    pub fn roster(&self, client: &Client) -> Vec<(String, String, i16, i16)> {
+        let mut rows: Vec<_> = self
+            .scores
+            .iter()
+            .filter_map(|(&id, score)| {
+                Some((
+                    player_name(client, id)?.to_owned(),
+                    score.team.clone(),
+                    score.frags,
+                    score.deaths,
+                ))
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            (&a.1, std::cmp::Reverse(a.2), &a.0).cmp(&(&b.1, std::cmp::Reverse(b.2), &b.0))
+        });
+        rows
+    }
+
     pub fn draw(&self, size: [f32; 2], client: &Client, rects: &mut Vec<HudRect>) {
         let now = Instant::now();
         let scale = (size[1] / 420.0).round().max(1.0);
@@ -337,6 +357,38 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn roster_lists_scored_players_by_team() {
+        let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
+        let mut client = Client::default();
+        client.user_info.insert(0, r"\name\Alice".to_owned());
+        client.user_info.insert(1, r"\name\Bob".to_owned());
+        hud.scores.insert(
+            1,
+            Score {
+                team: "CT".into(),
+                frags: 3,
+                deaths: 1,
+            },
+        );
+        hud.scores.insert(
+            2,
+            Score {
+                team: "TERRORIST".into(),
+                frags: 5,
+                deaths: 2,
+            },
+        );
+        let roster = hud.roster(&client);
+        assert_eq!(
+            roster,
+            [
+                ("Alice".into(), "CT".into(), 3, 1),
+                ("Bob".into(), "TERRORIST".into(), 5, 2),
+            ]
+        );
+    }
 
     #[test]
     fn formats_server_text_and_chat() {

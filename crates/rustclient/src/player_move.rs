@@ -157,7 +157,7 @@ pub struct Player {
     duck_time: f32,
     pub stamina: f32,
     water_jump: f32,
-    ladder: bool,
+    pub ladder: bool,
 }
 
 impl Player {

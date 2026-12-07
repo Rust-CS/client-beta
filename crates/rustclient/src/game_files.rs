@@ -53,6 +53,27 @@ impl GameFiles {
         }
     }
 
+    pub fn spray_logos(&self) -> Vec<(String, PathBuf)> {
+        let mut logos = std::collections::BTreeMap::new();
+        for dir in &self.dirs {
+            if let Ok(entries) = std::fs::read_dir(dir.join("logos")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(name) = path.file_stem().and_then(|name| name.to_str())
+                        && !name.eq_ignore_ascii_case("remapped")
+                        && path
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("bmp"))
+                    {
+                        logos.entry(name.to_ascii_lowercase()).or_insert(path);
+                    }
+                }
+            }
+        }
+        logos.into_iter().collect()
+    }
+
     pub fn installed_maps(&self) -> Vec<String> {
         let mut maps = std::collections::BTreeSet::new();
         for dir in &self.dirs {

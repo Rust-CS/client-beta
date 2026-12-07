@@ -739,7 +739,9 @@ impl Live {
         let fields = USERINFO.split('\\').skip(1).collect::<Vec<_>>();
         let name = name.to_ascii_lowercase();
         let settings = self.settings.borrow();
-        let value = if !settings.get(&name).is_empty() {
+        let value = if name == "_pw" {
+            ""
+        } else if !settings.get(&name).is_empty() {
             settings.get(&name)
         } else {
             fields

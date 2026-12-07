@@ -4,11 +4,11 @@ use crate::settings::{Effect, mouse_key};
 
 use winit::{
     application::ApplicationHandler,
-    dpi::LogicalSize,
+    dpi::{LogicalSize, PhysicalSize},
     event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent},
     event_loop::ActiveEventLoop,
     keyboard::PhysicalKey,
-    window::{Window, WindowId},
+    window::{Fullscreen, Window, WindowId},
 };
 
 use crate::{
@@ -90,7 +90,9 @@ pub fn check(
     let [width, height] = options.menu_size.unwrap_or(CHECK_SIZE);
     let mut output = MenuOutput::new(Output::Offscreen { width, height })?;
     let mut menu = Menu::load(files, hover, options.settings.clone());
-    if let Some(kind) = options.window {
+    if let Some(page) = options.options_tab {
+        menu.show_options_tab(page);
+    } else if let Some(kind) = options.window {
         if matches!(kind, crate::menu::UtilityKind::Loading) {
             menu.loading(live::Loading {
                 label: "Downloading map resources (2/4)…".into(),
@@ -126,6 +128,7 @@ pub struct Shell<'a> {
     pending: Option<(DemoPlayer, Live)>,
     initial_connection: Option<SocketAddr>,
     error: Option<Box<dyn Error>>,
+    video_mode: Option<(bool, String)>,
 }
 
 impl<'a> Shell<'a> {
@@ -146,6 +149,7 @@ impl<'a> Shell<'a> {
             pending: None,
             initial_connection: None,
             error: None,
+            video_mode: None,
         }
     }
 
@@ -155,6 +159,46 @@ impl<'a> Shell<'a> {
 
     pub fn finish(self) -> Result<(), Box<dyn Error>> {
         self.error.map_or(Ok(()), Err)
+    }
+
+    fn apply_video_mode(&mut self) {
+        let Some(window) = &self.window else { return };
+        let mode = {
+            let settings = self.options.settings.borrow();
+            (
+                settings.get("vid_windowed") == "1",
+                settings.get("vid_resolution").to_owned(),
+            )
+        };
+        if self.video_mode.as_ref() == Some(&mode) {
+            return;
+        }
+        let (windowed, resolution) = &mode;
+        let size = resolution.split_once('x').and_then(|(w, h)| {
+            let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
+            ((320..=7680).contains(&w) && (240..=4320).contains(&h))
+                .then_some(PhysicalSize::new(w, h))
+        });
+        if *windowed {
+            window.set_fullscreen(None);
+            if let Some(size) = size {
+                let _ = window.request_inner_size(size);
+            } else if self.video_mode.is_some() {
+                let _ = window.request_inner_size(LogicalSize::new(1280, 720));
+            }
+        } else {
+            let monitor = window.current_monitor();
+            let exclusive = size.zip(monitor.as_ref()).and_then(|(size, monitor)| {
+                monitor
+                    .video_modes()
+                    .filter(|mode| mode.size() == size)
+                    .max_by_key(|mode| (mode.refresh_rate_millihertz(), mode.bit_depth()))
+            });
+            window.set_fullscreen(Some(
+                exclusive.map_or(Fullscreen::Borderless(monitor), Fullscreen::Exclusive),
+            ));
+        }
+        self.video_mode = Some(mode);
     }
 
     fn start_menu_output(&mut self, window: Arc<Window>) -> Result<(), Box<dyn Error>> {
@@ -285,6 +329,9 @@ impl<'a> Shell<'a> {
                 self.pending = None;
                 self.menu.reset();
             }
+            Action::CloseGameUi => {
+                self.menu.reset();
+            }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
             Action::Command(Effect::Disconnect) => self.leave_game()?,
@@ -297,6 +344,9 @@ impl<'a> Shell<'a> {
                 }
             }
             Action::Command(Effect::Forward(command)) => {
+                if self.handle_local_command(&command) {
+                    return Ok(());
+                }
                 let sent = if let Some((_, live)) =
                     self.pending.as_mut().filter(|(_, live)| live.connected())
                 {
@@ -307,7 +357,19 @@ impl<'a> Shell<'a> {
                     Ok(false)
                 };
                 let message = match sent {
-                    Ok(true) => None,
+                    Ok(true) => {
+                        let lower = command.to_ascii_lowercase();
+                        if lower.starts_with("jointeam 2") || lower.starts_with("jointeam 3") {
+                            self.menu.set_team(crate::menu::GameTeam::Ct);
+                        } else if lower.starts_with("jointeam 1") || lower.starts_with("jointeam 5")
+                        {
+                            self.menu.set_team(crate::menu::GameTeam::Terrorist);
+                        }
+                        if lower.starts_with("joinclass") {
+                            self.menu.reset();
+                        }
+                        None
+                    }
                     Ok(false) => Some(format!("Unknown command: {command}")),
                     Err(error) => Some(format!("Could not send command: {error}")),
                 };
@@ -317,6 +379,55 @@ impl<'a> Shell<'a> {
             }
         }
         Ok(())
+    }
+
+    fn handle_local_command(&mut self, command: &str) -> bool {
+        match command {
+            "buy" | "buyequip" => {
+                if let Some(app) = &mut self.app {
+                    app.suspend_input();
+                    self.menu_open = false;
+                    self.menu.open_buy_menu();
+                    true
+                } else {
+                    false
+                }
+            }
+            "chooseteam" | "teammenu" => {
+                if let Some(app) = &mut self.app {
+                    app.suspend_input();
+                    self.menu_open = false;
+                    self.menu.open_team_menu();
+                    true
+                } else {
+                    false
+                }
+            }
+            "motd" | "showmotd" => {
+                if let Some(app) = &mut self.app {
+                    app.suspend_input();
+                    self.menu_open = false;
+                    self.menu.open_motd(
+                        "Server Message",
+                        "Welcome to the server.\nPress OK to continue.",
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            "spec_menu" | "specmode" => {
+                if let Some(app) = &mut self.app {
+                    app.suspend_input();
+                    self.menu_open = false;
+                    self.menu.open_spectator();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
     }
 }
 
@@ -348,6 +459,7 @@ impl ApplicationHandler for Shell<'_> {
                 self.menu_open,
             );
             self.window = Some(window);
+            self.apply_video_mode();
             if let Some(address) = self.initial_connection.take() {
                 self.connect(address)?;
             }
@@ -364,10 +476,14 @@ impl ApplicationHandler for Shell<'_> {
             event_loop.exit();
             return;
         }
-        if self.handle_overlay_binding(&event, event_loop) {
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.apply_video_mode();
+        }
+        if !self.menu.game_ui_open() && self.handle_overlay_binding(&event, event_loop) {
             return;
         }
-        let had_overlay = self.menu_open || self.menu.utility_open();
+        let had_overlay =
+            self.menu_open || self.menu.utility_open() || self.menu.game_ui_open();
         let dpi = self
             .window
             .as_ref()
@@ -430,10 +546,15 @@ impl ApplicationHandler for Shell<'_> {
         }
         if let Some(app) = &mut self.app {
             if matches!(event, WindowEvent::RedrawRequested) {
-                let overlay = self.menu_open || self.menu.utility_open();
+                if self.menu.showing_players() {
+                    let roster = app.player_roster();
+                    self.menu.set_players(roster);
+                }
+                let overlay =
+                    self.menu_open || self.menu.utility_open() || self.menu.game_ui_open();
                 app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open, dpi);
             }
-            if (!had_overlay && !self.menu_open && !self.menu.utility_open())
+            if !had_overlay
                 || matches!(
                     event,
                     WindowEvent::RedrawRequested
@@ -478,6 +599,7 @@ impl ApplicationHandler for Shell<'_> {
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         if !self.menu_open
             && !self.menu.utility_open()
+            && !self.menu.game_ui_open()
             && let Some(app) = &mut self.app
         {
             app.device_event(event_loop, id, event);

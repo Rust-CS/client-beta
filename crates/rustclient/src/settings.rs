@@ -11,6 +11,39 @@ pub type Client = Rc<RefCell<Settings>>;
 
 pub const CVARS: &[(&str, &str)] = &[
     ("sensitivity", "3"),
+    ("_pw", ""),
+    ("cl_logofile", "lambda"),
+    ("cl_logocolor", "Orange"),
+    ("m_reverse", "0"),
+    ("mlook", "1"),
+    ("m_filter", "0"),
+    ("joystick", "0"),
+    ("jlook", "0"),
+    ("sv_aim", "0"),
+    ("m_rawinput", "1"),
+    ("suitvolume", "0.25"),
+    ("mp3volume", "0.5"),
+    ("hisound", "1"),
+    ("vid_renderer", "wgpu"),
+    ("vid_resolution", "auto"),
+    ("vid_aspect", "auto"),
+    ("vid_windowed", "1"),
+    ("brightness", "0"),
+    ("gamma", "2.5"),
+    ("cl_widescreen_fov", "0"),
+    ("gl_texture_filter", "1"),
+    ("gl_use_shaders", "1"),
+    ("voice_enable", "1"),
+    ("voice_scale", "0.75"),
+    ("voice_volume", "0.75"),
+    ("voice_boost", "0"),
+    ("ui_color_scheme", "Classic"),
+    ("ui_server_tab", "Internet"),
+    ("ui_disable_auto_browser", "0"),
+    ("hud_radar", "1"),
+    ("cl_dynamiccrosshair", "1"),
+    ("cl_minmodels", "0"),
+    ("cl_autowepswitch", "1"),
     ("volume", "0.7"),
     ("fov", "90"),
     ("name", "RustPlayer"),
@@ -33,6 +66,8 @@ pub const BINDS: &[(&str, &str, &str)] = &[
     ("Mouse1", "+attack", "Fire"),
     ("KeyR", "+reload", "Reload"),
     ("KeyE", "+use", "Use"),
+    ("KeyB", "buy", "Buy menu"),
+    ("KeyM", "chooseteam", "Choose team"),
     ("KeyT", "messagemode", "Chat"),
     ("Tab", "+showscores", "Scoreboard"),
     ("Digit1", "slot1", "Primary weapon"),
@@ -75,7 +110,7 @@ pub enum Effect {
 pub struct Settings {
     path: Option<PathBuf>,
     values: BTreeMap<&'static str, String>,
-    binds: BTreeMap<String, String>,
+    binds: Vec<(String, String)>,
     pub favourites: BTreeSet<SocketAddr>,
     pub log: VecDeque<String>,
     pub log_revision: u64,
@@ -172,7 +207,33 @@ impl Settings {
                     .ok_or("Enter three RGB values from 0 to 255.")?;
                 format!("{r} {g} {b}")
             }
-            "vsync" => match value {
+            "_pw" | "cl_logofile" | "cl_logocolor" | "vid_renderer" | "vid_resolution"
+            | "vid_aspect" | "ui_color_scheme" | "ui_server_tab" => {
+                if value.len() > 128 || value.chars().any(char::is_control) {
+                    return Err("Enter at most 128 bytes without control characters.");
+                }
+                value.into()
+            }
+            "vsync"
+            | "m_reverse"
+            | "mlook"
+            | "m_filter"
+            | "joystick"
+            | "jlook"
+            | "sv_aim"
+            | "m_rawinput"
+            | "hisound"
+            | "vid_windowed"
+            | "cl_widescreen_fov"
+            | "gl_texture_filter"
+            | "gl_use_shaders"
+            | "voice_enable"
+            | "voice_boost"
+            | "ui_disable_auto_browser"
+            | "hud_radar"
+            | "cl_dynamiccrosshair"
+            | "cl_minmodels"
+            | "cl_autowepswitch" => match value {
                 "1" | "true" | "on" => "1".into(),
                 "0" | "false" | "off" => "0".into(),
                 _ => return Err("Enter 0 or 1."),
@@ -185,7 +246,11 @@ impl Settings {
             _ => {
                 let (min, max) = match name {
                     "sensitivity" => (0.1, 20.0),
-                    "volume" => (0.0, 1.0),
+                    "volume" | "mp3volume" | "suitvolume" | "voice_scale" | "voice_volume" => {
+                        (0.0, 1.0)
+                    }
+                    "brightness" => (0.0, 2.0),
+                    "gamma" => (1.0, 3.0),
                     "fov" => (60.0, 120.0),
                     _ => (0.5, 3.0),
                 };
@@ -213,17 +278,34 @@ impl Settings {
         for (&key, value) in &draft.values {
             if before.values.get(key) != Some(value) {
                 self.values.insert(key, value.clone());
+                if matches!(key, "gamma" | "brightness" | "gl_texture_filter") {
+                    self.print(&format!("{key} saved (applies on the next map load)"));
+                } else if !matches!(
+                    key,
+                    "name"
+                        | "rate"
+                        | "volume"
+                        | "sensitivity"
+                        | "fov"
+                        | "vsync"
+                        | "crosshair_color"
+                        | "crosshair_size"
+                        | "m_reverse"
+                        | "mlook"
+                        | "m_rawinput"
+                        | "m_filter"
+                        | "vid_resolution"
+                        | "vid_windowed"
+                        | "cl_dynamiccrosshair"
+                        | "ui_server_tab"
+                        | "cl_widescreen_fov"
+                ) {
+                    self.print(&format!("{key} saved (no runtime effect)"));
+                }
             }
         }
-        for key in before.binds.keys() {
-            if !draft.binds.contains_key(key) {
-                self.binds.remove(key);
-            }
-        }
-        for (key, command) in &draft.binds {
-            if before.binds.get(key) != Some(command) {
-                self.binds.insert(key.clone(), command.clone());
-            }
+        if before.binds != draft.binds {
+            self.binds.clone_from(&draft.binds);
         }
         self.persist();
     }
@@ -234,32 +316,58 @@ impl Settings {
 
     pub fn binding(&self, key: &str) -> Option<&str> {
         self.binds
-            .get(&key.to_ascii_lowercase())
-            .map(String::as_str)
+            .iter()
+            .find(|(bound, _)| bound.eq_ignore_ascii_case(key))
+            .map(|(_, command)| command.as_str())
     }
 
-    pub fn keys_for(&self, command: &str) -> String {
-        let keys: Vec<_> = self
-            .binds
+    pub fn keys_for<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a str> {
+        self.binds
             .iter()
-            .filter(|(_, bound)| *bound == command)
-            .map(|(key, _)| {
-                BINDS
-                    .iter()
-                    .find(|(name, _, _)| name.eq_ignore_ascii_case(key))
-                    .map_or(key.as_str(), |(name, _, _)| name)
-            })
-            .collect();
-        keys.join(", ")
+            .filter_map(move |(key, bound)| (bound == command).then_some(key.as_str()))
     }
 
     pub fn unbind_command(&mut self, command: &str) {
-        self.binds.retain(|_, bound| bound != command);
+        self.binds.retain(|(_, bound)| bound != command);
     }
 
-    pub fn rebind(&mut self, key: &str, command: &str) {
-        self.binds.retain(|_, bound| bound != command);
-        self.binds.insert(key.to_ascii_lowercase(), command.into());
+    pub fn rebind(&mut self, key: &str, command: &str, alternate: bool) {
+        let key = key.to_ascii_lowercase();
+        let slot = self
+            .keys_for(command)
+            .nth(usize::from(alternate))
+            .map(str::to_owned);
+        if slot.as_deref() == Some(&key) {
+            return;
+        }
+        if let Some(previous) = slot.as_deref()
+            && self.binding(&key) == Some(command)
+        {
+            for (bound, _) in &mut self.binds {
+                if bound == previous {
+                    bound.clone_from(&key);
+                } else if *bound == key {
+                    *bound = previous.to_owned();
+                }
+            }
+            return;
+        }
+        self.remove_bind(&key);
+        if let Some(entry) =
+            slot.and_then(|slot| self.binds.iter_mut().find(|(bound, _)| *bound == slot))
+        {
+            entry.0 = key;
+        } else {
+            self.binds.push((key, command.into()));
+        }
+    }
+
+    fn remove_bind(&mut self, key: &str) {
+        self.binds.retain(|(bound, _)| bound != key);
+    }
+
+    pub fn reset_binds(&mut self) {
+        self.binds = Self::default().binds;
     }
 
     pub fn print(&mut self, text: &str) {
@@ -333,7 +441,9 @@ impl Settings {
             }
             ("help", []) => self.print(&Self::complete("").join("  ")),
             ("bind", [key, cmd @ ..]) if !cmd.is_empty() => {
-                self.binds.insert(bind_key(key), cmd.join(" "));
+                let key = bind_key(key);
+                self.remove_bind(&key);
+                self.binds.push((key, cmd.join(" ")));
                 return Ok(Changed);
             }
             ("bind", [key]) => self.print(&format!(
@@ -349,7 +459,7 @@ impl Settings {
                 self.print(&lines.join("\n"));
             }
             ("unbind", [key]) => {
-                self.binds.remove(&bind_key(key));
+                self.remove_bind(&bind_key(key));
                 return Ok(Changed);
             }
             ("unbindall", []) => {
@@ -383,6 +493,7 @@ impl Settings {
             ("disconnect", []) => return Ok(Response::Effect(Effect::Disconnect)),
             ("toggleconsole", []) => return Ok(Response::Effect(Effect::ToggleConsole)),
             ("togglemenu", []) => return Ok(Response::Effect(Effect::ToggleMenu)),
+            ("_pw", []) => self.print("Admin/VIP password is hidden."),
             (name, []) if self.values.contains_key(name) => {
                 self.print(&format!("{name} = {}", self.get(name)))
             }
@@ -449,10 +560,13 @@ impl Settings {
             fs::create_dir_all(parent)?;
         }
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.write(true).create_new(true).open(&temporary)?;
         let result = (|| {
             writeln!(file, "// RustClient configuration")?;
             for (name, value) in &self.values {
@@ -519,6 +633,12 @@ fn bind_key(key: &str) -> String {
         "ctrl" => "controlleft".into(),
         "shift" => "shiftleft".into(),
         "esc" => "escape".into(),
+        "uparrow" => "arrowup".into(),
+        "downarrow" => "arrowdown".into(),
+        "leftarrow" => "arrowleft".into(),
+        "rightarrow" => "arrowright".into(),
+        "mwheelup" => "wheelup".into(),
+        "mwheeldown" => "wheeldown".into(),
         _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => format!("key{key}"),
         _ if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => format!("digit{key}"),
         _ => key,

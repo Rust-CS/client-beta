@@ -343,10 +343,13 @@ impl GuiRenderer {
                             let [w, h] = [bounds.width() as u32, bounds.height() as u32];
                             let mut rgba = vec![255; (w * h * 4) as usize];
                             outline.draw(|x, y, coverage| {
+                                // Gamma-ish curve keeps stems crisp without the
+                                // harsh binary look of coverage>=0.5.
                                 let alpha = if face.antialias {
-                                    coverage
+                                    let c = coverage.clamp(0.0, 1.0);
+                                    (c.powf(0.75) * (0.35 + 0.65 * c)).clamp(0.0, 1.0)
                                 } else {
-                                    f32::from(coverage >= 0.5)
+                                    f32::from(coverage >= 0.45)
                                 };
                                 rgba[((y * w + x) * 4 + 3) as usize] = (alpha * 255.0) as u8;
                             });

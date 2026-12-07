@@ -28,7 +28,19 @@ pub struct Theme(pub Scheme);
 
 impl Theme {
     pub fn color(&self, key: &str, fallback: Color) -> Color {
-        self.0.resolve_color(key).unwrap_or(fallback)
+        self.colors(&[key], fallback)
+    }
+
+    /// Resolve the first named scheme color, matching Valve's GetSchemeColor fallbacks.
+    pub fn colors(&self, keys: &[&str], fallback: Color) -> Color {
+        keys.iter()
+            .find_map(|key| self.0.resolve_color(key))
+            .unwrap_or(fallback)
+    }
+
+    pub fn opaque(&self, keys: &[&str], fallback: Color) -> Option<Color> {
+        let color = self.colors(keys, fallback);
+        (color[3] > 0).then_some(color)
     }
 
     pub fn metric(&self, key: &str, fallback: f32, min: f32, max: f32) -> f32 {
@@ -42,8 +54,8 @@ impl Theme {
 
     pub fn font(&self, role: Role, height: u32) -> (&'static str, u16) {
         let (name, fallback) = match role {
-            Role::Normal => ("Default", 13),
-            Role::Title => ("DefaultBold", 14),
+            Role::Normal => ("Default", 16),
+            Role::Title => ("DefaultLarge", 18),
             Role::Console => ("ConsoleText", 13),
         };
         (
@@ -55,7 +67,7 @@ impl Theme {
                     self.0
                         .font_candidates(name, height)
                         .next()
-                        .map(|font| font.height.clamp(8, 32))
+                        .map(|font| font.height.clamp(12, 28))
                 })
                 .flatten()
                 .unwrap_or(fallback),
@@ -166,12 +178,18 @@ impl<'a> Widgets<'a> {
     }
 
     pub fn fill(&mut self, bounds: Rect, color: Color) {
-        self.paints.push(Paint::Fill(bounds, color));
+        if color[3] != 0 {
+            self.paints.push(Paint::Fill(bounds, color));
+        }
     }
 
     fn bevel(&mut self, bounds: Rect, name: &str, down: bool) {
-        let light = self.theme.color("Border.Bright", [136, 145, 124, 255]);
-        let dark = self.theme.color("Border.Dark", [38, 43, 35, 255]);
+        let light = self
+            .theme
+            .colors(&["Border.Bright", "BorderBright"], [136, 145, 128, 255]);
+        let dark = self
+            .theme
+            .colors(&["Border.Dark", "BorderDark"], [40, 46, 34, 255]);
         let (top, bottom) = if down { (dark, light) } else { (light, dark) };
         for (side, color) in [top, top, bottom, bottom].into_iter().enumerate() {
             self.edge(bounds, side, 0.0, 0.0, 0.0, color);
@@ -211,56 +229,82 @@ impl<'a> Widgets<'a> {
     }
 
     fn text(&mut self, bounds: Rect, text: &str, role: Role, align: Align) {
-        let (key, default) = match role {
-            Role::Title => ("Frame.TitleTextColor", [244, 241, 221, 255]),
-            _ => ("Label.FgColor", [232, 230, 213, 255]),
+        let color = match role {
+            Role::Title => self.theme.colors(
+                &[
+                    "FrameTitleBar.TextColor",
+                    "TitleBarFgColor",
+                    "Frame.TitleTextColor",
+                    "TitleText",
+                ],
+                [255, 255, 255, 255],
+            ),
+            _ => self.theme.colors(
+                &[
+                    "Label.TextColor",
+                    "Label.FgColor",
+                    "ControlText",
+                    "BaseText",
+                ],
+                [216, 222, 211, 255],
+            ),
         };
-        self.paints.push(Paint::Text(
-            bounds,
-            text.into(),
-            self.theme.color(key, default),
-            align,
-            role,
-        ));
+        self.paints.push(Paint::Text(bounds, text.into(), color, align, role));
     }
 
     pub fn frame(
         &mut self,
         r: Rect,
         title: &str,
-        controls: (usize, usize, Option<usize>),
+        controls: (usize, Option<usize>, Option<usize>),
         focus: f32,
     ) -> Rect {
         let (drag, close, resize) = controls;
-        self.fill(r, self.theme.color("Frame.BgColor", [76, 88, 68, 255]));
-        self.bevel(r, "frameborder", false);
-        let height = self.theme.metric("Frame.TitleBarHeight", 22.0, 18.0, 36.0);
-        let bar = rect(r.x + 4.0, r.y + 4.0, r.w - 8.0, height);
-        let idle = self
-            .theme
-            .color("Frame.TitleBarDisabledBgColor", [59, 67, 54, 255]);
-        let active = self
-            .theme
-            .color("Frame.TitleBarBgColor", [99, 113, 86, 255]);
         self.fill(
-            bar,
-            std::array::from_fn(|i| {
-                (f32::from(idle[i]) + (f32::from(active[i]) - f32::from(idle[i])) * focus) as u8
-            }),
+            r,
+            self.theme
+                .colors(&["Frame.BgColor", "ControlBG", "BgColor"], [76, 88, 68, 255]),
         );
+        self.bevel(r, "frameborder", false);
+        // Valve Frame caption: inset 5, height 28; ClassicPlus title bar bg is Blank.
+        let height = self.theme.metric("Frame.TitleBarHeight", 28.0, 18.0, 36.0);
+        let inset = 5.0;
+        let bar = rect(r.x + inset, r.y + inset, r.w - inset * 2.0, height - inset);
+        let idle = self.theme.colors(
+            &[
+                "FrameTitleBar.DisabledBgColor",
+                "TitleBarDisabledBgColor",
+                "Frame.TitleBarDisabledBgColor",
+            ],
+            [0, 0, 0, 0],
+        );
+        let active = self.theme.colors(
+            &[
+                "FrameTitleBar.BgColor",
+                "TitleBarBgColor",
+                "Frame.TitleBarBgColor",
+            ],
+            [0, 0, 0, 0],
+        );
+        let title_bg = std::array::from_fn(|i| {
+            (f32::from(idle[i]) + (f32::from(active[i]) - f32::from(idle[i])) * focus) as u8
+        });
+        self.fill(bar, title_bg);
         self.hit(drag, bar, false, "");
-        self.label(
-            rect(bar.x + 6.0, bar.y, bar.w - 31.0, bar.h),
+        let title_x = self.theme.metric("Frame.TitleTextInsetX", 16.0, 6.0, 32.0);
+        let close_pad = if close.is_some() { 28.0 } else { 0.0 };
+        self.text(
+            rect(bar.x + title_x, bar.y, bar.w - title_x - close_pad, bar.h),
             title,
             Role::Title,
+            Align::Left,
         );
-        self.button(
-            close,
-            rect(r.x + r.w - 24.0, bar.y + (height - 18.0) * 0.5, 18.0, 18.0),
-            "×",
-            false,
-            "Close",
-        );
+        // Retail CS Options has no title close; Console/Servers keep the classic ×.
+        if let Some(close) = close {
+            let close_btn = rect(r.x + r.w - 25.0, r.y + 8.0, 18.0, 18.0);
+            self.hit(close, close_btn, true, "Close");
+            self.text(close_btn, "×", Role::Title, Align::Center);
+        }
         if let Some(resize) = resize {
             let grip = rect(r.x + r.w - 12.0, r.y + r.h - 12.0, 11.0, 11.0);
             self.hit(resize, grip, false, "");
@@ -271,11 +315,13 @@ impl<'a> Widgets<'a> {
                 );
             }
         }
+        let client_x = self.theme.metric("Frame.ClientInsetX", 8.0, 4.0, 16.0);
+        let client_y = self.theme.metric("Frame.ClientInsetY", 6.0, 4.0, 16.0);
         rect(
-            r.x + 12.0,
-            r.y + height + 12.0,
-            r.w - 24.0,
-            r.h - height - 24.0,
+            r.x + client_x,
+            r.y + height + client_y,
+            r.w - client_x * 2.0,
+            r.h - height - client_y * 2.0,
         )
     }
 
@@ -297,45 +343,87 @@ impl<'a> Widgets<'a> {
         }
         let down = enabled && (selected || self.input.pressed == Some(id));
         let hover = enabled && self.input.hover == Some(id);
-        let (key, fallback) = if down {
-            ("Button.DepressedBgColor", [59, 70, 52, 255])
-        } else if hover {
-            ("Button.ArmedBgColor", [107, 122, 92, 255])
-        } else {
-            ("Button.BgColor", [88, 101, 78, 255])
-        };
-        self.fill(r, self.theme.color(key, fallback));
-        self.bevel(
-            r,
-            if down {
-                "buttondepressedborder"
-            } else {
-                "buttonborder"
-            },
-            down,
+        let focused = enabled && self.input.focus == Some(id);
+        let default_bg = self.theme.colors(
+            &["Button.BgColor", "ButtonBgColor", "ControlBG"],
+            [76, 88, 68, 255],
         );
-        if enabled && self.input.focus == Some(id) && r.w > 8.0 {
-            self.fill(
-                rect(r.x + 3.0, r.y + r.h - 4.0, r.w - 6.0, 1.0),
-                self.theme
-                    .color("Button.ArmedFgColor", [196, 175, 107, 255]),
+        let bg = if down {
+            self.theme.colors(
+                &["Button.DepressedBgColor", "ButtonDepressedBgColor"],
+                default_bg,
+            )
+        } else if hover {
+            // ClassicPlus ArmedBg is Blank — NextClient lightens olive ~+18 on hover.
+            self.theme
+                .opaque(&["Button.ArmedBgColor", "ButtonArmedBgColor"], default_bg)
+                .unwrap_or_else(|| {
+                    std::array::from_fn(|i| {
+                        if i == 3 {
+                            default_bg[i]
+                        } else {
+                            default_bg[i].saturating_add(18)
+                        }
+                    })
+                })
+        } else {
+            default_bg
+        };
+        self.fill(r, bg);
+        if focused && r.w > 4.0 && r.h > 4.0 {
+            // ButtonKeyFocusBorder: outer Border.Selection (black), then raised.
+            let sel = self
+                .theme
+                .colors(&["Border.Selection", "BorderSelection"], [0, 0, 0, 255]);
+            self.fill(rect(r.x, r.y, r.w, 1.0), sel);
+            self.fill(rect(r.x, r.y + r.h - 1.0, r.w, 1.0), sel);
+            self.fill(rect(r.x, r.y, 1.0, r.h), sel);
+            self.fill(rect(r.x + r.w - 1.0, r.y, 1.0, r.h), sel);
+            self.bevel(
+                rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0),
+                "buttonborder",
+                down,
+            );
+        } else {
+            self.bevel(
+                r,
+                if down {
+                    "buttondepressedborder"
+                } else {
+                    "buttonborder"
+                },
+                down,
             );
         }
-        let fg = if !enabled {
-            "Button.DisabledFgColor"
+        let color = if !enabled {
+            self.theme.colors(
+                &["Button.DisabledFgColor", "DisabledText1"],
+                [117, 128, 111, 255],
+            )
         } else if down {
-            "Button.DepressedFgColor"
+            self.theme.colors(
+                &[
+                    "Button.DepressedTextColor",
+                    "Button.DepressedFgColor",
+                    "Button.TextColor",
+                ],
+                [255, 255, 255, 255],
+            )
         } else if hover {
-            "Button.ArmedFgColor"
+            self.theme.colors(
+                &[
+                    "Button.ArmedTextColor",
+                    "Button.ArmedFgColor",
+                    "Button.TextColor",
+                ],
+                [255, 255, 255, 255],
+            )
         } else {
-            "Button.FgColor"
+            self.theme.colors(
+                &["Button.TextColor", "Button.FgColor", "ControlText"],
+                [255, 255, 255, 255],
+            )
         };
-        let fallback = if enabled {
-            self.theme.color("Label.FgColor", [232, 230, 213, 255])
-        } else {
-            [143, 147, 133, 255]
-        };
-        let color = self.theme.color(fg, fallback);
         self.paints.push(Paint::Text(
             r,
             label.into(),
@@ -358,27 +446,38 @@ impl<'a> Widgets<'a> {
     pub fn toggle(&mut self, id: usize, r: Rect, label: &str, checked: bool, radio: bool) {
         self.hit(id, r, true, "");
         let mark = rect(r.x + 3.0, r.y + (r.h - 14.0) * 0.5, 14.0, 14.0);
+        let gold = self.theme.colors(
+            &["CheckButton.SelectedFgColor", "BrightControlText", "Orange"],
+            [196, 181, 80, 255],
+        );
         if radio {
             self.fill(rect(mark.x + 3.0, mark.y, 8.0, 14.0), [49, 59, 43, 255]);
             self.fill(rect(mark.x, mark.y + 3.0, 14.0, 8.0), [49, 59, 43, 255]);
+            if checked {
+                self.fill(rect(mark.x + 4.0, mark.y + 4.0, 6.0, 6.0), gold);
+            }
         } else {
             self.inset(mark);
+            if checked {
+                // Retail VGUI CheckButton: solid gold square, not a ✓ glyph.
+                self.fill(rect(mark.x + 3.0, mark.y + 3.0, 8.0, 8.0), gold);
+            }
         }
-        if checked {
-            self.text(
-                mark,
-                if radio { "•" } else { "✓" },
-                Role::Normal,
-                Align::Center,
-            );
-        }
-        if self.input.focus == Some(id) {
-            self.fill(
-                rect(r.x + 22.0, r.y + r.h - 2.0, r.w - 22.0, 1.0),
-                [196, 175, 107, 255],
-            );
-        }
-        self.label(rect(r.x + 22.0, r.y, r.w - 22.0, r.h), label, Role::Normal);
+        let color = if checked || self.input.focus == Some(id) {
+            gold
+        } else {
+            self.theme.colors(
+                &["Label.TextColor", "Label.FgColor", "OffWhite"],
+                [216, 216, 216, 255],
+            )
+        };
+        self.paints.push(Paint::Text(
+            rect(r.x + 22.0, r.y, r.w - 22.0, r.h),
+            label.into(),
+            color,
+            Align::Left,
+            Role::Normal,
+        ));
     }
 
     pub fn slider(&mut self, id: usize, r: Rect, fraction: f32, tip: &'static str) {
@@ -421,14 +520,23 @@ impl<'a> Widgets<'a> {
     ) {
         let [id, up, down] = ids;
         let edge = r.w.min(r.h / 2.0).max(0.0);
-        self.button(up, rect(r.x, r.y, r.w, edge), "▴", false, "Scroll up");
-        self.button(
-            down,
-            rect(r.x, r.y + r.h - edge, r.w, edge),
-            "▾",
-            false,
-            "Scroll down",
-        );
+        for (id, y, tip) in [
+            (up, r.y, "Scroll up"),
+            (down, r.y + r.h - edge, "Scroll down"),
+        ] {
+            let button = rect(r.x, y, r.w, edge);
+            self.button(id, button, "", false, tip);
+            let center = [button.x + button.w * 0.5, button.y + button.h * 0.5];
+            let color = self.theme.color("Label.FgColor", [232, 230, 213, 255]);
+            for line in 0..4 {
+                let half = line as f32;
+                let y = if id == up { -2.0 + half } else { 1.0 - half };
+                self.fill(
+                    rect(center[0] - half, center[1] + y, 2.0 * half + 1.0, 1.0),
+                    color,
+                );
+            }
+        }
         let r = rect(r.x, r.y + edge, r.w, (r.h - edge * 2.0).max(0.0));
         self.hit(id, r, true, "Drag to scroll");
         self.inset(r);
@@ -455,51 +563,119 @@ impl<'a> Widgets<'a> {
         labels: &[&str],
         selected: usize,
     ) -> Rect {
-        let body = rect(r.x, r.y + 25.0, r.w, r.h - 25.0);
-        self.bevel(body, "propertysheetborder", false);
-        let width = (r.w / labels.len().max(1) as f32).min(106.0);
+        // Retail CS Options: flat tab strip, vertical dividers, gold underline on active.
+        let tab_h = 24.0;
+        let tab_w = 84.0;
+        let strip_bg = self.theme.colors(
+            &["PropertySheet.BgColor", "ControlDarkBG", "BgColor"],
+            [64, 74, 58, 255],
+        );
+        let body_bg = self
+            .theme
+            .colors(&["Frame.BgColor", "ControlBG"], [76, 88, 68, 255]);
+        let gold = self.theme.colors(
+            &["PropertySheet.SelectedTextColor", "BrightControlText"],
+            [196, 181, 80, 255],
+        );
+        let idle = self.theme.colors(
+            &["PropertySheet.TextColor", "Label.TextColor", "OffWhite"],
+            [216, 216, 216, 255],
+        );
+        let divider = self.theme.colors(
+            &["Border.Dark", "BorderDark", "Black"],
+            [40, 46, 34, 255],
+        );
+        self.fill(rect(r.x, r.y, r.w, tab_h), strip_bg);
+        let body = rect(r.x, r.y + tab_h, r.w, (r.h - tab_h).max(0.0));
+        self.fill(body, body_bg);
+        // Hairline under the strip (broken under the active underline).
+        self.fill(rect(r.x, body.y - 1.0, r.w, 1.0), divider);
         for (index, label) in labels.iter().enumerate() {
-            let y = if index == selected { 0.0 } else { 3.0 };
-            self.button(
-                base + index,
-                rect(r.x + index as f32 * width, r.y + y, width - 1.0, 26.0 - y),
-                label,
-                index == selected,
-                "",
-            );
-            if index == selected {
+            let active = index == selected;
+            let tab = rect(r.x + index as f32 * tab_w, r.y, tab_w, tab_h);
+            self.hit(base + index, tab, true, "");
+            if index + 1 < labels.len() {
                 self.fill(
-                    rect(
-                        r.x + index as f32 * width + 2.0,
-                        r.y + 1.0,
-                        width - 5.0,
-                        2.0,
-                    ),
-                    [180, 156, 91, 255],
+                    rect(tab.x + tab.w - 1.0, tab.y + 5.0, 1.0, tab.h - 10.0),
+                    divider,
+                );
+            }
+            let color = if active { gold } else { idle };
+            self.paints.push(Paint::Text(
+                rect(tab.x + 6.0, tab.y + 1.0, tab.w - 10.0, tab.h - 4.0),
+                (*label).into(),
+                color,
+                Align::Left,
+                Role::Normal,
+            ));
+            if active {
+                let underline_w = ((label.chars().count() as f32) * 7.2 + 2.0)
+                    .clamp(18.0, tab.w - 12.0);
+                self.fill(
+                    rect(tab.x + 6.0, tab.y + tab.h - 3.0, underline_w, 1.0),
+                    gold,
+                );
+                // Cover the strip hairline under the active tab.
+                self.fill(
+                    rect(tab.x + 4.0, body.y - 1.0, tab.w - 8.0, 1.0),
+                    body_bg,
                 );
             }
         }
-        rect(body.x + 10.0, body.y + 10.0, body.w - 20.0, body.h - 20.0)
+        body
     }
 
     pub fn list_header(&mut self, id: usize, r: Rect, title: &str, order: Option<bool>) {
+        self.hit(id, r, true, "Sort column");
+        self.fill(
+            r,
+            self.theme.colors(
+                &["Button.BgColor", "ControlDarkBG", "ControlBG"],
+                [90, 106, 80, 255],
+            ),
+        );
+        self.bevel(r, "buttonborder", false);
         let label = match order {
             Some(false) => format!("{title} ▲"),
             Some(true) => format!("{title} ▼"),
             None => title.into(),
         };
-        self.button(id, r, &label, false, "Sort column");
+        self.paints.push(Paint::Text(
+            rect(r.x + 5.0, r.y, r.w - 8.0, r.h),
+            label,
+            self.theme.colors(
+                &["ListPanel.TextColor", "Label.TextColor", "OffWhite"],
+                [216, 216, 216, 255],
+            ),
+            Align::Left,
+            Role::Normal,
+        ));
     }
 
     pub fn list_row(&mut self, id: usize, r: Rect, selected: bool) {
         self.hit(id, r, true, "");
-        if selected || self.input.focus == Some(id) || self.input.hover == Some(id) {
+        let hot = selected || self.input.focus == Some(id) || self.input.hover == Some(id);
+        if hot {
+            // Retail Options keyboard selection is bright gold, not dull Orange.
             self.fill(
                 r,
-                self.theme
-                    .color("ListPanel.SelectedBgColor", [107, 118, 80, 255]),
+                self.theme.colors(
+                    &["ListPanel.SelectedBgColor", "SelectionBG", "Orange"],
+                    [214, 197, 64, 255],
+                ),
             );
         }
+    }
+
+    pub fn list_panel(&mut self, r: Rect) {
+        self.fill(
+            r,
+            self.theme.colors(
+                &["ListPanel.BgColor", "ListBG", "WindowBG"],
+                [62, 70, 55, 255],
+            ),
+        );
+        self.bevel(r, "textentryborder", true);
     }
 
     pub fn message_box(

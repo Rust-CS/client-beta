@@ -85,6 +85,7 @@ fn main() -> ExitCode {
     let mut options = Options {
         settings: Default::default(),
         window: None,
+        options_tab: None,
         menu_size: None,
         ui_scale: None,
         dump_models: false,
@@ -116,6 +117,10 @@ fn main() -> ExitCode {
             "--window" => {
                 options.window = args.next().as_deref().and_then(menu::UtilityKind::parse);
                 bad |= options.window.is_none();
+            }
+            "--options-tab" => {
+                options.options_tab = args.next().as_deref().and_then(menu::options_tab);
+                bad |= options.options_tab.is_none();
             }
             "--size" => {
                 options.menu_size = args.next().and_then(|value| {
@@ -158,6 +163,15 @@ fn main() -> ExitCode {
 
     bad |= (options.window.is_some() || options.menu_size.is_some() || options.ui_scale.is_some())
         && (!options.check || path.is_some() || connect.is_some());
+    if options.options_tab.is_some() {
+        bad |= !options.check
+            || path.is_some()
+            || connect.is_some()
+            || options
+                .window
+                .is_some_and(|window| !matches!(window, menu::UtilityKind::Options));
+        options.window = Some(menu::UtilityKind::Options);
+    }
     options.settings = settings::Settings::load(no_vsync);
     let result = match (bad, path, connect) {
         (false, None, None) => run_menu(game_dir.as_deref(), hover, &options),
@@ -169,7 +183,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|keyboard|mouse|audio|video|voice|misc] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -236,6 +250,7 @@ fn run_live(
 struct Options {
     settings: settings::Client,
     window: Option<menu::UtilityKind>,
+    options_tab: Option<usize>,
     menu_size: Option<[u32; 2]>,
     ui_scale: Option<f32>,
     /// Print the placed studio models with their pose and light, then quit.
@@ -353,7 +368,10 @@ fn load_map(
 ) -> Result<Option<LoadedMap>, Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let map = Bsp::parse(&data)?;
-    let gamma = GammaTables::stock();
+    let gamma = {
+        let settings = options.settings.borrow();
+        GammaTables::adjusted(settings.number("gamma"), settings.number("brightness"))
+    };
     let images = textures::load(&map, files, &gamma.texture)?;
     let sky = SkyBox::load(&map, files);
     let entity_list = bsp::parse_entities(&map.entities_text());

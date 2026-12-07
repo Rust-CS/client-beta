@@ -3,7 +3,7 @@
 //! work them out. A shot becomes a weapon event like a server's.
 
 use glam::Vec3;
-use studio::pose::AnimationState;
+use studio::pose::{AnimationState, Transition, sequence_frame};
 
 use crate::game_files::GameFiles;
 use crate::render_fx::FxRandom;
@@ -12,6 +12,8 @@ use crate::weapon_events::EventArgs;
 
 /// The local player's entity number.
 pub const LOCAL_PLAYER: usize = 1;
+/// How long the hands fade from the previous sequence into a new one.
+const SEQUENCE_BLEND_TIME: f32 = 0.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spread {
@@ -116,6 +118,21 @@ pub struct WeaponInput {
     pub select: Option<usize>,
 }
 
+/// What a frame of gun play may ask the client to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WeaponEvent {
+    Fire {
+        script: &'static str,
+        args: EventArgs,
+    },
+    /// A one-shot WAV from the installed game, such as dryfire or a knife slash.
+    Sound {
+        name: &'static str,
+        /// Trace ahead of the eyes for a wall scrape (knife).
+        hit_check: bool,
+    },
+}
+
 pub struct Weapons {
     /// The loaded view model of each kind.
     models: Vec<Option<usize>>,
@@ -123,6 +140,9 @@ pub struct Weapons {
     clips: Vec<u32>,
     sequence: usize,
     anim_time: f32,
+    /// Sequence left behind when the hands change pose.
+    previous: Option<(usize, f32)>,
+    blend_started: f32,
     next_attack: f32,
     reload_done: Option<f32>,
     /// Shots in the current burst.
@@ -150,6 +170,8 @@ impl Weapons {
             clips: KINDS.iter().map(|kind| kind.clip).collect(),
             sequence: 0,
             anim_time: 0.0,
+            previous: None,
+            blend_started: 0.0,
             next_attack: 0.0,
             reload_done: None,
             shots_fired: 0,
@@ -188,7 +210,7 @@ impl Weapons {
         (self.kind().clip > 0).then(|| self.clips[self.current])
     }
 
-    fn deploy(&mut self, slot: usize, time: f32) {
+    fn deploy(&mut self, slot: usize, time: f32) -> Option<WeaponEvent> {
         self.current = slot;
         self.play(self.kind().draw, time);
         self.next_attack = time + DRAW_TIME;
@@ -198,9 +220,17 @@ impl Weapons {
             Spread::Pistol => PISTOL_ACCURACY[0],
             _ => 0.2,
         };
+        (self.kind().spread == Spread::Melee).then(|| WeaponEvent::Sound {
+            name: crate::effects::knife_deploy_sound(),
+            hit_check: false,
+        })
     }
 
     fn play(&mut self, sequence: usize, time: f32) {
+        if sequence != self.sequence {
+            self.previous = Some((self.sequence, self.anim_time));
+            self.blend_started = time;
+        }
         self.sequence = sequence;
         self.anim_time = time;
     }
@@ -212,14 +242,14 @@ impl Weapons {
         frame_time: f32,
         input: WeaponInput,
         shooter: &Shooter,
-    ) -> Option<(&'static str, EventArgs)> {
+    ) -> Option<WeaponEvent> {
         self.drop_punch(frame_time);
 
         if let Some(slot) = input.select
             && slot < KINDS.len()
             && slot != self.current
         {
-            self.deploy(slot, time);
+            return self.deploy(slot, time);
         }
         if let Some(done) = self.reload_done
             && time >= done
@@ -253,11 +283,18 @@ impl Weapons {
             return None;
         }
         if kind.clip > 0 && self.clips[self.current] == 0 {
-            // An empty gun reloads by itself.
+            // An empty gun clicks, then reloads by itself.
             if self.reload_done.is_none() {
                 self.play(kind.reload, time);
                 self.reload_done = Some(time + kind.reload_time);
                 self.next_attack = time + kind.reload_time;
+                self.fire_held = true;
+                if let Some(name) = kind.script.and_then(crate::effects::dryfire_sound) {
+                    return Some(WeaponEvent::Sound {
+                        name,
+                        hit_check: false,
+                    });
+                }
             }
             return None;
         }
@@ -271,6 +308,16 @@ impl Weapons {
             _ => kind.shoot[pick],
         };
         self.play(sequence, time);
+        self.last_fire = time;
+
+        if kind.spread == Spread::Melee {
+            let sounds = crate::effects::knife_slash_sounds();
+            let name = sounds[self.random.long(0, sounds.len() as i32 - 1) as usize];
+            return Some(WeaponEvent::Sound {
+                name,
+                hit_check: true,
+            });
+        }
 
         let script = kind.script?;
         self.clips[self.current] -= 1;
@@ -281,11 +328,10 @@ impl Weapons {
         // The bullet flies along the view as kicked before this shot.
         let kick = self.punch;
         self.kick(shooter);
-        self.last_fire = time;
 
-        Some((
+        Some(WeaponEvent::Fire {
             script,
-            EventArgs {
+            args: EventArgs {
                 entity: LOCAL_PLAYER,
                 origin: shooter.origin,
                 angles: shooter.angles,
@@ -295,7 +341,7 @@ impl Weapons {
                 int_params: [(kick.x * 100.0) as i32, (kick.y * 100.0) as i32],
                 bool_params: [last, false],
             },
-        ))
+        })
     }
 
     /// The spread of the next shot, from how the shooter moves and how
@@ -388,20 +434,68 @@ impl Weapons {
         studio: &StudioScene,
     ) -> Option<ModelEntity> {
         let model = self.models[self.current]?;
-        let sequences = &studio.models[model].sequences;
+        let studio_model = &studio.models[model];
+        let sequences = &studio_model.sequences;
         // A finished draw, shot or reload settles into the idle pose.
-        let sequence = match sequences.get(self.sequence) {
-            Some(sequence)
-                if time - self.anim_time > sequence.frame_count as f32 / sequence.fps.max(1.0) =>
-            {
-                self.kind().idle
-            }
-            _ => self.sequence,
+        let finished_at = sequences.get(self.sequence).and_then(|sequence| {
+            let duration = sequence.frame_count as f32 / sequence.fps.max(1.0);
+            (time - self.anim_time > duration).then_some(self.anim_time + duration)
+        });
+        let sequence = if finished_at.is_some() {
+            self.kind().idle
+        } else {
+            self.sequence
         };
         let anim_time = if sequence == self.sequence {
             self.anim_time
         } else {
-            time
+            finished_at.unwrap_or(time)
+        };
+        let state = AnimationState {
+            sequence,
+            frame: 0.0,
+            anim_time,
+            frame_rate: 1.0,
+            ..AnimationState::default()
+        };
+        let transition = if sequence != self.sequence {
+            finished_at.and_then(|finished_at| {
+                let weight = 1.0 - (time - finished_at) / SEQUENCE_BLEND_TIME;
+                (weight > 0.0).then(|| {
+                    let previous_state = AnimationState {
+                        sequence: self.sequence,
+                        frame: 0.0,
+                        anim_time: self.anim_time,
+                        frame_rate: 1.0,
+                        ..AnimationState::default()
+                    };
+                    Transition {
+                        sequence: self.sequence,
+                        frame: sequence_frame(studio_model, &previous_state, finished_at),
+                        blending: [0; 2],
+                        weight,
+                    }
+                })
+            })
+        } else {
+            self.previous.and_then(|(previous, previous_time)| {
+                let weight = 1.0 - (time - self.blend_started) / SEQUENCE_BLEND_TIME;
+                (weight > 0.0).then(|| {
+                    let previous_state = AnimationState {
+                        sequence: previous,
+                        frame: 0.0,
+                        anim_time: previous_time,
+                        frame_rate: 1.0,
+                        ..AnimationState::default()
+                    };
+                    Transition {
+                        sequence: previous,
+                        frame: sequence_frame(studio_model, &previous_state, self.blend_started),
+                        blending: [0; 2],
+                        weight,
+                    }
+                })
+            })
         };
         Some(ModelEntity {
             model,
@@ -410,16 +504,10 @@ impl Weapons {
             angles: Vec3::new(-angles.x, angles.y, 0.0),
             skin: 0,
             body: 0,
-            state: AnimationState {
-                sequence,
-                frame: 0.0,
-                anim_time,
-                frame_rate: 1.0,
-                ..AnimationState::default()
-            },
+            state,
             gait: None,
             carried: None,
-            transition: None,
+            transition,
             number: None,
             view_model: true,
         })
@@ -437,6 +525,8 @@ mod tests {
             clips: KINDS.iter().map(|kind| kind.clip).collect(),
             sequence: 0,
             anim_time: 0.0,
+            previous: None,
+            blend_started: 0.0,
             next_attack: 0.0,
             reload_done: None,
             shots_fired: 0,
@@ -469,7 +559,10 @@ mod tests {
         let mut shots = 0;
         let mut time = 0.0;
         while time < 1.0 {
-            if guns.update(time, 0.001, fire, &standing()).is_some() {
+            if matches!(
+                guns.update(time, 0.001, fire, &standing()),
+                Some(WeaponEvent::Fire { .. })
+            ) {
                 shots += 1;
             }
             time += 0.001;
@@ -489,10 +582,10 @@ mod tests {
         };
         let mut shots = 0;
         for step in 0..2000 {
-            if guns
-                .update(1.0 + step as f32 * 0.001, 0.001, fire, &standing())
-                .is_some()
-            {
+            if matches!(
+                guns.update(1.0 + step as f32 * 0.001, 0.001, fire, &standing()),
+                Some(WeaponEvent::Fire { .. })
+            ) {
                 shots += 1;
             }
         }
@@ -507,8 +600,28 @@ mod tests {
             fire: true,
             ..WeaponInput::default()
         };
-        assert!(guns.update(1.0, 0.01, fire, &standing()).is_none());
+        assert!(matches!(
+            guns.update(1.0, 0.01, fire, &standing()),
+            Some(WeaponEvent::Sound { .. })
+        ));
         guns.update(4.0, 0.01, WeaponInput::default(), &standing());
         assert_eq!(guns.clip(), Some(30));
+    }
+
+    #[test]
+    fn knife_swings_play_original_sounds() {
+        let mut guns = weapons();
+        guns.deploy(2, 0.0);
+        let fire = WeaponInput {
+            fire: true,
+            ..WeaponInput::default()
+        };
+        assert!(matches!(
+            guns.update(1.0, 0.01, fire, &standing()),
+            Some(WeaponEvent::Sound {
+                name: "weapons/knife_slash1.wav" | "weapons/knife_slash2.wav",
+                hit_check: true
+            })
+        ));
     }
 }
