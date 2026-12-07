@@ -146,6 +146,9 @@ fn run_live(
     };
     let files = GameFiles::for_game_dir(&game_dir);
     let mut live = live::Live::connect(address.parse()?, files.clone())?;
+    if options.check {
+        live.enable_check_purchase();
+    }
     let mut player = DemoPlayer::live();
     let path = loop {
         live.poll(&mut player, 0.0, live::Input::default())?;
@@ -243,7 +246,7 @@ fn run_map(
     // A demo's server places the entities; the map's own are left out.
     let spawned_entities: &[bsp::Entity] = if demo.is_some() { &[] } else { &entity_list };
     let entities = match demo {
-        Some(_) => BrushEntities::for_network(&map.models()?),
+        Some(_) => BrushEntities::for_network(&entity_list, &map.models()?),
         None => BrushEntities::spawn(&entity_list, &map.models()?),
     };
     let tex_infos = map.tex_infos()?;
@@ -320,6 +323,7 @@ fn run_map(
         effects,
         weapons,
         view_model: None,
+        view_motion: Default::default(),
         demo,
         live,
         live_player: Default::default(),

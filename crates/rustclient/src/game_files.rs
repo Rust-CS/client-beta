@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone)]
 pub struct GameFiles {
     dirs: Vec<PathBuf>,
+    downloads: Option<PathBuf>,
 }
 
 impl GameFiles {
@@ -12,21 +13,92 @@ impl GameFiles {
     pub fn for_map(map_path: &Path) -> Self {
         match map_path.parent().and_then(Path::parent) {
             Some(game_dir) => Self::for_game_dir(game_dir),
-            None => GameFiles { dirs: Vec::new() },
+            None => GameFiles {
+                dirs: Vec::new(),
+                downloads: None,
+            },
         }
     }
 
     /// The game's own directory, then its downloads, then Half-Life's.
     pub fn for_game_dir(game_dir: &Path) -> Self {
         let mut dirs = vec![game_dir.to_path_buf()];
-        if let Some(name) = game_dir.file_name() {
+        let downloads = game_dir.file_name().map(|name| {
             let mut downloads = name.to_os_string();
             downloads.push("_downloads");
-            dirs.push(game_dir.with_file_name(downloads));
-        }
+            game_dir.with_file_name(downloads)
+        });
+        dirs.extend(downloads.iter().cloned());
         dirs.push(game_dir.with_file_name("valve"));
 
-        GameFiles { dirs }
+        GameFiles { dirs, downloads }
+    }
+
+    pub fn save_download(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Error, Write};
+
+        if !Self::downloadable(name) {
+            return Err(Error::other("unsafe download path"));
+        }
+        let mut path = self
+            .downloads
+            .clone()
+            .ok_or_else(|| Error::other("no downloads directory"))?;
+        let (parent, filename) = name.rsplit_once('/').unwrap_or(("", name));
+        for component in
+            std::iter::once("").chain(parent.split('/').filter(|part| !part.is_empty()))
+        {
+            if !component.is_empty() {
+                path.push(component);
+            }
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !std::fs::symlink_metadata(&path)?.is_dir() {
+                        return Err(Error::other("download directory is not a directory"));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let temporary = path.join(format!(".{filename}.{}.part", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let result = file
+            .write_all(bytes)
+            .and_then(|()| std::fs::hard_link(&temporary, path.join(filename)));
+        let cleanup = std::fs::remove_file(temporary);
+        result.and(cleanup)
+    }
+
+    pub fn downloadable(name: &str) -> bool {
+        name.len() <= 255
+            && name.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b" _-.%".contains(&byte))
+            })
+            && name.rsplit_once('.').is_some_and(|(_, extension)| {
+                matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "bsp"
+                        | "mdl"
+                        | "spr"
+                        | "wav"
+                        | "mp3"
+                        | "wad"
+                        | "tga"
+                        | "bmp"
+                        | "pcx"
+                        | "txt"
+                        | "sc"
+                        | "res"
+                )
+            })
     }
 
     /// Finds a file by a `/`-separated path relative to a game directory,

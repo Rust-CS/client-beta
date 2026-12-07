@@ -36,8 +36,8 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Client studio events: muzzle flashes on the attachments of view and player models, sparks
 - [x] Particles: the specks and spark streaks of bullet impacts, falling with gravity
 - [x] Sound: the game's WAV files mixed and placed in space, sent to the system through `pacat`, `pw-cat` or `aplay`; gunshots, the view model's reload sounds, footsteps by the floor's material, and a demo's sounds
-- [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on and local resource checks
-- [x] Live game view and controls with server-authoritative movement, a weapon view model, health, HUD messages, chat, scores and command-based buying
+- [x] LAN protocol 48 client (`sv_lan 1`): challenge, reliable UDP channel, fragmented sign-on, resource checks and netchan file downloads
+- [x] Live game view and controls with server-authoritative movement with local prediction, a weapon view model, health, HUD messages, chat, scores and command-based buying
 - [x] Bullet marks and server decals from the installed decal WAD, blood stream particles and blood spray sprites
 - [ ] Other temp entities (models, rings and disks), rotated brush decals and custom sprays
 
@@ -54,15 +54,17 @@ Click the window to capture the mouse, Esc releases it. On a map you walk as a C
     cargo run --release -- --connect 127.0.0.1:27999
     cargo run --release -- --connect 127.0.0.1:27999 --check --shot target/lan.ppm
 
-The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client dismisses the briefing and joins CT automatically.
+The server must run with `sv_lan 1`. RustClient looks for the server's BSP and resources in `~/.steam/steam/steamapps/common/Half-Life/cstrike`. Use `--game-dir /path/to/cstrike` for another installation. The client dismisses the briefing and joins CT automatically for interactive play.
 
 - W/A/S/D move, Space jumps, Ctrl ducks, Shift walks, E uses, left click fires and R reloads. Keys 1–5 select weapon slots.
 - T opens public chat. Enter sends the message, Backspace edits it and Esc cancels. Hold Tab for teams, kills and deaths.
 - F2 requests an M4A1, F3 an AK-47, F4 primary ammo and F5 secondary ammo. These keys send server console commands. The server decides what you can buy based on your team, balance, buy time and buy zone.
 
-The headless LAN check waits for the playable spawn and saves that view with `--shot`. It briefly holds forward, then fires. The report includes movement along the spawn yaw, peak server velocity, the entity count and the number of local weapon events.
+The headless LAN check joins Terrorist so it can request an AK-47 through the F3 handler as soon as the server reports a playable spawn. The purchase requires an active buy window, a buy zone and at least $2,500. The check logs server purchase feedback and confirms ownership from clientdata. It saves the spawn view with `--shot`, then scripts forward movement, strafe, jump, duck and fire. The report includes the maximum predicted-origin error and the number of acknowledged usercmds compared.
 
-The live camera uses the server's player origin plus its eye offset. LAN play uses full entity snapshots and server-driven weapons. Resource downloads, automatic map changes, local movement prediction, buy menus and spectator controls are pending. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads and can extend past face edges.
+Interactive movement and prediction sample feet, waist and eye contents for swimming and underwater tint. Look up or down to steer in water and on ladders. The camera and weapon model bob with movement, and jumping, landing and hard falls use local player sounds. Prediction starts from the latest server player state and replays outstanding commands. Moving brush support estimates translation from consecutive snapshots. Rotating brush collisions and contacts with other players still need prediction support.
+
+Missing maps and supported assets advertised during sign-on are requested one at a time with `dlfile`. The client reassembles the reliable file stream, reads uncompressed and bzip2 payloads, and saves completed files under the sibling `<game>_downloads` directory. ReHLDS advances file fragments through netchan acknowledgments. Automatic map changes, HTTP FastDL, buy menus and spectator controls are pending. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads and can extend past face edges.
 
 ## Sources
 

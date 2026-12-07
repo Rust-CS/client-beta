@@ -10,6 +10,7 @@ const FRAGMENTS: u32 = 1 << 30;
 const SEQUENCE_MASK: u32 = FRAGMENTS - 1;
 const MAX_MESSAGE: usize = 65536;
 const MAX_FRAGMENTS: usize = 512;
+const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const RELIABLE_CHUNK: usize = 1024;
 const SPLIT_PAYLOAD: usize = 1391;
 
@@ -63,10 +64,103 @@ impl SplitPacket {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct Download {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+impl Download {
+    fn parse(message: &[u8]) -> Result<Self, ProtocolError> {
+        let mut fields = message.splitn(3, |&byte| byte == 0);
+        let name = fields
+            .next()
+            .filter(|name| !name.is_empty() && name.len() <= 255)
+            .and_then(|name| std::str::from_utf8(name).ok())
+            .ok_or(ProtocolError::Bad("download name"))?;
+        let encoding = fields
+            .next()
+            .ok_or(ProtocolError::Bad("download encoding"))?;
+        let (size, payload) = fields
+            .next()
+            .and_then(|rest| rest.split_first_chunk::<4>())
+            .ok_or(ProtocolError::Bad("download size"))?;
+        let size = u32::from_le_bytes(*size) as usize;
+        if size > MAX_FILE_BYTES {
+            return Err(ProtocolError::Bad("download size"));
+        }
+        let bytes = match encoding {
+            b"uncompressed" if payload.len() == size => payload.to_vec(),
+            b"bz2" => {
+                let mut bytes = Vec::new();
+                bzip2::read::BzDecoder::new(payload)
+                    .take(size as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| ProtocolError::Bad("compressed download"))?;
+                if bytes.len() != size {
+                    return Err(ProtocolError::Bad("download size mismatch"));
+                }
+                bytes
+            }
+            _ => return Err(ProtocolError::Bad("download encoding or size")),
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            bytes,
+        })
+    }
+}
+
+#[derive(Default)]
+struct Fragments {
+    parts: Vec<Option<Vec<u8>>>,
+    size: usize,
+}
+
+impl Fragments {
+    fn push(
+        &mut self,
+        id: usize,
+        count: usize,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        if id == 0 || id > count || bytes.is_empty() || bytes.len() > 1400 {
+            return Err(ProtocolError::Bad("fragment size"));
+        }
+        if self.parts.is_empty() {
+            self.parts.resize(count, None);
+        }
+        if self.parts.len() != count {
+            return Err(ProtocolError::Bad("fragment count"));
+        }
+        let part = &mut self.parts[id - 1];
+        if part.is_none() {
+            self.size += bytes.len();
+            if self.size > limit {
+                return Err(ProtocolError::Bad("reassembled stream size"));
+            }
+            *part = Some(bytes.to_vec());
+        }
+        if self.parts.iter().any(Option::is_none) {
+            return Ok(None);
+        }
+        let stream = std::mem::take(self);
+        let mut result = Vec::with_capacity(stream.size);
+        for part in stream.parts.into_iter().flatten() {
+            result.extend(part);
+        }
+        Ok(Some(result))
+    }
+}
+
 pub struct Received {
     pub sequence: i32,
+    pub acknowledged: u32,
     pub message: Vec<u8>,
     pub assembled: Option<Vec<u8>>,
+    pub download: Option<Download>,
+    pub file_fragment: bool,
 }
 
 pub struct Channel {
@@ -79,7 +173,8 @@ pub struct Channel {
     last_reliable: u32,
     pending: Vec<u8>,
     queued: Vec<u8>,
-    fragments: Vec<Option<Vec<u8>>>,
+    fragments: Fragments,
+    file_fragments: Fragments,
     outgoing_fragments: VecDeque<OutgoingFragment>,
     pending_fragment: Option<(u16, u16)>,
     split: SplitPacket,
@@ -97,7 +192,8 @@ impl Default for Channel {
             last_reliable: 0,
             pending: Vec::new(),
             queued: Vec::new(),
-            fragments: Vec::new(),
+            fragments: Fragments::default(),
+            file_fragments: Fragments::default(),
             outgoing_fragments: VecDeque::new(),
             pending_fragment: None,
             split: SplitPacket::default(),
@@ -224,6 +320,8 @@ impl Channel {
         let mut end = 0;
         let mut message = Vec::new();
         let mut assembled = None;
+        let mut download = None;
+        let mut file_fragment = false;
         for (stream, fragment) in streams.into_iter().enumerate() {
             let Some((id, count, range)) = fragment else {
                 continue;
@@ -235,6 +333,14 @@ impl Channel {
             end = range.end;
             if stream == 0 {
                 assembled = self.add_fragment(id, count, &body[range])?;
+            } else {
+                file_fragment = true;
+                download = self
+                    .file_fragments
+                    .push(id, count, &body[range], MAX_FILE_BYTES + 300)?
+                    .as_deref()
+                    .map(Download::parse)
+                    .transpose()?;
             }
         }
         message.extend(&body[end..]);
@@ -248,8 +354,11 @@ impl Channel {
         self.incoming_reliable ^= word & RELIABLE != 0;
         Ok(Some(Received {
             sequence: sequence as i32,
+            acknowledged,
             message,
             assembled,
+            download,
+            file_fragment,
         }))
     }
 
@@ -259,25 +368,12 @@ impl Channel {
         count: usize,
         bytes: &[u8],
     ) -> Result<Option<Vec<u8>>, ProtocolError> {
-        if count > MAX_FRAGMENTS || bytes.len() > 1400 {
-            return Err(ProtocolError::Bad("fragment size"));
-        }
-        if self.fragments.is_empty() {
-            self.fragments.resize(count, None);
-        }
-        if self.fragments.len() != count {
+        if count > MAX_FRAGMENTS {
             return Err(ProtocolError::Bad("fragment count"));
         }
-        self.fragments[id - 1] = Some(bytes.to_vec());
-        if !self.fragments.iter().all(Option::is_some) {
+        let Some(message) = self.fragments.push(id, count, bytes, MAX_MESSAGE + 4)? else {
             return Ok(None);
-        }
-
-        let message: Vec<u8> = std::mem::take(&mut self.fragments)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect();
+        };
         let decoded = if let Some(compressed) = message.strip_prefix(b"BZ2\0") {
             let mut decoded = Vec::new();
             bzip2::read::BzDecoder::new(compressed)
@@ -376,28 +472,56 @@ mod tests {
     }
 
     #[test]
-    fn reassembles_normal_stream_and_discard_file_payload() {
-        let mut channel = Channel::default();
-        for (seq, fragment) in [(1u32, b"ab"), (2, b"cd")] {
-            let mut packet = (seq | RELIABLE | FRAGMENTS).to_le_bytes().to_vec();
-            packet.extend(0u32.to_le_bytes());
-            for (id, count, offset) in [(seq, 2, 1u16), (1, 1, 3)] {
-                packet.push(1);
-                packet.extend(((id << 16) | count).to_le_bytes());
-                packet.extend(offset.to_le_bytes());
-                packet.extend(2u16.to_le_bytes());
+    fn reassembles_file_and_normal_streams_independently() {
+        use std::io::Write;
+
+        let file = b"test BSP data";
+        for encoding in ["uncompressed", "bz2"] {
+            let mut bytes = format!("maps/test.bsp\0{encoding}\0").into_bytes();
+            bytes.extend((file.len() as u32).to_le_bytes());
+            if encoding == "bz2" {
+                let mut encoder = bzip2::write::BzEncoder::new(bytes, bzip2::Compression::fast());
+                encoder.write_all(file).unwrap();
+                bytes = encoder.finish().unwrap();
+            } else {
+                bytes.extend(file);
             }
-            packet.extend([1]);
-            packet.extend(fragment);
-            packet.extend(b"xx");
-            packet.extend([1]);
-            Munge::Channel.encode(&mut packet[8..], seq);
-            let received = channel.receive(&mut packet).unwrap().unwrap();
-            assert_eq!(received.message, [1, 1]);
-            assert_eq!(
-                received.assembled.as_deref(),
-                (seq == 2).then_some(&b"abcd"[..])
-            );
+            let mut channel = Channel::default();
+            for (sequence, file_id, chunk, normal) in [
+                (1u32, 2u32, &bytes[7..], b"ab"),
+                (2, 2, &bytes[7..], b"ab"),
+                (3, 1, &bytes[..7], b"cd"),
+            ] {
+                let normal_id = if sequence == 3 { 2 } else { 1 };
+                let mut packet = (sequence | RELIABLE | FRAGMENTS).to_le_bytes().to_vec();
+                packet.extend(0u32.to_le_bytes());
+                for (id, offset, len) in [(normal_id, 1u16, 2u16), (file_id, 3, chunk.len() as u16)]
+                {
+                    packet.push(1);
+                    packet.extend(((id << 16) | 2).to_le_bytes());
+                    packet.extend(offset.to_le_bytes());
+                    packet.extend(len.to_le_bytes());
+                }
+                packet.push(1);
+                packet.extend(normal);
+                packet.extend(chunk);
+                packet.push(1);
+                Munge::Channel.encode(&mut packet[8..], sequence);
+                let received = channel.receive(&mut packet).unwrap().unwrap();
+                assert_eq!(received.message, [1, 1]);
+                assert_eq!(
+                    received.assembled.as_deref(),
+                    (sequence == 3).then_some(&b"abcd"[..])
+                );
+                assert_eq!(
+                    received.download,
+                    (sequence == 3).then(|| Download {
+                        name: "maps/test.bsp".to_owned(),
+                        bytes: file.to_vec(),
+                    })
+                );
+            }
         }
+        assert!(Download::parse(b"maps/test.bsp\0uncompressed\0\x01\0\0\0").is_err());
     }
 }

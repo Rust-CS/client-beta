@@ -608,6 +608,12 @@ impl DemoPlayer {
                 NetModel::Brush(index) => {
                     let entity = &mut brushes.list[index];
                     entity.origin = origin;
+                    entity.collision_origin = Vec3::from_array(state.origin);
+                    entity.push_velocity = if state.move_type == 7 {
+                        self.tracks.velocity(state.number)
+                    } else {
+                        Vec3::ZERO
+                    };
                     entity.angles = angles;
                     entity.render = render;
                     entity.frame = state.frame;
@@ -615,7 +621,9 @@ impl DemoPlayer {
                     // its scale.
                     entity.wave_height = state.scale;
                     entity.number = number;
-                    entity.hidden = false;
+                    entity.hidden =
+                        matches!(entity.classname.as_str(), "func_ladder" | "func_friction");
+                    entity.solid = state.solid == 4;
                 }
                 NetModel::Studio(model) => {
                     let mut entity = ModelEntity {

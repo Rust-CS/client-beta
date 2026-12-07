@@ -183,6 +183,7 @@ pub struct Sound {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     ServerInfo,
+    FileTransferFailed(String),
     Disconnect(String),
     Time(f32),
     SetView(u16),
@@ -574,7 +575,8 @@ impl Client {
                 request: None,
                 name: reader.string()?,
             }),
-            svc::FILE_TRANSFER_FAILED | svc::RESOURCE_LOCATION => {
+            svc::FILE_TRANSFER_FAILED => events.push(Event::FileTransferFailed(reader.string()?)),
+            svc::RESOURCE_LOCATION => {
                 let _text = reader.string()?;
             }
             svc::HLTV => match reader.u8()? {

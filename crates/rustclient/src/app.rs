@@ -49,6 +49,19 @@ const STEP_VOLUME: f32 = 0.5;
 /// From a standing player's origin down to the feet.
 const STANDING_HALF_HEIGHT: f32 = 36.0;
 
+fn movement_sound(effects: &mut Effects, player: &Player) {
+    let sound = if player.jumped {
+        ("player/pl_jump1.wav", 0.6)
+    } else if player.landed >= 580.0 {
+        ("player/pl_fallpain3.wav", 1.0)
+    } else if player.landed >= 200.0 {
+        ("player/pl_jumpland2.wav", 0.55)
+    } else {
+        return;
+    };
+    effects.play(sound.0, 0, 4, None, sound.1, 0.0, 100);
+}
+
 /// What the renderer uploads once the window exists. Dropped after the
 /// upload, so the CPU copies do not stay in memory.
 pub struct Scene {
@@ -57,6 +70,36 @@ pub struct Scene {
     pub lightmaps: LightmapAtlas,
     pub sky: Option<SkyBox>,
     pub gamma: GammaTables,
+}
+
+#[derive(Default)]
+pub struct ViewMotion {
+    cycle: f32,
+    bob: f32,
+    last_time: Option<f32>,
+    last_forward: Option<Vec3>,
+}
+
+impl ViewMotion {
+    fn update(&mut self, time: f32, camera: &Camera, player: &Player) -> Vec3 {
+        let dt = self
+            .last_time
+            .replace(time)
+            .map_or(0.0, |last| (time - last).clamp(0.0, 0.1));
+        let forward = camera.forward();
+        let previous = self.last_forward.get_or_insert(forward);
+        let difference = forward - *previous;
+        *previous = (*previous + difference * (dt * 5.0 * difference.length().max(1.0)).min(1.0))
+            .normalize_or_zero();
+        if player.on_ground {
+            // cl_bobcycle 0.8, cl_bobup 0.5, cl_bob 0.01
+            self.cycle = (self.cycle + dt) % 0.8;
+            let phase = self.cycle / 0.8 * std::f32::consts::TAU;
+            self.bob = (player.velocity.truncate().length() * 0.01 * (0.3 + 0.7 * phase.sin()))
+                .clamp(-7.0, 4.0);
+        }
+        forward * (0.4 * self.bob) + Vec3::Z * (self.bob - 1.0) - difference * 5.0
+    }
 }
 
 /// What the map holds besides its static geometry.
@@ -76,6 +119,7 @@ pub struct MapState {
     pub demo: Option<DemoPlayer>,
     pub live: Option<Live>,
     pub live_player: LivePlayer,
+    pub view_motion: ViewMotion,
 }
 
 /// The last authoritative player state received from the server.
@@ -88,6 +132,13 @@ pub struct LivePlayer {
     playable: bool,
     velocity: Vec3,
     punch: Vec3,
+    prediction: std::collections::BTreeMap<u32, Player>,
+    authoritative: Option<Player>,
+    max_error: f32,
+    max_error_ack: u32,
+    samples: usize,
+    jump_held: bool,
+    last_sound_command: u32,
 }
 
 impl MapState {
@@ -150,6 +201,64 @@ impl MapState {
         }
         let (sequence, body, anim_time) = live.weapon_anim;
         let state = &mut self.live_player;
+        let solids = Self::movement_solids(&self.world_trace, &self.entities);
+        let server = &demo.client().move_vars;
+        let vars = MoveVars {
+            gravity: server.gravity,
+            friction: server.friction,
+            edge_friction: server.edge_friction,
+            water_friction: server.water_friction,
+            stop_speed: server.stop_speed,
+            accelerate: server.accelerate,
+            air_accelerate: server.air_accelerate,
+            max_velocity: server.max_velocity,
+            step_size: server.step_size,
+        };
+        for (ack, data) in live.snapshots.drain(..) {
+            if !player_is_playable(&data) {
+                state.authoritative = None;
+                state.prediction.clear();
+            } else {
+                let predicted = state.prediction.remove(&ack);
+                if let Some(predicted) = &predicted {
+                    let error = predicted
+                        .origin
+                        .distance(Vec3::from_array(data.vec3("origin")));
+                    state.samples += 1;
+                    if error > state.max_error {
+                        state.max_error = error;
+                        state.max_error_ack = ack;
+                    }
+                }
+                let mut player = Player::from_server(
+                    &data,
+                    live.commands
+                        .iter()
+                        .rev()
+                        .find(|(sequence, _, _)| *sequence <= ack)
+                        .map_or(state.jump_held, |(_, input, _)| {
+                            input.buttons & button::JUMP != 0
+                        }),
+                );
+                if let Some(predicted) = predicted.or_else(|| state.authoritative.take()) {
+                    player.surface_friction = predicted.surface_friction;
+                    if !player.on_ground {
+                        player.fall_speed = predicted.fall_speed;
+                    }
+                }
+                state.authoritative = Some(player);
+            }
+            state.prediction.retain(|&sequence, _| sequence > ack);
+            while live
+                .commands
+                .front()
+                .is_some_and(|(sequence, _, _)| *sequence <= ack)
+            {
+                if let Some((_, input, _)) = live.commands.pop_front() {
+                    state.jump_held = input.buttons & button::JUMP != 0;
+                }
+            }
+        }
         let data = demo.client().client_data();
         let model = data.and_then(|data| demo.studio_model(data.i32("viewmodel")));
         if state.data_serial != live.data_serial
@@ -164,9 +273,23 @@ impl MapState {
             state.playable = player_is_playable(data);
             camera.origin = state.origin + state.eye_offset;
         }
+        let mut model_offset = Vec3::ZERO;
+        if let Some(mut predicted) = state.authoritative.clone() {
+            for &(sequence, input, msec) in &live.commands {
+                predicted.command(&solids, &vars, input, msec);
+                if sequence > state.last_sound_command {
+                    movement_sound(&mut self.effects, &predicted);
+                    state.last_sound_command = sequence;
+                }
+                state.prediction.insert(sequence, predicted.clone());
+            }
+            camera.origin = predicted.eyes();
+            model_offset = self.view_motion.update(seconds, camera, &predicted);
+            camera.origin.z += self.view_motion.bob;
+        }
         self.view_model = model.filter(|_| state.playable).map(|model| ModelEntity {
             model,
-            origin: camera.origin,
+            origin: camera.origin + model_offset,
             angles: Vec3::new(
                 -(camera.pitch + state.punch.x),
                 camera.yaw + state.punch.y,
@@ -248,7 +371,36 @@ impl MapState {
                 .iter()
                 // Traces do not turn models, so turned ones are left out.
                 .filter(|entity| entity.solid && !entity.hidden && entity.angles == Vec3::ZERO)
-                .map(|entity| (entity.model, entity.origin))
+                .map(|entity| (entity.model, entity.collision_origin))
+                .collect(),
+            ladders: entities
+                .list
+                .iter()
+                .filter(|entity| entity.classname == "func_ladder")
+                .map(|entity| (entity.model, entity.origin, entity.origin + entity.center))
+                .collect(),
+            water: entities
+                .list
+                .iter()
+                .filter(|entity| entity.classname == "func_water")
+                .map(|entity| (entity.model, entity.collision_origin))
+                .collect(),
+            friction_volumes: entities
+                .list
+                .iter()
+                .filter(|entity| entity.classname == "func_friction")
+                .map(|entity| (entity.model, entity.collision_origin, entity.friction))
+                .collect(),
+            movers: entities
+                .list
+                .iter()
+                .filter(|entity| {
+                    entity.solid
+                        && !entity.hidden
+                        && entity.angles == Vec3::ZERO
+                        && entity.push_velocity != Vec3::ZERO
+                })
+                .map(|entity| (entity.model, entity.collision_origin, entity.push_velocity))
                 .collect(),
         }
     }
@@ -338,6 +490,24 @@ impl MapState {
         translucent.sort_by(|(a, _), (b, _)| a.draw_order(b));
         let translucent: Vec<Translucent> = translucent.into_iter().map(|(_, item)| item).collect();
 
+        let size = renderer.size();
+        let mut hud = self.hud(size);
+        if let Some(liquid) = self.solids().liquid(eye) {
+            let color = match liquid {
+                bsp::contents::SLIME => [0.16, 0.32, 0.04, 0.3],
+                bsp::contents::LAVA => [0.88, 0.24, 0.04, 0.35],
+                _ => [0.36, 0.25, 0.12, 0.28],
+            };
+            hud.insert(
+                0,
+                HudRect {
+                    min: [0.0, 0.0],
+                    max: size,
+                    color,
+                },
+            );
+        }
+
         renderer.render(&FrameInput {
             view_projection: view.view_projection,
             eye,
@@ -349,7 +519,7 @@ impl MapState {
             sprites: &sprites,
             translucent: &translucent,
             particles: &particles,
-            hud: &self.hud(renderer.size()),
+            hud: &hud,
         });
     }
 }
@@ -402,13 +572,24 @@ pub fn check(
             };
             // Release between trigger pulls so a semi-automatic pistol fires again.
             let attack = walk > 1.0 && (walk - 1.0) % 0.35 < 0.15;
-            let buttons = if attack {
-                button::ATTACK
-            } else if movement.forward > 0.0 {
-                button::FORWARD
-            } else {
-                0
+            let movement = MoveInput {
+                side: if (0.9..1.2).contains(&walk) { 1.0 } else { 0.0 },
+                jump: (1.2..1.28).contains(&walk),
+                duck: (1.85..2.40).contains(&walk),
+                ..movement
             };
+            let mut buttons = 0;
+            for (active, button) in [
+                (attack, button::ATTACK),
+                (movement.forward > 0.0, button::FORWARD),
+                (movement.side > 0.0, button::RIGHT),
+                (movement.jump, button::JUMP),
+                (movement.duck, button::DUCK),
+            ] {
+                if active {
+                    buttons |= button;
+                }
+            }
             let draw_time = map.update_live(time, &mut camera, movement, buttons)?;
             if walking.is_none() && map.live_player.playable {
                 initial = map.live_player.origin;
@@ -432,7 +613,7 @@ pub fn check(
                 distance = distance.max((map.live_player.origin - initial).dot(direction));
                 speed = speed.max(map.live_player.velocity.truncate().length());
             }
-            if walk >= 2.5 || time > 20.0 {
+            if walk >= 2.8 || time > 45.0 {
                 let live = map.live.as_ref().expect("LAN check has a session");
                 let count = map
                     .demo
@@ -444,6 +625,20 @@ pub fn check(
                 println!(
                     "LAN server origin {}, moved {distance:.1} units along spawn yaw, peak speed {speed:.1} units/s, {count} entities, {} local weapon events",
                     map.live_player.origin, live.shots
+                );
+                println!(
+                    "LAN prediction maximum error {:.3} units at ack {} across {} acknowledged usercmds",
+                    map.live_player.max_error,
+                    map.live_player.max_error_ack,
+                    map.live_player.samples
+                );
+                println!(
+                    "LAN F3 AK-47 purchase: {}",
+                    if live.bought_ak {
+                        "confirmed"
+                    } else {
+                        "unconfirmed"
+                    }
                 );
                 if !rendered_spawn || distance <= 2.0 || live.shots == 0 || count == 0 {
                     return Err("LAN check did not observe movement, entities and a shot".into());
@@ -622,8 +817,15 @@ impl App {
         match &mut self.player {
             Some(player) if !self.noclip => {
                 let solids = self.map.solids();
-                player.advance(&solids, &self.move_vars, self.camera.yaw, input, seconds);
+                player.advance(
+                    &solids,
+                    &self.move_vars,
+                    (self.camera.yaw, self.camera.pitch),
+                    input,
+                    seconds,
+                );
                 self.camera.origin = player.eyes();
+                movement_sound(&mut self.map.effects, player);
                 // Counter-Strike's steps: only running on the ground is
                 // heard, a step every 0.3 seconds.
                 let speed = player.velocity.truncate().length();
@@ -665,6 +867,13 @@ impl App {
         let punch = self
             .map
             .update_weapons(time, frame_time, input, &shooter, self.camera.origin);
+        if walking {
+            let model_offset = self.map.view_motion.update(time, &self.camera, player);
+            self.camera.origin.z += self.map.view_motion.bob;
+            if let Some(model) = &mut self.map.view_model {
+                model.origin += self.map.view_motion.bob * Vec3::Z + model_offset;
+            }
+        }
         if let Some(weapons) = &self.map.weapons {
             player.max_speed = weapons.max_speed();
         }
@@ -796,7 +1005,7 @@ impl App {
                                 self.map.demo.as_ref().expect("LAN scene source"),
                             ),
                             (_, KeyCode::F2) => live.command("m4a1"),
-                            (_, KeyCode::F3) => live.command("ak47"),
+                            (_, KeyCode::F3) => live.quick_buy_ak(),
                             (_, KeyCode::F4) => live.command("primammo"),
                             (_, KeyCode::F5) => live.command("secammo"),
                             _ => Ok(()),
