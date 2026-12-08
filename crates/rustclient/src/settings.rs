@@ -648,37 +648,6 @@ impl Settings {
         self.binds.retain(|(_, bound)| bound != command);
     }
 
-    pub fn rebind(&mut self, key: &str, command: &str, alternate: bool) {
-        let key = key.to_ascii_lowercase();
-        let slot = self
-            .keys_for(command)
-            .nth(usize::from(alternate))
-            .map(str::to_owned);
-        if slot.as_deref() == Some(&key) {
-            return;
-        }
-        if let Some(previous) = slot.as_deref()
-            && self.binding(&key) == Some(command)
-        {
-            for (bound, _) in &mut self.binds {
-                if bound == previous {
-                    bound.clone_from(&key);
-                } else if *bound == key {
-                    *bound = previous.to_owned();
-                }
-            }
-            return;
-        }
-        self.remove_bind(&key);
-        if let Some(entry) =
-            slot.and_then(|slot| self.binds.iter_mut().find(|(bound, _)| *bound == slot))
-        {
-            entry.0 = key;
-        } else {
-            self.binds.push((key, command.into()));
-        }
-    }
-
     fn remove_bind(&mut self, key: &str) {
         self.binds.retain(|(bound, _)| bound != key);
     }

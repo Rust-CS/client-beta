@@ -1,4 +1,5 @@
 use super::*;
+use crate::binds;
 
 pub(super) const PAGES: &[&str] = &[
     "Multiplayer",
@@ -20,9 +21,11 @@ pub(super) const OPTION_TABS: usize = 2800;
 pub(super) const OPTION_TAB_LAST: usize = OPTION_TABS + PAGES.len() - 1;
 pub(super) const CONTROLS: usize = 3000;
 pub(super) const EDIT_KEY: usize = 2900;
-pub(super) const ALTERNATE: usize = 2901;
-/// Per-row hit ids for the ALTERNATE column (`ALTERNATE_ROWS + line`).
-pub(super) const ALTERNATE_ROWS: usize = 2400;
+pub(super) const ADD_KEY: usize = 2901;
+/// The footer button; the selected row's "+" plate uses `ADD_KEY`.
+pub(super) const ADD_KEY_BUTTON: usize = 2909;
+/// One id per key plate on the Keyboard page (`CHIPS + n`).
+pub(super) const CHIPS: usize = 2400;
 pub(super) const CLEAR_KEY: usize = 2902;
 pub(super) const DEFAULTS: usize = 2903;
 pub(super) const NAME: usize = 2904;
@@ -34,6 +37,8 @@ pub(super) const CROSSHAIR_COLOR: usize = 2914;
 pub(super) const CROSSHAIR_TRANS: usize = 2915;
 pub(super) const MIC_TEST: usize = 2911;
 pub(super) const SENSITIVITY_FIELD: usize = 2916;
+/// The search box's name in `option_field`; not a setting.
+pub(super) const SEARCH: &str = "_search";
 pub(super) const COMBO_ITEMS: usize = 3100;
 pub(super) const ADV_DRAG: usize = 3200;
 pub(super) const ADV_CLOSE: usize = 3201;
@@ -600,130 +605,169 @@ pub(super) fn actions(files: &GameFiles) -> Vec<(String, String)> {
     entries
 }
 
-pub(super) fn key_label(key: &str) -> String {
-    let named = match key {
-        "arrowup" => "Up",
-        "arrowdown" => "Down",
-        "arrowleft" => "Left",
-        "arrowright" => "Right",
-        "wheelup" => "Wheel Up",
-        "wheeldown" => "Wheel Down",
-        "space" => "Space",
-        "shiftleft" => "Left Shift",
-        "shiftright" => "Right Shift",
-        "controlleft" => "Left Ctrl",
-        "controlright" => "Right Ctrl",
-        "altleft" => "Left Alt",
-        "altright" => "Right Alt",
-        "pageup" => "PageUp",
-        "pagedown" => "PageDown",
-        "quote" => "'",
-        "slash" => "/",
-        "semicolon" => ";",
-        "comma" => ",",
-        "period" => ".",
-        "bracketleft" => "[",
-        "bracketright" => "]",
-        "backslash" => "\\",
-        "end" => "End",
-        "insert" => "Insert",
-        "mouse1" => "MOUSE1",
-        "tab" => "Tab",
-        "enter" => "Enter",
-        "escape" => "Escape",
-        key => {
-            return key
-                .strip_prefix("key")
-                .or_else(|| key.strip_prefix("digit"))
-                .unwrap_or(key)
-                .to_ascii_uppercase();
-        }
-    };
-    named.into()
-}
-
-pub(super) fn keyboard(
-    ui: &mut Widgets<'_>,
-    area: Rect,
+/// Rows of the key table matching the search, with their section headers.
+pub(super) fn filter_rows(
     data: &Settings,
     actions: &[(String, String)],
-    scroll: usize,
-    selected: usize,
-    binding: Option<&(String, bool)>,
+    query: &str,
+) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let mut rows = Vec::new();
+    let mut header = None;
+    for (line, (command, label)) in actions.iter().enumerate() {
+        if command == "blank" {
+            header = Some(line);
+            continue;
+        }
+        if label.to_lowercase().contains(&query)
+            || data
+                .keys_for(command)
+                .any(|chord| binds::label(chord).to_lowercase().contains(&query))
+        {
+            rows.extend(header.take());
+            rows.push(line);
+        }
+    }
+    rows
+}
+
+/// A plate wide enough for its text in the 15px dialog font. Widgets cannot
+/// measure text, so this rounds each glyph class up.
+fn plate_width(text: &str) -> f32 {
+    let glyphs: f32 = text
+        .chars()
+        .map(|c| match c {
+            'W' | 'M' => 15.0,
+            'm' | 'w' | '+' => 13.0,
+            'i' | 'l' | 'j' | ' ' | '.' | ',' | ';' | '\'' | '`' => 5.0,
+            'f' | 'r' | 't' | '[' | ']' | '/' | '\\' | '-' => 7.0,
+            c if c.is_uppercase() || c.is_ascii_digit() => 11.0,
+            _ => 9.0,
+        })
+        .sum();
+    (glyphs + 12.0).max(20.0)
+}
+
+pub(super) struct KeyTable<'a> {
+    pub data: &'a Settings,
+    pub actions: &'a [(String, String)],
+    pub rows: &'a [usize],
+    pub scroll: usize,
+    pub selected: usize,
+    pub chord: Option<&'a str>,
+}
+
+/// Draws the action list with one plate per bound key. Fills `chips` with the
+/// row and chord behind each `CHIPS + n` id and returns the scroll limit.
+pub(super) fn keyboard(
+    ui: &mut Widgets<'_>,
+    list: Rect,
+    table: KeyTable<'_>,
+    chips: &mut Vec<(usize, String)>,
 ) -> usize {
-    const SELECT_BG: Color = [149, 136, 49, 255];
-    const SELECT_FG: Color = [255, 255, 255, 255];
-    let list = area;
+    const PLATE: Color = [149, 136, 49, 255];
+    const WHITE: Color = [255, 255, 255, 255];
+    chips.clear();
     ui.list_panel(list);
-    let row = 20.0;
-    let count = actions.len();
+    let row = 22.0;
     let header = 24.0;
+    let count = table.rows.len();
     let visible = ((list.h - header - 1.0) / row).max(1.0) as usize;
     let maximum = count.saturating_sub(visible);
-    let start = scroll.min(maximum);
+    let start = table.scroll.min(maximum);
+    let blank = |line: usize| table.actions[line].0 == "blank";
     // The header stays put and names the section being scrolled through.
-    let section = actions
+    let section = table
+        .rows
         .iter()
         .take(start + 1)
         .rev()
-        .find(|(command, _)| command == "blank")
-        .map_or_else(String::new, |(_, label)| label.to_ascii_uppercase());
-    // A wider list gives half of the extra space to the action names.
-    let extra = (list.w - 480.0).max(0.0);
-    let key_x = 233.0 + (extra * 0.5).floor();
-    let alt_x = 361.0 + (extra * 0.75).floor();
-    let alt_w = list.w - 21.0 - alt_x;
-    for (x, w, heading) in [
-        (7.0, key_x - 13.0, section.as_str()),
-        (key_x, alt_x - key_x - 8.0, "KEY/BUTTON"),
-        (alt_x, alt_w, "ALTERNATE"),
-    ] {
-        caption_small(ui, rect(list.x + x, list.y + 6.0, w, row), heading, GOLD);
-    }
-    let first = start + usize::from(actions.get(start).is_some_and(|(c, _)| c == "blank"));
-    for (line, (command, label)) in actions.iter().enumerate().skip(first).take(visible) {
-        let y = list.y + header + row * (line - first) as f32;
+        .find(|&&line| blank(line))
+        .map_or_else(String::new, |&line| {
+            table.actions[line].1.to_ascii_uppercase()
+        });
+    let keys_x = 200.0 + ((list.w - 480.0).max(0.0) * 0.4).floor();
+    caption_small(
+        ui,
+        rect(list.x + 7.0, list.y + 6.0, keys_x - 13.0, 20.0),
+        &section,
+        GOLD,
+    );
+    caption_small(
+        ui,
+        rect(list.x + keys_x, list.y + 6.0, 80.0, 20.0),
+        "KEYS",
+        GOLD,
+    );
+    let first = start + usize::from(table.rows.get(start).is_some_and(|&line| blank(line)));
+    for (n, &line) in table.rows.iter().skip(first).take(visible).enumerate() {
+        let y = list.y + header + row * n as f32;
         let r = rect(list.x + 7.0, y, list.w - 28.0, row);
-        if command == "blank" {
-            caption_small(
-                ui,
-                rect(r.x, y, 360.0, row),
-                &label.to_ascii_uppercase(),
-                GOLD,
-            );
+        let (command, label) = &table.actions[line];
+        if blank(line) {
+            caption_small(ui, r, &label.to_ascii_uppercase(), GOLD);
             continue;
         }
+        let selected = line == table.selected;
         ui.hit(ROWS + line, r, true, "");
-        let alt = rect(list.x + alt_x, y, alt_w, row);
-        ui.hit(ALTERNATE_ROWS + line, alt, true, "Edit alternate");
-        let hot = line == selected
-            || ui.input.focus == Some(ROWS + line)
-            || ui.input.focus == Some(ALTERNATE_ROWS + line);
-        if hot {
-            ui.fill(r, SELECT_BG);
+        if selected {
+            ui.fill(r, PLATE);
         }
-        // Rows are plain white in the original, brighter than page labels.
-        let color = SELECT_FG;
-        // Clip labels inside the list so they never spill past the edge.
-        caption(ui, rect(r.x + 6.0, y, key_x - 19.0, row), label, color);
-        let keys: Vec<_> = data.keys_for(command).take(2).collect();
-        for column in 0..2 {
-            let (x, w) = if column == 0 {
-                (key_x, alt_x - key_x - 4.0)
-            } else {
-                (alt_x, alt_w)
+        caption(
+            ui,
+            rect(r.x + 6.0, y, keys_x - 19.0, row),
+            label,
+            WHITE,
+        );
+        let mut x = list.x + keys_x;
+        let end = r.x + r.w - 4.0;
+        let total = table.data.keys_for(command).count();
+        for (index, chord) in table.data.keys_for(command).enumerate() {
+            let text = binds::label(chord);
+            let width = plate_width(&text);
+            // Leave room for the "+N" marker or the add button.
+            let reserve = match (index + 1 < total, selected) {
+                (true, _) => 36.0,
+                (false, true) => 24.0,
+                (false, false) => 0.0,
             };
-            let cell = rect(list.x + x, y, w, row);
-            let editing = binding.is_some_and(|(cmd, alt)| {
-                cmd == command && ((*alt && column == 1) || (!*alt && column == 0))
-            });
-            if editing {
-                ui.fill(cell, GOLD);
-            } else {
-                let text = keys.get(column).map(|k| key_label(k)).unwrap_or_default();
-                caption(ui, cell, &text, color);
+            if x + width > end - reserve {
+                caption(ui, rect(x, y, 34.0, row), &format!("+{}", total - index), WHITE);
+                x += 34.0;
+                break;
             }
+            let plate = rect(x, y + 2.0, width, row - 4.0);
+            let active = selected && table.chord == Some(chord);
+            ui.hit(CHIPS + chips.len(), plate, true, "");
+            ui.fill(
+                plate,
+                if active {
+                    [220, 202, 90, 255]
+                } else {
+                    [76, 88, 68, 255]
+                },
+            );
+            ui.bevel(plate, "buttonborder", active);
+            caption(
+                ui,
+                rect(plate.x + 6.0, y, width - 6.0, row),
+                &text,
+                if active { [24, 28, 20, 255] } else { WHITE },
+            );
+            chips.push((line, chord.to_owned()));
+            x += width + 4.0;
         }
+        if selected && x + 20.0 <= end {
+            ui.button(ADD_KEY, rect(x, y + 2.0, 20.0, row - 4.0), "+", false, "");
+        }
+    }
+    if count == 0 {
+        caption(
+            ui,
+            rect(list.x + 13.0, list.y + header, list.w - 40.0, row),
+            "No actions match the search.",
+            MUTED,
+        );
     }
     ui.menu_scroll_bar(
         SCROLL_IDS,

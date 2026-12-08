@@ -1,3 +1,4 @@
+use crate::binds;
 use std::{
     cmp::Ordering,
     net::SocketAddr,
@@ -433,6 +434,14 @@ impl ResourceLayout {
     }
 }
 
+/// A key combination being recorded: the last key pressed is the trigger.
+struct Capture {
+    command: String,
+    /// The chord being changed; `None` adds one.
+    replace: Option<String>,
+    keys: Vec<String>,
+}
+
 pub struct Utility {
     pub kind: Option<Kind>,
     pub client: Client,
@@ -459,7 +468,12 @@ pub struct Utility {
     scroll: usize,
     max_scroll: usize,
     page: usize,
-    binding: Option<(String, bool)>,
+    binding: Option<Capture>,
+    selected_chord: Option<String>,
+    /// Row and chord behind each key plate of the last paint.
+    chips: Vec<(usize, String)>,
+    bind_note: Option<String>,
+    search: String,
     key_rows: Vec<(String, String)>,
     selected_key: usize,
     option_field: &'static str,
@@ -559,6 +573,10 @@ impl Utility {
             max_scroll: 0,
             page: 0,
             binding: None,
+            selected_chord: None,
+            chips: Vec::new(),
+            bind_note: None,
+            search: String::new(),
             key_rows: actions(files),
             selected_key: 0,
             option_field: "name",
@@ -720,6 +738,8 @@ impl Utility {
         self.kind = None;
         self.options = None;
         self.binding = None;
+        self.selected_chord = None;
+        self.bind_note = None;
         self.editing_favourite = false;
         self.combo = false;
         self.option_combo = None;
@@ -802,6 +822,11 @@ impl Utility {
         self.error = None;
         if page == PAGE_MULTIPLAYER {
             self.load_option_field("name");
+        } else if page == PAGE_KEYBOARD {
+            self.search.clear();
+            self.bind_note = None;
+            self.load_option_field(SEARCH);
+            self.input.focus = None;
         }
     }
 
@@ -1238,28 +1263,8 @@ impl Utility {
                         self.keyboard_defaults = true;
                         self.keyboard_defaults_offset = [0.0; 2];
                     }
-                    EDIT_KEY | ALTERNATE | CLEAR_KEY => {
-                        if let Some((command, _)) = self.key_rows.get(self.selected_key)
-                            && command != "blank"
-                        {
-                            if id == CLEAR_KEY {
-                                let has = self
-                                    .options
-                                    .as_ref()
-                                    .unwrap()
-                                    .1
-                                    .keys_for(command)
-                                    .next()
-                                    .is_some();
-                                if has {
-                                    self.options.as_mut().unwrap().1.unbind_command(command);
-                                }
-                            } else {
-                                self.binding = Some((command.clone(), id == ALTERNATE));
-                                self.input.focus = None;
-                            }
-                        }
-                    }
+                    ADD_KEY | ADD_KEY_BUTTON => self.key_action(ADD_KEY),
+                    EDIT_KEY | CLEAR_KEY => self.key_action(id),
                     MIC_TEST => {
                         // No capture path in voice.rs — keep the control disabled in paint.
                     }
@@ -1268,21 +1273,15 @@ impl Utility {
                     {
                         self.pick_option_combo(id - COMBO_ITEMS);
                     }
-                    id if self.page == PAGE_KEYBOARD
-                        && (ALTERNATE_ROWS..OPTION_TABS).contains(&id) =>
-                    {
-                        let line = id - ALTERNATE_ROWS;
-                        if let Some((command, _)) = self.key_rows.get(line)
-                            && command != "blank"
-                        {
-                            self.selected_key = line;
-                            self.binding = Some((command.clone(), true));
-                            self.input.focus = None;
+                    id if self.page == PAGE_KEYBOARD && (CHIPS..OPTION_TABS).contains(&id) => {
+                        if let Some((line, chord)) = self.chips.get(id - CHIPS) {
+                            self.selected_key = *line;
+                            self.selected_chord = Some(chord.clone());
                         }
                     }
-                    ROWS..ALTERNATE_ROWS if self.page == PAGE_KEYBOARD => {
+                    ROWS..CHIPS if self.page == PAGE_KEYBOARD => {
                         self.selected_key = id - ROWS;
-                        // Double-click / Edit key: second click while selected starts bind.
+                        self.selected_chord = None;
                     }
                     id if id == CONTROLS + 1 && self.page == PAGE_VIDEO => {
                         self.option_combo = if self.option_combo == Some(id) {
@@ -1567,12 +1566,99 @@ impl Utility {
         self.recent_servers.clone()
     }
 
-    fn bind(&mut self, key: &str) {
-        if let Some((command, alternate)) = self.binding.take()
-            && let Some((_, draft)) = &mut self.options
-        {
-            draft.rebind(key, &command, alternate);
+    fn key_action(&mut self, id: usize) {
+        let Some((command, _)) = self.key_rows.get(self.selected_key) else {
+            return;
+        };
+        if command == "blank" {
+            return;
         }
+        let command = command.clone();
+        let Some((_, draft)) = &mut self.options else {
+            return;
+        };
+        // The selected plate, or the command's first key.
+        let current = self
+            .selected_chord
+            .clone()
+            .filter(|chord| draft.bound_to(chord) == Some(command.as_str()))
+            .or_else(|| draft.keys_for(&command).next().map(str::to_owned));
+        if id == CLEAR_KEY {
+            if let Some(chord) = current {
+                draft.remove_chord(&chord);
+                self.selected_chord = None;
+                self.bind_note = None;
+            }
+            return;
+        }
+        self.binding = Some(Capture {
+            command,
+            replace: current.filter(|_| id == EDIT_KEY),
+            keys: Vec::new(),
+        });
+        self.input.focus = None;
+    }
+
+    fn capture_down(&mut self, key: &str) {
+        if let Some(capture) = &mut self.binding {
+            let key = key.to_ascii_lowercase();
+            if !capture.keys.contains(&key) && capture.keys.len() < 4 {
+                capture.keys.push(key);
+            }
+        }
+    }
+
+    /// The first release of a recorded key finishes the combination.
+    fn capture_up(&mut self, key: &str) {
+        let key = key.to_ascii_lowercase();
+        if self
+            .binding
+            .as_ref()
+            .is_none_or(|capture| !capture.keys.contains(&key))
+        {
+            return;
+        }
+        let Some(capture) = self.binding.take() else {
+            return;
+        };
+        let Some((_, draft)) = &mut self.options else {
+            return;
+        };
+        let chord = binds::normalize(&capture.keys.join("+"));
+        let name = |command: &str| {
+            self.key_rows
+                .iter()
+                .find(|(c, _)| c == command)
+                .map_or_else(|| command.to_owned(), |(_, label)| label.clone())
+        };
+        let taken = draft
+            .bound_to(&chord)
+            .filter(|&other| other != capture.command)
+            .map(&name);
+        draft.set_bind(&chord, &capture.command, capture.replace.as_deref());
+        let mut notes = Vec::new();
+        if let Some(other) = taken {
+            notes.push(format!("{} was taken from {other}.", binds::label(&chord)));
+        }
+        let mut keys: Vec<&str> = chord.split('+').collect();
+        let trigger = keys.pop().unwrap_or_default();
+        if !keys.is_empty()
+            && let Some(other) = draft.binding(trigger).filter(|&c| c != capture.command)
+        {
+            notes.push(format!(
+                "{} is off while {} is held.",
+                name(other),
+                binds::label(&keys.join("+"))
+            ));
+        }
+        self.bind_note = (!notes.is_empty()).then(|| notes.join(" "));
+        self.selected_chord = Some(chord);
+    }
+
+    /// A key that has no separate release, such as the wheel.
+    fn bind(&mut self, key: &str) {
+        self.capture_down(key);
+        self.capture_up(key);
     }
 
     pub fn track(&mut self, event: &WindowEvent) {
@@ -1593,6 +1679,9 @@ impl Utility {
                     self.pointer = false;
                     self.control = false;
                     self.shift = false;
+                    if let Some(capture) = &mut self.binding {
+                        capture.keys.clear();
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1687,13 +1776,34 @@ impl Utility {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = *state == ElementState::Pressed;
-                if down
-                    && self.binding.is_some()
+                if self.binding.is_some()
                     && (*button != MouseButton::Left
                         || !matches!(self.input.hover, Some(OK | CANCEL | CLOSE)))
                 {
-                    self.bind(&crate::settings::mouse_key(*button));
+                    let key = crate::settings::mouse_key(*button);
+                    if down {
+                        self.capture_down(&key);
+                    } else {
+                        self.capture_up(&key);
+                    }
                     return None;
+                }
+                // Right click on a key plate removes it.
+                if *button == MouseButton::Right
+                    && down
+                    && matches!(self.kind, Some(Kind::Options))
+                    && self.page == PAGE_KEYBOARD
+                    && !self.keyboard_defaults
+                    && let Some((line, chord)) = self
+                        .input
+                        .hover
+                        .and_then(|id| id.checked_sub(CHIPS))
+                        .and_then(|n| self.chips.get(n))
+                        .cloned()
+                {
+                    self.selected_key = line;
+                    self.selected_chord = Some(chord);
+                    self.key_action(CLEAR_KEY);
                 }
                 if *button == MouseButton::Right
                     && down
@@ -1877,6 +1987,11 @@ impl Utility {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 return self.key(event);
             }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.capture_up(&format!("{code:?}"));
+                }
+            }
             _ => {}
         }
         None
@@ -1920,7 +2035,7 @@ impl Utility {
                 if code == KeyCode::Escape {
                     self.binding = None;
                 } else {
-                    self.bind(&format!("{code:?}"));
+                    self.capture_down(&format!("{code:?}"));
                 }
             }
             return None;
@@ -2006,6 +2121,14 @@ impl Utility {
                 self.input.cycle(&self.targets, self.shift);
                 self.arm_map(self.input.focus);
             }
+            KeyCode::Delete
+                if !field && matches!(self.kind, Some(Kind::Options)) && self.page == PAGE_KEYBOARD =>
+            {
+                self.key_action(CLEAR_KEY);
+            }
+            // Enter in the search box must not close Options.
+            KeyCode::Enter | KeyCode::NumpadEnter
+                if field && self.option_field == SEARCH && self.page == PAGE_KEYBOARD => {}
             KeyCode::Enter | KeyCode::NumpadEnter if !event.repeat => {
                 let id = self
                     .input
@@ -2620,45 +2743,81 @@ impl Utility {
                         }
                     }
                     PAGE_KEYBOARD => {
-                        self.max_scroll = keyboard(
-                            widgets,
-                            rect(bounds.x + 17.0, bounds.y + 70.0, bounds.w - 32.0, bounds.h - 149.0),
-                            settings,
-                            &self.key_rows,
-                            self.scroll,
-                            self.selected_key,
-                            self.binding.as_ref(),
-                        );
-                        self.scroll = self.scroll.min(self.max_scroll);
-                        widgets.button(
-                            DEFAULTS,
-                            rect(bounds.x + 17.0, bounds.y + bounds.h - 71.0, 105.0, 24.0),
-                            "Use Defaults",
-                            false,
-                            "",
-                        );
-                        widgets.button(
-                            EDIT_KEY,
-                            rect(bounds.x + bounds.w - 197.0, bounds.y + bounds.h - 71.0, 84.0, 24.0),
-                            "Edit key",
-                            false,
-                            "",
-                        );
-                        let can_clear = self
+                        let at = |x: f32, y: f32, w: f32| rect(bounds.x + x, bounds.y + y, w, 24.0);
+                        let query = if self.option_field == SEARCH {
+                            self.field.text().to_owned()
+                        } else {
+                            String::new()
+                        };
+                        if query != self.search {
+                            self.search.clone_from(&query);
+                            self.scroll = 0;
+                        }
+                        let search = at(17.0, 66.0, bounds.w - 32.0);
+                        if self.option_field == SEARCH && !self.keyboard_defaults {
+                            field = Some(search);
+                        } else {
+                            widgets.inset(search);
+                        }
+                        let rows = filter_rows(settings, &self.key_rows, &query);
+                        // The selection stays on a row that is shown.
+                        let shown = |line: &usize| self.key_rows[*line].0 != "blank";
+                        if !rows.contains(&self.selected_key)
+                            && let Some(line) = rows.iter().find(|line| shown(line))
+                        {
+                            self.selected_key = *line;
+                            self.selected_chord = None;
+                        }
+                        let command = self
                             .key_rows
                             .get(self.selected_key)
-                            .is_some_and(|(cmd, _)| {
-                                cmd != "blank" && settings.keys_for(cmd).next().is_some()
-                            });
-                        widgets.button_enabled(
-                            CLEAR_KEY,
-                            rect(bounds.x + bounds.w - 99.0, bounds.y + bounds.h - 71.0, 84.0, 24.0),
-                            "Clear Key",
-                            false,
-                            "",
-                            can_clear,
-                            false,
+                            .filter(|(c, _)| c != "blank" && rows.contains(&self.selected_key))
+                            .map(|(c, _)| c.as_str());
+                        let chord = command.and_then(|command| {
+                            self.selected_chord
+                                .as_deref()
+                                .filter(|chord| settings.bound_to(chord) == Some(command))
+                                .or_else(|| settings.keys_for(command).next())
+                        });
+                        self.max_scroll = keyboard(
+                            widgets,
+                            rect(bounds.x + 17.0, bounds.y + 96.0, bounds.w - 32.0, bounds.h - 194.0),
+                            KeyTable {
+                                data: settings,
+                                actions: &self.key_rows,
+                                rows: &rows,
+                                scroll: self.scroll,
+                                selected: self.selected_key,
+                                chord,
+                            },
+                            &mut self.chips,
                         );
+                        self.scroll = self.scroll.min(self.max_scroll);
+                        options::caption_small(
+                            widgets,
+                            at(17.0, bounds.h - 97.0, bounds.w - 32.0),
+                            self.bind_note.as_deref().unwrap_or(
+                                "Right-click removes a key. Hold one and press another for a combo.",
+                            ),
+                            if self.bind_note.is_some() { GOLD } else { MUTED },
+                        );
+                        let y = bounds.h - 71.0;
+                        widgets.button(DEFAULTS, at(17.0, y, 105.0), "Use Defaults", false, "");
+                        for (id, x, label, enabled) in [
+                            (ADD_KEY_BUTTON, 285.0, "Add key", command.is_some()),
+                            (EDIT_KEY, 192.0, "Change", chord.is_some()),
+                            (CLEAR_KEY, 99.0, "Remove", chord.is_some()),
+                        ] {
+                            widgets.button_enabled(
+                                id,
+                                at(bounds.w - x, y, 84.0),
+                                label,
+                                false,
+                                "",
+                                enabled,
+                                false,
+                            );
+                        }
                     }
                     PAGE_MOUSE => {
                         for (i, spec) in mouse_rows().iter().enumerate() {
@@ -3634,7 +3793,7 @@ impl Utility {
             let title = if self.editing_favourite {
                 "Add Server"
             } else {
-                "Change binding"
+                "Set key"
             };
             let area = widgets.frame(window, title, (DRAG, Some(CLOSE), None), fade);
             widgets
@@ -3644,11 +3803,29 @@ impl Utility {
                 widgets.message_box(area, "IP address and optional port", OK, CANCEL, "Add");
                 field = Some(rect(area.x + 4.0, area.y + 38.0, area.w - 8.0, 25.0));
             } else {
-                widgets.label(
-                    rect(area.x, area.y, area.w, 28.0),
-                    "Press the new key or mouse button.",
-                    Role::Normal,
-                );
+                let (action, keys) = self.binding.as_ref().map_or_else(Default::default, |capture| {
+                    let action = self
+                        .key_rows
+                        .iter()
+                        .find(|(command, _)| *command == capture.command)
+                        .map_or_else(|| capture.command.clone(), |(_, label)| label.clone());
+                    (action, capture.keys.join("+"))
+                });
+                let lines = [
+                    format!("Press a key or combination for {action}."),
+                    if keys.is_empty() {
+                        "Release to confirm, Esc to cancel.".into()
+                    } else {
+                        binds::label(&keys)
+                    },
+                ];
+                for (i, line) in lines.iter().enumerate() {
+                    widgets.label(
+                        rect(area.x + 4.0, area.y + 4.0 + i as f32 * 24.0, area.w - 8.0, 22.0),
+                        line,
+                        Role::Normal,
+                    );
+                }
                 footer(&mut widgets, area, &[(CANCEL, "Cancel", true)], None);
             }
         }
@@ -3661,6 +3838,19 @@ impl Utility {
                 } else {
                     ""
                 },
+            );
+        }
+        // Drawn after the entry so its background does not cover the hint.
+        if matches!(kind, Kind::Options)
+            && self.page == PAGE_KEYBOARD
+            && self.search.is_empty()
+            && self.input.focus != Some(FIELD)
+            && let Some(r) = field
+        {
+            widgets.caption(
+                rect(r.x + 6.0, r.y, r.w - 12.0, r.h),
+                "Search action or key",
+                [160, 170, 149, 255],
             );
         }
         // Window controls and scroll bars stay reachable by pointer. Tab walks
@@ -4468,21 +4658,27 @@ mod tests {
         assert_eq!(client.borrow().binding("KeyJ"), None);
         click(&mut ui, OK);
         assert_eq!(client.borrow().get("crosshair_color"), "250 50 50");
-        // The primary key is the stock Up arrow; W stays as the alternate.
+        // Change replaces the first key (the stock Up arrow) in place.
         assert_eq!(client.borrow().binding("KeyJ"), Some("+forward"));
         assert_eq!(client.borrow().binding("ArrowUp"), None);
 
+        // A combination: the last key pressed is the trigger.
         ui.open(Kind::Options);
         click(&mut ui, OPTION_TABS + PAGE_KEYBOARD);
-        // Retail has no Edit alternate button — click the ALTERNATE column cell.
-        let alternate = ALTERNATE_ROWS + ui.selected_key;
-        click(&mut ui, alternate);
-        ui.bind("ArrowUp");
+        click(&mut ui, ADD_KEY_BUTTON);
+        ui.capture_down("ControlLeft");
+        ui.capture_down("KeyR");
+        ui.capture_up("ControlLeft");
+        assert!(!ui.binding_key());
+        assert!(ui.bind_note.as_deref().unwrap().contains("is off while Left Ctrl"));
         click(&mut ui, APPLY);
         assert_eq!(
             client.borrow().keys_for("+forward").collect::<Vec<_>>(),
-            ["keyj", "arrowup"],
+            ["keyj", "keyw", "controlleft+keyr"],
         );
+        click(&mut ui, CLEAR_KEY);
+        click(&mut ui, APPLY);
+        assert_eq!(client.borrow().bound_to("lctrl+r"), None);
 
         ui.open(Kind::Loading);
         assert!(matches!(
