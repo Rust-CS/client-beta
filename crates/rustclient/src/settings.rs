@@ -1,3 +1,4 @@
+use crate::binds;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -95,7 +96,7 @@ pub const BINDS: &[(&str, &str, &str)] = &[
     ("KeyG", "drop", "Drop weapon"),
     ("KeyN", "nightvision", "Night vision"),
     ("Space", "+jump", "Jump"),
-    ("ControlLeft", "+duck", "Duck"),
+    ("Ctrl", "+duck", "Duck"),
     ("Tab", "+showscores", "Scoreboard"),
     ("KeyI", "showbriefing", "Mission briefing"),
     ("KeyE", "+use", "Use"),
@@ -104,11 +105,11 @@ pub const BINDS: &[(&str, &str, &str)] = &[
     ("PageUp", "+lookup", "Look up"),
     ("PageDown", "+lookdown", "Look down"),
     ("End", "force_centerview", "Look straight ahead"),
-    ("AltLeft", "+strafe", "Strafe modifier"),
+    ("Alt", "+strafe", "Strafe modifier"),
     ("Insert", "+klook", "Keyboard look"),
     ("Semicolon", "+mlook", "Mouse look"),
     ("KeyR", "+reload", "Reload"),
-    ("ShiftLeft", "+walk", "Walk"),
+    ("Shift", "+walk", "Walk"),
     ("Mouse1", "+attack", "Fire"),
     ("Enter", "+attack", "Fire"),
     ("Mouse2", "+attack2", "Secondary fire"),
@@ -190,7 +191,7 @@ impl Default for Settings {
                 .collect(),
             binds: BINDS
                 .iter()
-                .map(|&(key, cmd, _)| (key.to_ascii_lowercase(), cmd.into()))
+                .map(|&(key, cmd, _)| (binds::normalize(key), cmd.into()))
                 .collect(),
             favourites: BTreeSet::new(),
             masters: Vec::new(),
@@ -204,20 +205,179 @@ impl Default for Settings {
 impl Settings {
     pub fn load(no_vsync: bool) -> Client {
         let mut settings = Self {
-            path: config_dir().map(|path| path.join("config.cfg")),
+            path: config_dir().map(|path| path.join("config.toml")),
             no_vsync,
             ..Self::default()
         };
         settings.print("RustClient console");
         settings.print("Type help to list commands and variables.");
         if let Some(path) = settings.path.clone() {
-            match settings.read_config(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => settings.print(&format!("{}: {error}", path.display())),
-            }
+            settings.open(&path);
         }
         Rc::new(RefCell::new(settings))
+    }
+
+    /// Reads `config.toml`, importing the old `config.cfg` the first time.
+    fn open(&mut self, path: &Path) {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                if let Err(error) = self.read_toml(&text) {
+                    // Keep the broken file: the next save would overwrite it.
+                    let kept = path.with_extension("toml.bad");
+                    self.print(&format!("{}: {error}", path.display()));
+                    match fs::rename(path, &kept) {
+                        Ok(()) => self.print(&format!("Kept as {}", kept.display())),
+                        Err(_) => self.path = None,
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let old = path.with_extension("cfg");
+                match self.read_config(&old) {
+                    Ok(()) => {
+                        self.print(&format!("Imported {}", old.display()));
+                        self.persist();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => self.print(&format!("{}: {error}", old.display())),
+                }
+            }
+            Err(error) => {
+                self.print(&format!("{}: {error}", path.display()));
+                self.path = None;
+            }
+        }
+    }
+
+    /// Applies a config on top of the defaults. Bad entries are reported and
+    /// skipped; only unreadable TOML fails.
+    fn read_toml(&mut self, text: &str) -> Result<(), toml::de::Error> {
+        let table: toml::Table = text.parse()?;
+        for (section, value) in &table {
+            let Some(entries) = value.as_table() else {
+                self.print(&format!("config: {section} is not a section"));
+                continue;
+            };
+            match section.as_str() {
+                "binds" => self.read_binds(entries),
+                "servers" => {
+                    let list = |name| {
+                        entries
+                            .get(name)
+                            .and_then(toml::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(toml::Value::as_str)
+                    };
+                    self.masters = list("masters").map(str::to_owned).collect();
+                    self.favourites = list("favourites")
+                        .filter_map(|text| parse_address(text).ok())
+                        .collect();
+                }
+                _ => {
+                    for (name, value) in entries {
+                        let value = match value {
+                            toml::Value::String(text) => text.clone(),
+                            toml::Value::Boolean(on) => u8::from(*on).to_string(),
+                            other => other.to_string(),
+                        };
+                        if let Err(error) = self.set(name, &value) {
+                            self.print(&format!("config: {name}: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each listed command gets exactly the listed chords; the rest keep their
+    /// defaults.
+    fn read_binds(&mut self, entries: &toml::Table) {
+        for command in entries.keys() {
+            self.unbind_command(command);
+        }
+        for (command, chords) in entries {
+            let Some(chords) = chords.as_array() else {
+                self.print(&format!("config: binds.{command} is not a list"));
+                continue;
+            };
+            for chord in chords.iter().filter_map(toml::Value::as_str) {
+                self.set_bind(chord, command, None);
+            }
+        }
+    }
+
+    /// Only what differs from the defaults, so new defaults reach old configs.
+    fn to_toml(&self) -> String {
+        let defaults = Self::default();
+        let mut sections: BTreeMap<&str, toml::Table> = BTreeMap::new();
+        for (&name, value) in &self.values {
+            if defaults.values.get(name) == Some(value) {
+                continue;
+            }
+            let number = (name != "name" && name != "_pw" && name != "crosshair_color")
+                .then(|| value.parse::<i64>().map(toml::Value::Integer).ok())
+                .flatten()
+                .or_else(|| {
+                    (name != "name" && name != "_pw")
+                        .then(|| value.parse::<f64>().ok())
+                        .flatten()
+                        .filter(|n| n.is_finite())
+                        .map(toml::Value::Float)
+                });
+            sections.entry(section(name)).or_default().insert(
+                name.into(),
+                number.unwrap_or_else(|| toml::Value::String(value.clone())),
+            );
+        }
+        let commands: BTreeSet<&str> = self
+            .binds
+            .iter()
+            .chain(&defaults.binds)
+            .map(|(_, command)| command.as_str())
+            .collect();
+        for command in commands {
+            if self.keys_for(command).eq(defaults.keys_for(command)) {
+                continue;
+            }
+            let chords = self
+                .keys_for(command)
+                .map(|chord| toml::Value::String(binds::file_name(chord)))
+                .collect();
+            sections
+                .entry("binds")
+                .or_default()
+                .insert(command.into(), toml::Value::Array(chords));
+        }
+        let strings = |list: Vec<String>| {
+            toml::Value::Array(list.into_iter().map(toml::Value::String).collect())
+        };
+        if !self.masters.is_empty() {
+            sections
+                .entry("servers")
+                .or_default()
+                .insert("masters".into(), strings(self.masters.clone()));
+        }
+        if !self.favourites.is_empty() {
+            let list = self.favourites.iter().map(ToString::to_string).collect();
+            sections
+                .entry("servers")
+                .or_default()
+                .insert("favourites".into(), strings(list));
+        }
+        let mut text = String::from(
+            "# RustClient settings: only changes from the defaults are listed.\n\
+             # The game rewrites this file, so comments added here are lost.\n\
+             # [binds]: command = [\"key\", \"held+key\"]; an empty list unbinds.\n",
+        );
+        for (name, table) in sections {
+            let mut wrapper = toml::Table::new();
+            wrapper.insert(name.into(), toml::Value::Table(table));
+            text.push('\n');
+            text.push_str(&wrapper.to_string());
+        }
+        text
     }
 
     pub fn get(&self, name: &str) -> &str {
@@ -440,21 +600,42 @@ impl Settings {
         self.values == other.values && self.binds == other.binds
     }
 
+    /// The command of a key pressed on its own.
     pub fn binding(&self, key: &str) -> Option<&str> {
-        let find = |key: &str| {
-            self.binds
-                .iter()
-                .find(|(bound, _)| bound.eq_ignore_ascii_case(key))
-                .map(|(_, command)| command.as_str())
-        };
-        // As in the engine, one SHIFT/CTRL/ALT bind covers both sides unless
-        // the right key has a bind of its own.
-        find(key).or_else(|| match key.to_ascii_lowercase().as_str() {
-            "shiftright" => find("shiftleft"),
-            "controlright" => find("controlleft"),
-            "altright" => find("altleft"),
-            _ => None,
-        })
+        let key = key.to_ascii_lowercase();
+        binds::resolve(&self.binds, &key, &BTreeSet::new()).map(|(_, command)| command.as_str())
+    }
+
+    pub fn binds(&self) -> &[(String, String)] {
+        &self.binds
+    }
+
+    /// The command bound to exactly this chord.
+    pub fn bound_to(&self, chord: &str) -> Option<&str> {
+        let chord = binds::normalize(chord);
+        self.binds
+            .iter()
+            .find(|(bound, _)| *bound == chord)
+            .map(|(_, command)| command.as_str())
+    }
+
+    /// Binds a chord, taking it from whatever had it. `replace` is a chord of
+    /// the same command whose place in the list the new one takes.
+    pub fn set_bind(&mut self, chord: &str, command: &str, replace: Option<&str>) {
+        let chord = binds::normalize(chord);
+        if replace == Some(chord.as_str()) {
+            return;
+        }
+        self.remove_bind(&chord);
+        let old = replace.and_then(|old| self.binds.iter_mut().find(|(bound, _)| bound == old));
+        match old {
+            Some(entry) => *entry = (chord, command.into()),
+            None => self.binds.push((chord, command.into())),
+        }
+    }
+
+    pub fn remove_chord(&mut self, chord: &str) {
+        self.remove_bind(&binds::normalize(chord));
     }
 
     pub fn keys_for<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a str> {
@@ -577,14 +758,14 @@ impl Settings {
             }
             ("help", []) => self.print(&Self::complete("").join("  ")),
             ("bind", [key, cmd @ ..]) if !cmd.is_empty() => {
-                let key = bind_key(key);
+                let key = binds::normalize(key);
                 self.remove_bind(&key);
                 self.binds.push((key, cmd.join(" ")));
                 return Ok(Changed);
             }
             ("bind", [key]) => self.print(&format!(
                 "{key} = {}",
-                self.binding(&bind_key(key)).unwrap_or("(unbound)")
+                self.binding(&binds::normalize(key)).unwrap_or("(unbound)")
             )),
             ("bind", []) => {
                 let lines: Vec<_> = self
@@ -595,7 +776,7 @@ impl Settings {
                 self.print(&lines.join("\n"));
             }
             ("unbind", [key]) => {
-                self.remove_bind(&bind_key(key));
+                self.remove_bind(&binds::normalize(key));
                 return Ok(Changed);
             }
             ("unbindall", []) => {
@@ -708,20 +889,7 @@ impl Settings {
         }
         let mut file = options.write(true).create_new(true).open(&temporary)?;
         let result = (|| {
-            writeln!(file, "// RustClient configuration")?;
-            for (name, value) in &self.values {
-                writeln!(file, "{name} {}", quote(value))?;
-            }
-            writeln!(file, "unbindall")?;
-            for (key, cmd) in &self.binds {
-                writeln!(file, "bind {} {}", quote(key), quote(cmd))?;
-            }
-            for master in &self.masters {
-                writeln!(file, "master {master}")?;
-            }
-            for addr in &self.favourites {
-                writeln!(file, "favourite {addr}")?;
-            }
+            file.write_all(self.to_toml().as_bytes())?;
             file.sync_all()?;
             fs::rename(&temporary, path)
         })();
@@ -729,6 +897,22 @@ impl Settings {
             let _ = fs::remove_file(temporary);
         }
         result
+    }
+}
+
+/// The config section a variable is listed under.
+fn section(name: &str) -> &'static str {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
+    match name {
+        "name" | "rate" | "_pw" => "player",
+        "sensitivity" | "mlook" | "jlook" | "joystick" | "sv_aim" => "mouse",
+        "volume" | "mp3volume" | "suitvolume" | "hisound" => "audio",
+        "vsync" | "gamma" | "brightness" | "fov" | "cl_widescreen_fov" => "video",
+        _ if starts(&["m_"]) => "mouse",
+        _ if starts(&["vid_", "gl_"]) => "video",
+        _ if starts(&["voice_"]) => "voice",
+        _ if starts(&["ui_"]) => "ui",
+        _ => "game",
     }
 }
 
@@ -769,42 +953,6 @@ pub fn parse_address(text: &str) -> Result<SocketAddr, &'static str> {
         .map_err(|_| "Enter a numeric IP address with an optional port.")
 }
 
-fn bind_key(key: &str) -> String {
-    let key = key.to_ascii_lowercase();
-    match key.as_str() {
-        "`" | "~" => "backquote".into(),
-        "ctrl" => "controlleft".into(),
-        "alt" => "altleft".into(),
-        "pgup" => "pageup".into(),
-        "pgdn" => "pagedown".into(),
-        "ins" => "insert".into(),
-        "del" => "delete".into(),
-        "'" => "quote".into(),
-        "/" => "slash".into(),
-        ";" => "semicolon".into(),
-        "," => "comma".into(),
-        "." => "period".into(),
-        "[" => "bracketleft".into(),
-        "]" => "bracketright".into(),
-        "\\" => "backslash".into(),
-        "shift" => "shiftleft".into(),
-        "esc" => "escape".into(),
-        "uparrow" => "arrowup".into(),
-        "downarrow" => "arrowdown".into(),
-        "leftarrow" => "arrowleft".into(),
-        "rightarrow" => "arrowright".into(),
-        "mwheelup" => "wheelup".into(),
-        "mwheeldown" => "wheeldown".into(),
-        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => format!("key{key}"),
-        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_digit() => format!("digit{key}"),
-        _ => key,
-    }
-}
-
-fn quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
-}
-
 fn words(line: &str) -> Result<Vec<String>, &'static str> {
     let mut result = Vec::new();
     let mut chars = line.chars().peekable();
@@ -842,33 +990,69 @@ fn words(line: &str) -> Result<Vec<String>, &'static str> {
 mod tests {
     use super::*;
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustclient-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn config_round_trips_unbound_keys_and_quoted_commands() {
-        let dir = std::env::temp_dir().join(format!(
-            "rustclient-config-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let path = dir.join("config.cfg");
+    fn config_round_trips_chords_and_unbound_commands() {
+        let dir = temp_dir("toml");
+        let path = dir.join("config.toml");
         let mut original = Settings {
             path: Some(path.clone()),
             ..Settings::default()
         };
         original.user_command("unbind w");
+        original.user_command("unbind uparrow");
+        original.user_command("bind lctrl+r drop");
         original.user_command(r#"bind x "say \"hi there\"""#);
         original.user_command(r#"name "Jane Doe""#);
+        original.user_command("sensitivity 2.5");
         original
             .favourites
             .insert("127.0.0.1:27015".parse().unwrap());
         original.save().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"+forward\" = []"), "{text}");
+        assert!(text.contains("lctrl+r"), "{text}");
+        assert!(!text.contains("+jump"), "defaults are not written: {text}");
         let mut loaded = Settings::default();
-        loaded.read_config(&path).unwrap();
-        assert_eq!(loaded.binds, original.binds);
+        loaded.open(&path);
+        let sorted = |settings: &Settings| {
+            let mut binds = settings.binds.clone();
+            binds.sort();
+            binds
+        };
+        assert_eq!(sorted(&loaded), sorted(&original));
         assert_eq!(loaded.values, original.values);
         assert_eq!(loaded.favourites, original.favourites);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_cfg_is_imported_once_and_a_broken_file_is_kept() {
+        let dir = temp_dir("import");
+        let path = dir.join("config.toml");
+        fs::write(dir.join("config.cfg"), "name Old\nunbindall\nbind CTRL +duck\n").unwrap();
+        let mut settings = Settings {
+            path: Some(path.clone()),
+            ..Settings::default()
+        };
+        settings.open(&path);
+        assert_eq!(settings.get("name"), "Old");
+        assert_eq!(settings.binding("controlright"), Some("+duck"));
+        assert!(path.exists() && dir.join("config.cfg").exists());
+
+        fs::write(&path, "not = [valid").unwrap();
+        let mut broken = Settings {
+            path: Some(path.clone()),
+            ..Settings::default()
+        };
+        broken.open(&path);
+        assert!(dir.join("config.toml.bad").exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }

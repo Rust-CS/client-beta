@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +25,7 @@ use crate::player_move::{
     MAX_PHYSENT_BRUSHES, MAX_PHYSENT_PLAYERS, MoveInput, MoveVars, Player, Solids,
 };
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
+use crate::binds::Keys;
 use crate::settings::{Client, Effect, mouse_key};
 use crate::sky::SkyBox;
 use crate::sprites::{SpriteScene, View};
@@ -1681,7 +1681,7 @@ pub struct App {
     camera: Camera,
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
-    held_keys: HashMap<String, String>,
+    keys: Keys,
     command: Option<Effect>,
     mouse_captured: bool,
     mouse_uses_raw: bool,
@@ -1731,7 +1731,7 @@ impl App {
             camera,
             window: None,
             renderer: None,
-            held_keys: HashMap::new(),
+            keys: Keys::default(),
             command: None,
             pending_impulse: 0,
             mouse_captured: false,
@@ -1866,7 +1866,7 @@ impl App {
     }
 
     pub fn suspend_input(&mut self) {
-        self.held_keys.clear();
+        self.keys.clear();
         self.selected = None;
         if let Some(live) = &mut self.map.live {
             live.hud.scoreboard = false;
@@ -1957,7 +1957,7 @@ impl App {
 
     /// Walks the player with the keys held, or flies in noclip.
     fn held(&self, command: &str) -> bool {
-        self.held_keys.values().any(|bound| bound == command)
+        self.keys.held(command)
     }
 
     fn axis(&self, positive: &str, negative: &str) -> f32 {
@@ -2140,10 +2140,10 @@ impl App {
     fn bound_input(&mut self, key: String, down: bool, repeat: bool) {
         if !down {
             let was_voice = self
-                .held_keys
-                .get(&key)
-                .is_some_and(|action| action == "+voicerecord");
-            self.held_keys.remove(&key);
+                .keys
+                .release(&key)
+                .iter()
+                .any(|action| action == "+voicerecord");
             let scores = self.held("+showscores");
             if let Some(live) = &mut self.map.live {
                 live.hud.scoreboard = scores;
@@ -2156,7 +2156,7 @@ impl App {
         if repeat {
             return;
         }
-        let Some(action) = self.map.settings.borrow().binding(&key).map(str::to_owned) else {
+        let Some((chord, action)) = self.keys.press(&key, self.map.settings.borrow().binds()) else {
             return;
         };
         match action.as_str() {
@@ -2182,7 +2182,7 @@ impl App {
                 {
                     live.voice.set_transmit(true);
                 }
-                self.held_keys.insert(key, action);
+                self.keys.hold(&key, chord, action);
             }
             "force_centerview" => self.camera.pitch = 0.0,
             "messagemode" => {
@@ -2190,7 +2190,7 @@ impl App {
                     live.hud.chat = Some(String::new());
                     live.hud.chat_team = false;
                     live.hud.scoreboard = false;
-                    self.held_keys.clear();
+                    self.keys.clear();
                 }
             }
             "noclip" if self.map.live.is_none() => self.toggle_noclip(),
@@ -2263,7 +2263,7 @@ impl App {
                     live.hud.chat = Some(String::new());
                     live.hud.chat_team = true;
                     live.hud.scoreboard = false;
-                    self.held_keys.clear();
+                    self.keys.clear();
                 }
             }
             "toggleconsole" | "togglemenu" => {}
@@ -2391,7 +2391,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
-                self.held_keys.clear();
+                self.keys.clear();
                 if let Some(live) = &mut self.map.live {
                     live.hud.scoreboard = false;
                 }

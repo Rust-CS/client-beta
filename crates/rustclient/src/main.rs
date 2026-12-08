@@ -1,6 +1,7 @@
 mod animation;
 mod app;
 mod beams;
+mod binds;
 mod brush_entities;
 mod c_parse;
 mod camera;
