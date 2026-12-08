@@ -1,17 +1,25 @@
 //! Dynamic and entity lights: allocated the way `CL_AllocDlight` /
-//! `CL_AllocElight` do, decayed each frame, and folded into studio
-//! lighting. World lightmap rebuilds are left for later.
+//! `CL_AllocElight` do, decayed each frame, folded into studio lighting,
+//! and uploaded as additive world lights in `world.wgsl`.
 
 use glam::Vec3;
 
-/// GoldSrc `MAX_DLIGHTS`.
-const MAX_DLIGHTS: usize = 32;
-/// GoldSrc `MAX_ELIGHTS`.
-const MAX_ELIGHTS: usize = 64;
+use crate::world_trace::{Hull, WorldTrace};
+
+/// Client `MAX_DLIGHTS` (≥2× GoldSrc 32).
+const MAX_DLIGHTS: usize = 64;
+/// Client `MAX_ELIGHTS` (≥2× GoldSrc 64).
+const MAX_ELIGHTS: usize = 128;
 /// Ignore lights weaker than this at the model, as the studio path does.
 const MIN_STRENGTH: f32 = 0.05;
 /// How hard a nearby light pushes ambient, before clamping.
 const AMBIENT_SCALE: f32 = 128.0;
+/// Xash `FLASHLIGHT_DISTANCE`.
+const FLASHLIGHT_DISTANCE: f32 = 2000.0;
+/// Xash flashlight dlight radius.
+const FLASHLIGHT_RADIUS: f32 = 80.0;
+/// Key used for the local player's flashlight dlight (`CL_AllocDlight`).
+pub const LOCAL_FLASHLIGHT_KEY: i32 = -1;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Light {
@@ -77,9 +85,7 @@ impl Dlights {
 
     /// Shrinks radii by decay since the last call and clears dead lights.
     pub fn decay(&mut self, time: f32) {
-        let dt = self
-            .stepped_at
-            .map_or(0.0, |at| (time - at).max(0.0));
+        let dt = self.stepped_at.map_or(0.0, |at| (time - at).max(0.0));
         self.stepped_at = Some(time);
         decay_list(&mut self.dynamic, time, dt);
         decay_list(&mut self.entity, time, dt);
@@ -91,12 +97,58 @@ impl Dlights {
             .iter()
             .chain(self.entity.iter())
             .filter(|light| light.radius > 0.0 && light.die >= time)
-            .map(|light| ActiveLight {
-                origin: light.origin,
-                radius: light.radius,
-                color: light.color,
-            })
+            .map(ActiveLight::from)
             .collect()
+    }
+
+    /// World-affecting `cl_dlights` only (not studio elights).
+    pub fn active_dynamic(&self, time: f32) -> Vec<ActiveLight> {
+        self.dynamic
+            .iter()
+            .filter(|light| light.radius > 0.0 && light.die >= time)
+            .map(ActiveLight::from)
+            .collect()
+    }
+
+    /// Xash `CL_UpdateFlashlight`: trace from the eye along `forward` and
+    /// place a short-lived dlight at the hit with distance falloff.
+    pub fn update_flashlight(
+        &mut self,
+        key: i32,
+        eye: Vec3,
+        forward: Vec3,
+        time: f32,
+        world: &WorldTrace,
+    ) {
+        let end = eye + forward * FLASHLIGHT_DISTANCE;
+        let trace = world.trace_model(0, Hull::Point, Vec3::ZERO, eye, end);
+        let hit = if trace.hit() { trace.end } else { end };
+        let falloff_dist = trace.fraction * FLASHLIGHT_DISTANCE;
+        let falloff = if falloff_dist < 500.0 {
+            1.0
+        } else {
+            500.0 / falloff_dist
+        };
+        let falloff = falloff * falloff;
+        let level = (falloff * 255.0).clamp(0.0, 255.0) as u8;
+        self.alloc_dynamic(
+            key,
+            hit,
+            FLASHLIGHT_RADIUS,
+            [level, level, level],
+            time + 0.01,
+            0.0,
+        );
+    }
+}
+
+impl From<&Light> for ActiveLight {
+    fn from(light: &Light) -> Self {
+        ActiveLight {
+            origin: light.origin,
+            radius: light.radius,
+            color: light.color,
+        }
     }
 }
 

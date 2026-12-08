@@ -17,6 +17,9 @@ pub struct Face {
     pub path: PathBuf,
     pub pixels: u16,
     pub antialias: bool,
+    /// GameUI sizing: `pixels` is the em, advances are whole pixels and
+    /// coverage is linear, as Steam's FreeType renders it.
+    pub em: bool,
 }
 
 pub enum Paint {
@@ -114,16 +117,29 @@ impl Atlas {
     }
 }
 
+/// A system font with CJK coverage, asked from fontconfig.
+fn spare_path() -> Option<PathBuf> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", ":lang=zh-cn"])
+        .output()
+        .ok()?;
+    let path = PathBuf::from(String::from_utf8(output.stdout).ok()?);
+    path.is_file().then_some(path)
+}
+
 pub struct GuiRenderer {
     atlas: Atlas,
     white: Rect,
     pipeline: wgpu::RenderPipeline,
-    group: wgpu::BindGroup,
+    /// Nearest for glyphs/rects; linear for stretched menu art (NextClient filtered=1).
+    nearest: wgpu::BindGroup,
+    linear: wgpu::BindGroup,
     fonts: HashMap<PathBuf, Option<FontArc>>,
+    spare: Option<Option<PathBuf>>,
     glyphs: HashMap<(Face, ab_glyph::GlyphId), Glyph>,
     images: HashMap<String, Rect>,
     batch: Option<wgpu::Buffer>,
-    scissors: Vec<([u32; 4], std::ops::Range<u32>)>,
+    scissors: Vec<([u32; 4], std::ops::Range<u32>, bool)>,
 }
 
 impl GuiRenderer {
@@ -164,25 +180,31 @@ impl GuiRenderer {
             multiview_mask: None, cache: None,
         });
         let view = texture.create_view(&Default::default());
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("GUI atlas"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let layout = pipeline.get_bind_group_layout(0);
+        let bind = |label, filter| {
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some(label),
+                mag_filter: filter,
+                min_filter: filter,
+                ..Default::default()
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                ],
+            })
+        };
+        let nearest = bind("GUI atlas nearest", wgpu::FilterMode::Nearest);
+        let linear = bind("GUI atlas linear", wgpu::FilterMode::Linear);
         let mut atlas = Atlas {
             texture,
             cursor: [0, 0],
@@ -193,13 +215,28 @@ impl GuiRenderer {
             atlas,
             white,
             pipeline,
-            group,
+            nearest,
+            linear,
             fonts: HashMap::new(),
+            spare: None,
             glyphs: HashMap::new(),
             images: HashMap::new(),
             batch: None,
             scissors: Vec::new(),
         }
+    }
+
+    fn load_font(&mut self, path: &std::path::Path) -> Option<FontArc> {
+        self.fonts
+            .entry(path.to_owned())
+            .or_insert_with(|| FontArc::try_from_vec(std::fs::read(path).ok()?).ok())
+            .clone()
+    }
+
+    fn spare_font(&mut self) -> Option<(PathBuf, FontArc)> {
+        let path = self.spare.get_or_insert_with(spare_path).clone()?;
+        let font = self.load_font(&path)?;
+        Some((path, font))
     }
 
     pub fn prepare(
@@ -248,6 +285,7 @@ impl GuiRenderer {
                 w: 0.0,
                 h: 0.0,
             };
+            let mut linear = false;
             match paint {
                 Paint::Rect(rect, color) => quad(*rect, white, *color),
                 Paint::Image(rect, name, image) => {
@@ -259,30 +297,67 @@ impl GuiRenderer {
                         Some(uv)
                     });
                     if let Some(uv) = uv {
+                        // Bilinear like VGUI DrawSetTextureFile(..., hardwareFilter=1).
+                        // Inset half a texel so linear samples don't bleed into atlas padding.
+                        linear = true;
+                        let uv = Rect {
+                            x: uv.x + 0.5,
+                            y: uv.y + 0.5,
+                            w: (uv.w - 1.0).max(0.0),
+                            h: (uv.h - 1.0).max(0.0),
+                        };
                         quad(*rect, uv, [255; 4]);
                     }
                 }
                 Paint::Text(rect, text, face, color, align, edit, underline) => {
-                    let Some(font) = self.fonts.entry(face.path.clone()).or_insert_with(|| {
-                        FontArc::try_from_vec(std::fs::read(&face.path).ok()?).ok()
-                    }) else {
+                    let Some(font) = self.load_font(&face.path) else {
                         continue;
                     };
-                    let scale = PxScale::from(f32::from(face.pixels));
+                    let units = if face.em {
+                        font.units_per_em()
+                            .map_or(1.0, |units| font.height_unscaled() / units)
+                    } else {
+                        1.0
+                    };
+                    let scale = PxScale::from(f32::from(face.pixels) * units);
                     let scaled = font.as_scaled(scale);
                     let mut pen = 0.0;
                     let mut previous = None;
+                    let spare = text
+                        .chars()
+                        .any(|ch| font.glyph_id(ch).0 == 0)
+                        .then(|| self.spare_font())
+                        .flatten();
                     let glyphs: Vec<_> = text
                         .char_indices()
                         .map(|(index, ch)| {
-                            let id = scaled.glyph_id(ch);
-                            if let Some(previous) = previous {
+                            let mut id = scaled.glyph_id(ch);
+                            let mut other = None;
+                            if id.0 == 0
+                                && let Some((path, spare)) = &spare
+                                && spare.glyph_id(ch).0 != 0
+                            {
+                                id = spare.glyph_id(ch);
+                                other = Some((path.clone(), spare.clone()));
+                            }
+                            if let Some(previous) = previous
+                                && !face.em
+                            {
                                 pen += scaled.kern(previous, id);
                             }
                             let x = pen;
-                            pen += scaled.h_advance(id);
+                            let advance = match &other {
+                                // An em face keeps the same em size in the fallback font.
+                                Some((_, spare)) if face.em => {
+                                    spare.h_advance_unscaled(id) * f32::from(face.pixels)
+                                        / spare.units_per_em().unwrap_or(1000.0)
+                                }
+                                Some((_, spare)) => spare.as_scaled(scale).h_advance(id),
+                                None => scaled.h_advance(id),
+                            };
+                            pen += if face.em { advance.round() } else { advance };
                             previous = Some(id);
-                            (index, id, x)
+                            (index, id, x, other)
                         })
                         .collect();
                     let mut start_x = rect.x
@@ -291,14 +366,18 @@ impl GuiRenderer {
                             Align::Center => (rect.w - pen) * 0.5,
                             Align::Right => rect.w - pen,
                         };
-                    let baseline =
-                        (rect.y + (rect.h - scaled.height()) * 0.5 + scaled.ascent()).round();
+                    let baseline = if face.em {
+                        // VGUI centres its integer font cell, rounding up the screen.
+                        (rect.y + rect.h * 0.5 + f32::from(face.pixels) / 3.0).floor()
+                    } else {
+                        (rect.y + (rect.h - scaled.height()) * 0.5 + scaled.ascent()).round()
+                    };
                     let caret = edit.as_ref().and_then(|edit| {
                         let position = |index| {
                             glyphs
                                 .iter()
-                                .find(|(i, _, _)| *i == index)
-                                .map_or(pen, |(_, _, x)| *x)
+                                .find(|(i, ..)| *i == index)
+                                .map_or(pen, |(_, _, x, _)| *x)
                         };
                         let cursor = position(edit.cursor);
                         start_x -= (cursor + 2.0 - rect.w).max(0.0);
@@ -307,16 +386,20 @@ impl GuiRenderer {
                         quad(
                             Rect {
                                 x: left,
-                                y: rect.y + 5.0,
+                                y: rect.y + 3.0,
                                 w: right - left,
-                                h: rect.h - 10.0,
+                                h: rect.h - 6.0,
                             },
                             white,
                             edit.selection_color,
                         );
                         edit.caret.then(|| (start_x + cursor).round())
                     });
-                    for (index, id, x) in glyphs {
+                    for (index, id, x, other) in glyphs {
+                        let (face, font) = match other {
+                            Some((path, spare)) => (Face { path, ..face.clone() }, spare),
+                            None => (face.clone(), font.clone()),
+                        };
                         if *underline == Some(index) {
                             let thickness = (f32::from(face.pixels) / 24.0).round().max(1.0);
                             quad(
@@ -331,6 +414,20 @@ impl GuiRenderer {
                             );
                         }
                         let glyph = self.glyphs.entry((face.clone(), id)).or_insert_with(|| {
+                            if face.em
+                                && let Some(mask) =
+                                    crate::freetype::light(&face.path, id.0, face.pixels)
+                            {
+                                let rgba: Vec<u8> = mask
+                                    .coverage
+                                    .iter()
+                                    .flat_map(|&alpha| [255, 255, 255, alpha])
+                                    .collect();
+                                return Glyph {
+                                    uv: self.atlas.insert(queue, mask.width, mask.height, &rgba),
+                                    offset: [mask.left as f32, -mask.top as f32],
+                                };
+                            }
                             let Some(outline) = font
                                 .outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0)))
                             else {
@@ -388,13 +485,14 @@ impl GuiRenderer {
             let end = vertices.len() as u32;
             if start != end {
                 let scissor = [x, y, right - x, bottom - y];
-                if let Some((last, range)) = self.scissors.last_mut()
+                if let Some((last, range, last_linear)) = self.scissors.last_mut()
                     && *last == scissor
+                    && *last_linear == linear
                     && range.end == start
                 {
                     range.end = end;
                 } else {
-                    self.scissors.push((scissor, start..end));
+                    self.scissors.push((scissor, start..end, linear));
                 }
             }
         }
@@ -431,9 +529,10 @@ impl GuiRenderer {
         });
         if let Some(batch) = &self.batch {
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
             pass.set_vertex_buffer(0, batch.slice(..));
-            for &([x, y, w, h], ref range) in &self.scissors {
+            for &([x, y, w, h], ref range, linear) in &self.scissors {
+                // Prefer linear for images; glyphs stay nearest to avoid atlas bleed.
+                pass.set_bind_group(0, if linear { &self.linear } else { &self.nearest }, &[]);
                 pass.set_scissor_rect(x, y, w, h);
                 pass.draw(range.clone(), 0..1);
             }

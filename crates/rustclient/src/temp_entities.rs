@@ -26,6 +26,9 @@ const EXPLOSION_RISE: f32 = 8.0;
 /// Puffs of smoke start this far above the point and rise.
 const SMOKE_LIFT: f32 = 20.0;
 const SMOKE_RISE: f32 = 30.0;
+/// Cap on live temp sprites (≥2× GoldSrc 500); oldest are dropped on overflow.
+const MAX_TEMP_SPRITES: usize = 1000;
+
 /// The render amount of explosion sprites that are not solid.
 const EXPLOSION_AMOUNT: i32 = 180;
 /// A blood spray plays its frames in a quarter of a second.
@@ -73,6 +76,13 @@ impl TempEntities {
         palette: &Palette,
     ) {
         let origin = Vec3::from_array(te.origin);
+        let end = Vec3::from_array(te.end);
+
+        // Multi-sprite sprays / trails / fields push themselves and return.
+        if self.spawn_multi(te, origin, end, time, &sprite_model, scene) {
+            return;
+        }
+
         let Some(model) = sprite_model(te.model) else {
             return;
         };
@@ -185,7 +195,7 @@ impl TempEntities {
                             self.uniform(-55.0, 55.0),
                             self.uniform(25.0, 100.0),
                         );
-                        self.sprites.push(TempSprite {
+                        self.push_sprite(TempSprite {
                             model,
                             velocity,
                             acceleration: Vec3::NEG_Z * 400.0,
@@ -204,6 +214,222 @@ impl TempEntities {
             }
             _ => return,
         };
+        self.push_sprite(sprite);
+    }
+
+    /// `R_Sprite_Trail` / `R_Spray` / `R_Bubbles` / `R_FireField`: true when
+    /// `te` was a multi-sprite kind (handled or skipped).
+    fn spawn_multi(
+        &mut self,
+        te: &TempEntity,
+        origin: Vec3,
+        end: Vec3,
+        time: f32,
+        sprite_model: &impl Fn(i32) -> Option<usize>,
+        scene: &SpriteScene,
+    ) -> bool {
+        let Some(model) = sprite_model(te.model) else {
+            return matches!(
+                te.kind,
+                kind::SPRITE_TRAIL
+                    | kind::SPRAY
+                    | kind::SPRITE_SPRAY
+                    | kind::BUBBLES
+                    | kind::BUBBLE_TRAIL
+                    | kind::FIRE_FIELD
+            );
+        };
+        let frame_max = scene.models[model].frames.len().saturating_sub(1);
+        match te.kind {
+            kind::SPRITE_TRAIL => {
+                let delta = end - origin;
+                let dir = delta.normalize_or_zero();
+                let amp = te.random / 256.0;
+                let count = te.count.max(1) as u32;
+                for i in 0..count {
+                    let pos = if count == 1 {
+                        origin
+                    } else {
+                        origin + delta * (i as f32 / (count - 1) as f32)
+                    };
+                    let scatter = Vec3::new(
+                        self.uniform(-127.0, 128.0),
+                        self.uniform(-127.0, 128.0),
+                        self.uniform(-127.0, 128.0),
+                    ) * amp;
+                    let die = time + te.life + self.uniform(0.0, 4.0);
+                    self.push_sprite(TempSprite {
+                        model,
+                        origin: pos,
+                        velocity: dir * te.speed + scatter,
+                        acceleration: Vec3::NEG_Z * 200.0,
+                        roll: 0.0,
+                        scale: te.scale,
+                        render: Render {
+                            mode: RenderMode::Glow,
+                            amount: 255,
+                            fx: FX_NO_DISSIPATION,
+                            ..Render::default()
+                        },
+                        frame_rate: None,
+                        frame_max,
+                        born: time,
+                        die,
+                        fades: true,
+                    });
+                }
+                true
+            }
+            kind::SPRAY | kind::SPRITE_SPRAY => {
+                let noise = te.random / 100.0;
+                let znoise = (noise * 1.5).min(1.0);
+                let direction = end.normalize_or_zero();
+                let sprite_spray = te.kind == kind::SPRITE_SPRAY;
+                for _ in 0..te.count.max(0) as u32 {
+                    let scatter = Vec3::new(
+                        self.uniform(-noise, noise),
+                        self.uniform(-noise, noise),
+                        self.uniform(0.0, znoise),
+                    );
+                    let speed = self.uniform(te.speed * 0.8, te.speed * 1.2);
+                    let (die, frame_rate, fades, mode) = if sprite_spray {
+                        (time + 0.35, Some(0.5), true, RenderMode::TransAlpha)
+                    } else if frame_max > 1 {
+                        (
+                            time + frame_max as f32 * 0.1,
+                            Some(DEFAULT_FRAME_RATE),
+                            false,
+                            RenderMode::from_key(te.flags),
+                        )
+                    } else {
+                        (time + 0.35, None, false, RenderMode::from_key(te.flags))
+                    };
+                    self.push_sprite(TempSprite {
+                        model,
+                        origin,
+                        velocity: (direction + scatter) * speed,
+                        acceleration: Vec3::NEG_Z * 200.0,
+                        roll: 0.0,
+                        scale: 1.0,
+                        render: Render {
+                            mode,
+                            amount: 255,
+                            fx: FX_NO_DISSIPATION,
+                            ..Render::default()
+                        },
+                        frame_rate,
+                        frame_max,
+                        born: time,
+                        die,
+                        fades,
+                    });
+                }
+                true
+            }
+            kind::BUBBLES | kind::BUBBLE_TRAIL => {
+                let height = te.scale;
+                for _ in 0..te.count.max(0) as u32 {
+                    let pos = if te.kind == kind::BUBBLES {
+                        Vec3::new(
+                            self.uniform(origin.x.min(end.x), origin.x.max(end.x)),
+                            self.uniform(origin.y.min(end.y), origin.y.max(end.y)),
+                            self.uniform(origin.z.min(end.z), origin.z.max(end.z)),
+                        )
+                    } else {
+                        origin.lerp(end, self.uniform(0.0, 1.0))
+                    };
+                    let angle = self.uniform(-std::f32::consts::PI, std::f32::consts::PI);
+                    let zspeed = self.uniform(80.0, 140.0);
+                    let life = ((height - (pos.z - origin.z)) / zspeed - 0.1).max(0.1);
+                    let scale = 1.0 / self.uniform(2.0, 5.0);
+                    self.push_sprite(TempSprite {
+                        model,
+                        origin: pos,
+                        velocity: Vec3::new(te.speed * angle.cos(), te.speed * angle.sin(), zspeed),
+                        acceleration: Vec3::ZERO,
+                        roll: 0.0,
+                        scale,
+                        render: Render {
+                            mode: RenderMode::TransAlpha,
+                            amount: 255,
+                            ..Render::default()
+                        },
+                        frame_rate: None,
+                        frame_max,
+                        born: time,
+                        die: time + life,
+                        fades: false,
+                    });
+                }
+                true
+            }
+            kind::FIRE_FIELD => {
+                let radius = te.scale;
+                let planar = te.flags & 16 != 0;
+                let all_float = te.flags & 1 != 0;
+                let some_float = te.flags & 2 != 0;
+                for _ in 0..te.count.max(0) as u32 {
+                    let pos = Vec3::new(
+                        origin.x + self.uniform(-radius, radius),
+                        origin.y + self.uniform(-radius, radius),
+                        if planar {
+                            origin.z
+                        } else {
+                            origin.z + self.uniform(-radius, radius)
+                        },
+                    );
+                    let life = (te.life + self.uniform(-0.25, 0.5)).max(0.1);
+                    let (mode, amount, fx) = if te.flags & 8 != 0 {
+                        (RenderMode::TransAlpha, 128, FX_NO_DISSIPATION)
+                    } else if te.flags & 32 != 0 {
+                        (RenderMode::TransAdd, 180, 0)
+                    } else {
+                        (RenderMode::Normal, 255, FX_NO_DISSIPATION)
+                    };
+                    let rise = if all_float || (some_float && self.range(0, 1) == 0) {
+                        self.uniform(10.0, 30.0)
+                    } else {
+                        0.0
+                    };
+                    let frame_rate = if frame_max > 1 {
+                        if te.flags & 4 != 0 {
+                            Some(15.0)
+                        } else {
+                            Some((frame_max as f32 / life).max(0.1))
+                        }
+                    } else {
+                        None
+                    };
+                    self.push_sprite(TempSprite {
+                        model,
+                        origin: pos,
+                        velocity: Vec3::new(0.0, 0.0, rise),
+                        acceleration: Vec3::ZERO,
+                        roll: 0.0,
+                        scale: 1.0,
+                        render: Render {
+                            mode,
+                            amount,
+                            fx,
+                            ..Render::default()
+                        },
+                        frame_rate,
+                        frame_max,
+                        born: time,
+                        die: time + life,
+                        fades: false,
+                    });
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn push_sprite(&mut self, sprite: TempSprite) {
+        if self.sprites.len() >= MAX_TEMP_SPRITES {
+            self.sprites.remove(0);
+        }
         self.sprites.push(sprite);
     }
 

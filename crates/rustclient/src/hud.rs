@@ -8,15 +8,45 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 /// A filled rectangle in pixels, blended over the view.
+/// When `uv` is set, the rect samples the HUD sprite atlas (classic
+/// `sprites/hud.txt` chrome); otherwise it is a solid colour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HudRect {
     pub min: [f32; 2],
     pub max: [f32; 2],
     pub color: [f32; 4],
+    /// Atlas UV `[u0, v0, u1, v1]`, or `None` for a solid fill.
+    pub uv: Option<[f32; 4]>,
+    /// Sample the spectator overview texture instead of the HUD atlas.
+    pub overview: bool,
 }
 
-/// The HUD's amber.
-pub const HUD_COLOR: [f32; 4] = [1.0, 0.63, 0.0, 0.85];
+impl HudRect {
+    pub fn solid(min: [f32; 2], max: [f32; 2], color: [f32; 4]) -> Self {
+        Self {
+            min,
+            max,
+            color,
+            uv: None,
+            overview: false,
+        }
+    }
+
+    pub fn overview_image(min: [f32; 2], max: [f32; 2], uv: [f32; 4], color: [f32; 4]) -> Self {
+        Self {
+            min,
+            max,
+            color,
+            uv: Some(uv),
+            overview: true,
+        }
+    }
+}
+
+/// Stock HUD amber (`255 160 0`) with classic `MIN_ALPHA` (~100/255) feel.
+pub const HUD_COLOR: [f32; 4] = [1.0, 160.0 / 255.0, 0.0, 100.0 / 255.0];
+/// Full-bright HUD amber for tints that already bake alpha.
+pub const HUD_COLOR_FULL: [f32; 4] = [1.0, 160.0 / 255.0, 0.0, 1.0];
 
 /// The four lines of the crosshair around the screen's middle, `gap`
 /// pixels apart, as `cl_crosshair_size` auto draws them.
@@ -27,7 +57,7 @@ pub fn crosshair(size: [f32; 2], gap: f32, (factor, color): (f32, [f32; 4])) -> 
     let length = (6.0 * scale * factor).round();
     let thick = scale;
     let gap = (gap * scale * factor).round();
-    let line = |min: [f32; 2], max: [f32; 2]| HudRect { min, max, color };
+    let line = |min: [f32; 2], max: [f32; 2]| HudRect::solid(min, max, color);
     vec![
         line([cx - gap - length, cy], [cx - gap, cy + thick]),
         line(
@@ -75,7 +105,7 @@ pub fn number(value: u32, right: f32, top: f32, height: f32, color: [f32; 4]) ->
         ];
         for (bit, (min, max)) in bars.into_iter().enumerate() {
             if segments & (1 << bit) != 0 {
-                rects.push(HudRect { min, max, color });
+                rects.push(HudRect::solid(min, max, color));
             }
         }
     }
@@ -147,11 +177,7 @@ pub fn text(rects: &mut Vec<HudRect>, value: &str, [x, y]: [f32; 2], scale: f32,
                 pixel[3] *= alpha;
                 let px = origin_x + gx as f32;
                 let py = origin_y + gy as f32;
-                rects.push(HudRect {
-                    min: [px, py],
-                    max: [px + 1.0, py + 1.0],
-                    color: pixel,
-                });
+                rects.push(HudRect::solid([px, py], [px + 1.0, py + 1.0], pixel));
             });
         }
         pen += advance;
@@ -162,37 +188,67 @@ pub fn text(rects: &mut Vec<HudRect>, value: &str, [x, y]: [f32; 2], scale: f32,
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct HudVertex {
     position: [f32; 2],
+    uv: [f32; 2],
     color: [f32; 4],
+    /// 0 = solid colour, 1 = sample the HUD sprite atlas.
+    textured: f32,
 }
 
 const SHADER: &str = "
 struct Screen { size: vec4<f32> }
 @group(0) @binding(0) var<uniform> screen: Screen;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var atlas_sampler: sampler;
+@group(0) @binding(3) var overview: texture_2d<f32>;
 
 struct Out {
     @builtin(position) position: vec4<f32>,
-    @location(0) color: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) textured: f32,
 }
 
 @vertex
-fn vs_main(@location(0) position: vec2<f32>, @location(1) color: vec4<f32>) -> Out {
+fn vs_main(
+    @location(0) position: vec2<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) textured: f32,
+) -> Out {
     var out: Out;
     let ndc = position / screen.size.xy * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
     out.position = vec4<f32>(ndc, 0.0, 1.0);
+    out.uv = uv;
     out.color = color;
+    out.textured = textured;
     return out;
 }
 
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
+    if (in.textured > 1.5) {
+        let texel = textureSample(overview, atlas_sampler, in.uv);
+        return vec4<f32>(in.color.rgb * texel.rgb, in.color.a * texel.a);
+    }
+    if (in.textured > 0.5) {
+        let texel = textureSample(atlas, atlas_sampler, in.uv);
+        return vec4<f32>(in.color.rgb * texel.rgb, in.color.a * texel.a);
+    }
     return in.color;
 }
 ";
 
 pub struct HudRenderer {
     pipeline: wgpu::RenderPipeline,
+    bind_layout: wgpu::BindGroupLayout,
     screen_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    atlas_texture: wgpu::Texture,
+    atlas_size: [u32; 2],
+    overview_texture: wgpu::Texture,
+    overview_size: [u32; 2],
+    overview_gen: u64,
+    atlas_sampler: wgpu::Sampler,
     vertices: Option<wgpu::Buffer>,
     vertex_count: u32,
 }
@@ -213,30 +269,75 @@ impl HudRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("hud"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+        let stub = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
                 },
-                count: None,
-            }],
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let atlas_texture = stub("hud atlas");
+        let overview_texture = stub("hud overview");
+        let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hud atlas"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
         });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let tex_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bind_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hud"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: screen_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(3),
+            ],
         });
+        let bind_group = make_hud_bind_group(
+            device,
+            &bind_layout,
+            &screen_buffer,
+            &atlas_texture,
+            &overview_texture,
+            &atlas_sampler,
+        );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("hud"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -249,7 +350,12 @@ impl HudRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<HudVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x2,
+                        1 => Float32x2,
+                        2 => Float32x4,
+                        3 => Float32
+                    ],
                 })],
             },
             primitive: wgpu::PrimitiveState::default(),
@@ -276,11 +382,78 @@ impl HudRenderer {
         });
         HudRenderer {
             pipeline,
+            bind_layout,
             screen_buffer,
             bind_group,
+            atlas_texture,
+            atlas_size: [1, 1],
+            overview_texture,
+            overview_size: [1, 1],
+            overview_gen: 0,
+            atlas_sampler,
             vertices: None,
             vertex_count: 0,
         }
+    }
+
+    /// Uploads the packed `sprites/hud.txt` atlas used by textured HUD rects.
+    pub fn set_atlas(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        size: [u32; 2],
+    ) {
+        if !upload_rgba(
+            device,
+            queue,
+            &mut self.atlas_texture,
+            &mut self.atlas_size,
+            "hud atlas",
+            rgba,
+            size,
+        ) {
+            return;
+        }
+        self.rebuild_bind_group(device);
+    }
+
+    /// Uploads the spectator overview BMP layer when `revision` changes.
+    pub fn set_overview(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        size: [u32; 2],
+        revision: u64,
+    ) {
+        if self.overview_gen == revision && self.overview_size == size {
+            return;
+        }
+        if !upload_rgba(
+            device,
+            queue,
+            &mut self.overview_texture,
+            &mut self.overview_size,
+            "hud overview",
+            rgba,
+            size,
+        ) {
+            return;
+        }
+        self.overview_gen = revision;
+        self.rebuild_bind_group(device);
+    }
+
+    fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
+        self.bind_group = make_hud_bind_group(
+            device,
+            &self.bind_layout,
+            &self.screen_buffer,
+            &self.atlas_texture,
+            &self.overview_texture,
+            &self.atlas_sampler,
+        );
     }
 
     pub fn prepare(
@@ -300,12 +473,25 @@ impl HudRenderer {
             .flat_map(|rect| {
                 let [x0, y0] = rect.min;
                 let [x1, y1] = rect.max;
-                [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]].map(|position| {
-                    HudVertex {
-                        position,
-                        color: rect.color,
+                let (uvs, textured) = match rect.uv {
+                    Some([u0, v0, u1, v1]) => {
+                        let flag = if rect.overview { 2.0 } else { 1.0 };
+                        (
+                            [[u0, v0], [u1, v0], [u1, v1], [u0, v0], [u1, v1], [u0, v1]],
+                            flag,
+                        )
                     }
-                })
+                    None => ([[0.0; 2]; 6], 0.0),
+                };
+                [[x0, y0], [x1, y0], [x1, y1], [x0, y0], [x1, y1], [x0, y1]]
+                    .into_iter()
+                    .zip(uvs)
+                    .map(move |(position, uv)| HudVertex {
+                        position,
+                        uv,
+                        color: rect.color,
+                        textured,
+                    })
             })
             .collect();
         self.vertex_count = vertices.len() as u32;
@@ -327,6 +513,92 @@ impl HudRenderer {
         pass.set_vertex_buffer(0, vertices.slice(..));
         pass.draw(0..self.vertex_count, 0..1);
     }
+}
+
+fn make_hud_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    screen: &wgpu::Buffer,
+    atlas: &wgpu::Texture,
+    overview: &wgpu::Texture,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let atlas_view = atlas.create_view(&Default::default());
+    let overview_view = overview.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("hud"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: screen.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&overview_view),
+            },
+        ],
+    })
+}
+
+fn upload_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &mut wgpu::Texture,
+    stored: &mut [u32; 2],
+    label: &str,
+    rgba: &[u8],
+    size: [u32; 2],
+) -> bool {
+    if size[0] == 0 || size[1] == 0 || rgba.len() < (size[0] * size[1] * 4) as usize {
+        return false;
+    }
+    if *stored != size {
+        *texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        *stored = size;
+    }
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size[0] * 4),
+            rows_per_image: Some(size[1]),
+        },
+        wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    true
 }
 
 #[cfg(test)]

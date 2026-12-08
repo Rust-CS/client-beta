@@ -220,6 +220,12 @@ pub mod contents {
 pub struct Leaf {
     /// One of [`contents`].
     pub contents: i32,
+    /// Byte offset into the Visibility lump, or `-1` when none.
+    pub vis_offset: i32,
+    pub mins: [i16; 3],
+    pub maxs: [i16; 3],
+    pub first_mark_surface: u16,
+    pub mark_surface_count: u16,
 }
 
 const LEAF_SIZE: usize = 28;
@@ -467,8 +473,19 @@ impl<'a> Bsp<'a> {
         Ok(records
             .map(|r| Leaf {
                 contents: read_i32(r, 0),
+                vis_offset: read_i32(r, 4),
+                mins: [read_i16(r, 8), read_i16(r, 10), read_i16(r, 12)],
+                maxs: [read_i16(r, 14), read_i16(r, 16), read_i16(r, 18)],
+                first_mark_surface: read_u16(r, 20),
+                mark_surface_count: read_u16(r, 22),
             })
             .collect())
+    }
+
+    /// MarkSurfaces lump: face indices referenced by each leaf.
+    pub fn mark_surfaces(&self) -> Result<Vec<u16>, BspError> {
+        let records = records(self.lump(LumpKind::MarkSurfaces), 2, LumpKind::MarkSurfaces)?;
+        Ok(records.map(|r| read_u16(r, 0)).collect())
     }
 
     pub fn planes(&self) -> Result<Vec<Plane>, BspError> {
@@ -573,6 +590,11 @@ fn records(
 pub(crate) fn read_u16(data: &[u8], at: usize) -> u16 {
     let bytes: [u8; 2] = data[at..at + 2].try_into().expect("slice is 2 bytes long");
     u16::from_le_bytes(bytes)
+}
+
+pub(crate) fn read_i16(data: &[u8], at: usize) -> i16 {
+    let bytes: [u8; 2] = data[at..at + 2].try_into().expect("slice is 2 bytes long");
+    i16::from_le_bytes(bytes)
 }
 
 pub(crate) fn read_i32(data: &[u8], at: usize) -> i32 {

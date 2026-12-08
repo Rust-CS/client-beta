@@ -8,9 +8,9 @@ use crate::{ProtocolError, bits::BitReader, wire::Munge};
 const RELIABLE: u32 = 1 << 31;
 const FRAGMENTS: u32 = 1 << 30;
 const SEQUENCE_MASK: u32 = FRAGMENTS - 1;
-const MAX_MESSAGE: usize = 65536;
-const MAX_FRAGMENTS: usize = 512;
-const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_MESSAGE: usize = 131072;
+const MAX_FRAGMENTS: usize = 1024;
+const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const RELIABLE_CHUNK: usize = 1024;
 const SPLIT_PAYLOAD: usize = 1391;
 
@@ -176,8 +176,14 @@ pub struct Channel {
     fragments: Fragments,
     file_fragments: Fragments,
     outgoing_fragments: VecDeque<OutgoingFragment>,
-    pending_fragment: Option<(u16, u16)>,
+    outgoing_file_fragments: VecDeque<OutgoingFragment>,
+    /// Fragment header for the pending reliable payload: (stream, id, count).
+    pending_fragment: Option<(u8, u16, u16)>,
     split: SplitPacket,
+    /// Accepted packets (for net_graph loss %).
+    incoming_ok: u32,
+    /// Sequence gaps counted as dropped packets.
+    incoming_drop: u32,
 }
 
 impl Default for Channel {
@@ -195,8 +201,11 @@ impl Default for Channel {
             fragments: Fragments::default(),
             file_fragments: Fragments::default(),
             outgoing_fragments: VecDeque::new(),
+            outgoing_file_fragments: VecDeque::new(),
             pending_fragment: None,
             split: SplitPacket::default(),
+            incoming_ok: 0,
+            incoming_drop: 0,
         }
     }
 }
@@ -211,8 +220,51 @@ impl Channel {
         Ok(())
     }
 
+    /// Queue a netchan file-stream upload (`Netchan_CreateFileFragmentsFromBuffer`).
+    /// `name` is the transfer name (customizations use `!MD5` + hex digest).
+    pub fn queue_file(&mut self, name: &str, bytes: &[u8]) -> Result<(), ProtocolError> {
+        if name.is_empty() || name.len() > 255 || bytes.len() > MAX_FILE_BYTES {
+            return Err(ProtocolError::Bad("file upload size"));
+        }
+        let mut message = Vec::with_capacity(name.len() + 20 + bytes.len());
+        message.extend_from_slice(name.as_bytes());
+        message.push(0);
+        message.extend_from_slice(b"uncompressed\0");
+        message.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        message.extend_from_slice(bytes);
+        let count = message.len().div_ceil(RELIABLE_CHUNK) as u16;
+        if count as usize > MAX_FRAGMENTS {
+            return Err(ProtocolError::Bad("file upload fragments"));
+        }
+        self.outgoing_file_fragments
+            .extend(
+                message
+                    .chunks(RELIABLE_CHUNK)
+                    .enumerate()
+                    .map(|(index, chunk)| OutgoingFragment {
+                        id: index as u16 + 1,
+                        count,
+                        bytes: chunk.to_vec(),
+                    }),
+            );
+        Ok(())
+    }
+
     pub fn outgoing_sequence(&self) -> u32 {
         self.outgoing
+    }
+
+    /// Packets accepted vs sequence gaps, for `net_graph` loss.
+    pub fn incoming_stats(&self) -> (u32, u32) {
+        (self.incoming_ok, self.incoming_drop)
+    }
+
+    /// True while reliable fragments are still waiting to go out (choke signal).
+    pub fn outgoing_backlog(&self) -> bool {
+        !self.outgoing_fragments.is_empty()
+            || !self.outgoing_file_fragments.is_empty()
+            || !self.pending.is_empty()
+            || !self.queued.is_empty()
     }
 
     pub fn encode(&mut self, unreliable: &[u8]) -> Vec<u8> {
@@ -235,7 +287,10 @@ impl Channel {
                     );
             }
             if let Some(fragment) = self.outgoing_fragments.pop_front() {
-                self.pending_fragment = Some((fragment.id, fragment.count));
+                self.pending_fragment = Some((0, fragment.id, fragment.count));
+                self.pending = fragment.bytes;
+            } else if let Some(fragment) = self.outgoing_file_fragments.pop_front() {
+                self.pending_fragment = Some((1, fragment.id, fragment.count));
                 self.pending = fragment.bytes;
             } else {
                 self.pending_fragment = None;
@@ -261,13 +316,18 @@ impl Channel {
             (self.incoming | if self.incoming_reliable { RELIABLE } else { 0 }).to_le_bytes(),
         );
         if send {
-            if let Some((id, count)) = self.pending_fragment {
-                packet.push(1);
-                packet.extend(count.to_le_bytes());
-                packet.extend(id.to_le_bytes());
-                packet.extend(0u16.to_le_bytes());
-                packet.extend((self.pending.len() as u16).to_le_bytes());
-                packet.push(0);
+            if let Some((stream, id, count)) = self.pending_fragment {
+                for index in 0..2u8 {
+                    if index == stream {
+                        packet.push(1);
+                        packet.extend(count.to_le_bytes());
+                        packet.extend(id.to_le_bytes());
+                        packet.extend(0u16.to_le_bytes());
+                        packet.extend((self.pending.len() as u16).to_le_bytes());
+                    } else {
+                        packet.push(0);
+                    }
+                }
             }
             packet.extend(&self.pending);
             self.last_reliable = sequence;
@@ -300,6 +360,12 @@ impl Channel {
         if sequence <= self.incoming || acknowledged >= self.outgoing {
             return Ok(None);
         }
+        if self.incoming > 0 && sequence > self.incoming + 1 {
+            self.incoming_drop = self
+                .incoming_drop
+                .saturating_add(sequence - self.incoming - 1);
+        }
+        self.incoming_ok = self.incoming_ok.saturating_add(1);
 
         let payload = &mut packet[8..];
         Munge::Channel.decode(payload, sequence & 255);

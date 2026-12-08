@@ -37,6 +37,9 @@ pub struct BrushEntity {
     pub angles: Vec3,
     /// The middle of the model's bounds, in model space.
     pub center: Vec3,
+    /// Model-space AABB (for PVS / fat visibility).
+    pub local_mins: Vec3,
+    pub local_maxs: Vec3,
     pub render: Render,
     /// Amplitude of the waves on its liquid surfaces.
     pub wave_height: f32,
@@ -68,6 +71,29 @@ impl BrushEntity {
     /// Opaque entities draw right after the world, unsorted.
     pub fn is_opaque(&self) -> bool {
         self.render.is_opaque()
+    }
+
+    /// World-space AABB of the placed brush (corners of the local box).
+    pub fn world_aabb(&self) -> (Vec3, Vec3) {
+        let corners = [
+            Vec3::new(self.local_mins.x, self.local_mins.y, self.local_mins.z),
+            Vec3::new(self.local_mins.x, self.local_mins.y, self.local_maxs.z),
+            Vec3::new(self.local_mins.x, self.local_maxs.y, self.local_mins.z),
+            Vec3::new(self.local_mins.x, self.local_maxs.y, self.local_maxs.z),
+            Vec3::new(self.local_maxs.x, self.local_mins.y, self.local_mins.z),
+            Vec3::new(self.local_maxs.x, self.local_mins.y, self.local_maxs.z),
+            Vec3::new(self.local_maxs.x, self.local_maxs.y, self.local_mins.z),
+            Vec3::new(self.local_maxs.x, self.local_maxs.y, self.local_maxs.z),
+        ];
+        let transform = self.transform();
+        let mut mins = Vec3::splat(f32::INFINITY);
+        let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+        for corner in corners {
+            let world = transform.transform_point3(corner);
+            mins = mins.min(world);
+            maxs = maxs.max(world);
+        }
+        (mins, maxs)
     }
 
     /// Conveyor speed in texels a second, as the game encodes it in the
@@ -135,6 +161,8 @@ impl BrushEntities {
                     push_velocity: Vec3::ZERO,
                     angles: Vec3::ZERO,
                     center: (Vec3::from_array(model.mins) + Vec3::from_array(model.maxs)) * 0.5,
+                    local_mins: Vec3::from_array(model.mins),
+                    local_maxs: Vec3::from_array(model.maxs),
                     render: Render::default(),
                     wave_height: 0.0,
                     frame: 0.0,
@@ -395,6 +423,8 @@ fn spawn_one(
         origin,
         angles,
         center: (mins + maxs) * 0.5,
+        local_mins: mins,
+        local_maxs: maxs,
         render,
         wave_height,
         frame: if class_name == "button_target" && flags & SF_BUTTON_TARGET_ON != 0 {

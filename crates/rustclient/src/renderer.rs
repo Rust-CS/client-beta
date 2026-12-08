@@ -9,19 +9,24 @@ use winit::window::Window;
 use crate::animation::TextureAnimations;
 use crate::app::{MapState, Scene};
 use crate::brush_entities::{BrushEntity, Visible};
+use crate::dlights::ActiveLight;
 use crate::gamma::{GammaTables, LIGHT_TABLE_SIZE};
 use crate::gui_renderer::{Draw, GuiRenderer};
 use crate::hud::{HudRect, HudRenderer};
 use crate::light_styles::STYLE_COUNT;
 use crate::lightmaps::LightmapAtlas;
-use crate::mesh::{Batch, Part, Vertex};
+use crate::mesh::{Batch, FaceBucket, FaceDraw, Part, Vertex};
 use crate::particles::{ParticleRenderer, ParticleVertex};
+use crate::pvs::Pvs;
 use crate::render_fx::RenderMode;
 use crate::sky::SkyBox;
 use crate::sprite_renderer::SpriteRenderer;
 use crate::sprites::SpriteDraw;
 use crate::studio_models::StudioDraw;
 use crate::studio_renderer::StudioRenderer;
+
+/// Matches `MAX_DLIGHTS`: world additive lights in `world.wgsl`.
+const MAX_WORLD_DLIGHTS: usize = 64;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // GoldSrc puts palette colors on screen as they are and multiplies them
@@ -90,6 +95,7 @@ pub struct Renderer {
     /// draws from both sides.
     two_sided_pipelines: Vec<wgpu::RenderPipeline>,
     frame_buffer: wgpu::Buffer,
+    dlight_buffer: wgpu::Buffer,
     frame_bind_group: wgpu::BindGroup,
     entity_buffer: wgpu::Buffer,
     entity_bind_group: wgpu::BindGroup,
@@ -99,8 +105,17 @@ pub struct Renderer {
     masked_textures: Vec<bool>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    /// CPU mirror of `index_buffer` for PVS compaction.
+    index_buffer_cpu: Vec<u32>,
     /// Part 0 is the world, part `n + 1` entity `n`.
     parts: Vec<Part>,
+    /// World faces for leaf PVS draws (same index buffer as `parts[0]`).
+    world_faces: Vec<FaceDraw>,
+    /// Compacted PVS index buffer (rebuilt when the view leaf changes).
+    pvs_index_buffer: Option<wgpu::Buffer>,
+    pvs_built_leaf: Option<usize>,
+    /// (texture, index_range, bucket) into `pvs_index_buffer`.
+    pvs_draws: Vec<(usize, Range<u32>, FaceBucket)>,
     animations: TextureAnimations,
     sky: Option<SkyDraw>,
     lightmap: LightmapBake,
@@ -118,8 +133,20 @@ struct SkyDraw {
 struct FrameUniform {
     view_projection: [f32; 16],
     camera: [f32; 4],
-    /// Seconds since the map started, in x.
+    /// Seconds in x, active world dlight count in y, fog density in z, fog start in w.
     clock: [f32; 4],
+    /// RGB fog + unused w.
+    fog_color: [f32; 4],
+}
+
+/// One world dlight, laid out as `DLight` in `world.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuDLight {
+    origin: [f32; 3],
+    radius: f32,
+    color: [f32; 3],
+    _pad: f32,
 }
 
 /// Inputs of the lightmap build, laid out as `Bake` in lightmap.wgsl.
@@ -182,6 +209,16 @@ pub struct FrameInput<'a> {
     pub particles: &'a [ParticleVertex],
     /// Drawn over everything.
     pub hud: &'a [HudRect],
+    /// Optional packed `sprites/hud.txt` atlas for textured HUD rects.
+    pub hud_atlas: Option<(&'a [u8], [u32; 2])>,
+    /// Optional spectator overview BMP layer (`overviews/<map>.bmp`) + generation.
+    pub overview_atlas: Option<(&'a [u8], [u32; 2], u64)>,
+    /// Additive world lights (`cl_dlights`), capped at `MAX_DLIGHTS`.
+    pub dlights: &'a [ActiveLight],
+    /// Linear fog: (rgb, density). Density 0 disables.
+    pub fog: ([f32; 3], f32),
+    /// Leaf / face PVS for world culling (`R_MarkLeaves`).
+    pub pvs: &'a Pvs,
 }
 
 /// A translucent thing to draw, in the order they all sort in.
@@ -388,6 +425,12 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dlight_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("world dlights"),
+            size: (size_of::<GpuDLight>() * MAX_WORLD_DLIGHTS) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("frame"),
@@ -404,6 +447,16 @@ impl Renderer {
                 },
                 texture_layout_entry(1),
                 sampler_layout_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -431,6 +484,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&lightmap_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: dlight_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -629,6 +686,7 @@ impl Renderer {
             pipelines,
             two_sided_pipelines,
             frame_buffer,
+            dlight_buffer,
             frame_bind_group,
             entity_buffer,
             entity_bind_group,
@@ -637,7 +695,12 @@ impl Renderer {
             masked_textures: images.iter().map(|image| image.masked).collect(),
             vertex_buffer,
             index_buffer,
+            index_buffer_cpu: mesh.indices.clone(),
             parts: mesh.parts.clone(),
+            world_faces: mesh.world_faces.clone(),
+            pvs_index_buffer: None,
+            pvs_built_leaf: None,
+            pvs_draws: Vec::new(),
             animations: TextureAnimations::new(images.iter().map(|image| image.name.as_str())),
             sky,
             lightmap,
@@ -685,10 +748,37 @@ impl Renderer {
             return;
         };
 
+        let mut gpu_lights = [GpuDLight {
+            origin: [0.0; 3],
+            radius: 0.0,
+            color: [0.0; 3],
+            _pad: 0.0,
+        }; MAX_WORLD_DLIGHTS];
+        let light_count = input.dlights.len().min(MAX_WORLD_DLIGHTS);
+        for (slot, light) in gpu_lights
+            .iter_mut()
+            .zip(input.dlights.iter().take(light_count))
+        {
+            *slot = GpuDLight {
+                origin: light.origin.to_array(),
+                radius: light.radius,
+                color: [
+                    light.color[0] as f32 / 255.0,
+                    light.color[1] as f32 / 255.0,
+                    light.color[2] as f32 / 255.0,
+                ],
+                _pad: 0.0,
+            };
+        }
+        self.queue
+            .write_buffer(&self.dlight_buffer, 0, bytemuck::bytes_of(&gpu_lights));
+
+        let (fog_rgb, fog_density) = input.fog;
         let uniform = FrameUniform {
             view_projection: input.view_projection.to_cols_array(),
             camera: input.eye.extend(1.0).to_array(),
-            clock: [input.seconds, 0.0, 0.0, 0.0],
+            clock: [input.seconds, light_count as f32, fog_density, 0.0],
+            fog_color: [fog_rgb[0], fog_rgb[1], fog_rgb[2], 0.0],
         };
         self.queue
             .write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -708,6 +798,14 @@ impl Renderer {
             input.view_projection,
             input.sprites,
         );
+        if let Some((rgba, atlas_size)) = input.hud_atlas {
+            self.hud
+                .set_atlas(&self.device, &self.queue, rgba, atlas_size);
+        }
+        if let Some((rgba, atlas_size, revision)) = input.overview_atlas {
+            self.hud
+                .set_overview(&self.device, &self.queue, rgba, atlas_size, revision);
+        }
         self.hud
             .prepare(&self.device, &self.queue, self.size(), input.hud);
         self.particles.prepare(
@@ -729,6 +827,7 @@ impl Renderer {
             });
 
         self.bake_lightmap(&mut encoder, input.light_styles);
+        self.rebuild_pvs_draws(input.pvs);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -759,7 +858,7 @@ impl Renderer {
             pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
 
-            self.draw_world(&mut pass, input.seconds);
+            self.draw_world(&mut pass, input.seconds, input.pvs);
 
             // Solid entities, brush and studio alike, go before the
             // translucent ones, which come sorted far to near.
@@ -902,29 +1001,146 @@ impl Renderer {
         draws
     }
 
+    /// Rebuild compacted world indices for the current PVS leaf (once per leaf).
+    fn rebuild_pvs_draws(&mut self, pvs: &Pvs) {
+        if pvs.shows_all_faces() || self.world_faces.is_empty() {
+            self.pvs_built_leaf = None;
+            self.pvs_draws.clear();
+            return;
+        }
+        let leaf = pvs.view_leaf();
+        if self.pvs_built_leaf == Some(leaf) {
+            return;
+        }
+        self.pvs_built_leaf = Some(leaf);
+        self.pvs_draws.clear();
+
+        // Group visible faces by (bucket, texture) so one draw covers many faces.
+        use std::collections::BTreeMap;
+        let mut groups: BTreeMap<(u8, usize), Vec<u32>> = BTreeMap::new();
+        let mut sky = false;
+        for face in &self.world_faces {
+            if !pvs.face_visible(face.face as usize) {
+                continue;
+            }
+            if matches!(face.bucket, FaceBucket::Sky) {
+                sky = true;
+                continue;
+            }
+            let start = face.indices.start as usize;
+            let end = face.indices.end as usize;
+            let Some(slice) = self.index_buffer_cpu.get(start..end) else {
+                continue;
+            };
+            let key = (
+                match face.bucket {
+                    FaceBucket::Opaque => 0u8,
+                    FaceBucket::Water => 1,
+                    FaceBucket::Sky => 2,
+                },
+                face.texture,
+            );
+            groups.entry(key).or_default().extend_from_slice(slice);
+        }
+        if sky {
+            self.pvs_draws.push((0, 0..0, FaceBucket::Sky));
+        }
+
+        let mut packed = Vec::new();
+        for ((bucket_id, texture), indices) in groups {
+            let bucket = match bucket_id {
+                1 => FaceBucket::Water,
+                _ => FaceBucket::Opaque,
+            };
+            let start = packed.len() as u32;
+            packed.extend_from_slice(&indices);
+            let range = start..packed.len() as u32;
+            self.pvs_draws.push((texture, range, bucket));
+        }
+        if packed.is_empty() {
+            self.pvs_index_buffer = None;
+            return;
+        }
+        self.pvs_index_buffer = Some(self.device.create_buffer_init(
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("pvs world indices"),
+                contents: bytemuck::cast_slice(&packed),
+                usage: wgpu::BufferUsages::INDEX,
+            },
+        ));
+    }
+
     /// The world draws solid surfaces first, so the sky and alpha-tested
     /// surfaces lose their hidden fragments to the depth test early.
-    fn draw_world(&self, pass: &mut wgpu::RenderPass, seconds: f32) {
+    fn draw_world(&self, pass: &mut wgpu::RenderPass, seconds: f32, pvs: &Pvs) {
         let world = &self.parts[0];
         pass.set_bind_group(2, &self.entity_bind_group, &[0]);
 
-        let (masked, opaque): (Vec<&Batch>, Vec<&Batch>) = world
-            .batches
-            .iter()
-            .partition(|batch| self.masked_textures[batch.texture]);
+        if pvs.shows_all_faces() || self.world_faces.is_empty() || self.pvs_draws.is_empty() {
+            let (masked, opaque): (Vec<&Batch>, Vec<&Batch>) = world
+                .batches
+                .iter()
+                .partition(|batch| self.masked_textures[batch.texture]);
+
+            pass.set_pipeline(&self.pipelines[Style::Opaque as usize]);
+            self.draw_batches(pass, opaque, seconds, false);
+            self.draw_batches(pass, &world.water, seconds, false);
+
+            if let Some(sky) = &self.sky {
+                pass.set_pipeline(&sky.pipeline);
+                pass.set_bind_group(1, &sky.bind_group, &[]);
+                pass.draw_indexed(sky.indices.clone(), 0, 0..1);
+            }
+
+            pass.set_pipeline(&self.pipelines[Style::Masked as usize]);
+            self.draw_batches(pass, masked, seconds, false);
+            return;
+        }
+
+        let Some(pvs_indices) = &self.pvs_index_buffer else {
+            return;
+        };
+        pass.set_index_buffer(pvs_indices.slice(..), wgpu::IndexFormat::Uint32);
 
         pass.set_pipeline(&self.pipelines[Style::Opaque as usize]);
-        self.draw_batches(pass, opaque, seconds, false);
-        self.draw_batches(pass, &world.water, seconds, false);
-
-        if let Some(sky) = &self.sky {
+        for (texture, range, bucket) in &self.pvs_draws {
+            if !matches!(bucket, FaceBucket::Opaque) || self.masked_textures[*texture] {
+                continue;
+            }
+            let frame = self.animations.frame(*texture, seconds, false);
+            pass.set_bind_group(1, &self.texture_bind_groups[frame], &[]);
+            pass.draw_indexed(range.clone(), 0, 0..1);
+        }
+        for (texture, range, bucket) in &self.pvs_draws {
+            if !matches!(bucket, FaceBucket::Water) {
+                continue;
+            }
+            let frame = self.animations.frame(*texture, seconds, false);
+            pass.set_bind_group(1, &self.texture_bind_groups[frame], &[]);
+            pass.draw_indexed(range.clone(), 0, 0..1);
+        }
+        if self
+            .pvs_draws
+            .iter()
+            .any(|(_, _, b)| matches!(b, FaceBucket::Sky))
+            && let Some(sky) = &self.sky
+        {
+            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_pipeline(&sky.pipeline);
             pass.set_bind_group(1, &sky.bind_group, &[]);
             pass.draw_indexed(sky.indices.clone(), 0, 0..1);
+            pass.set_index_buffer(pvs_indices.slice(..), wgpu::IndexFormat::Uint32);
         }
-
         pass.set_pipeline(&self.pipelines[Style::Masked as usize]);
-        self.draw_batches(pass, masked, seconds, false);
+        for (texture, range, bucket) in &self.pvs_draws {
+            if !matches!(bucket, FaceBucket::Opaque) || !self.masked_textures[*texture] {
+                continue;
+            }
+            let frame = self.animations.frame(*texture, seconds, false);
+            pass.set_bind_group(1, &self.texture_bind_groups[frame], &[]);
+            pass.draw_indexed(range.clone(), 0, 0..1);
+        }
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
     }
 
     /// Entities never show the sky box: the engine skips their sky faces.

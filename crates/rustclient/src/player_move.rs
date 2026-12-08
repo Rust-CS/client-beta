@@ -56,8 +56,12 @@ const WALK_SPEED_SCALE: f32 = 0.52;
 /// Air acceleration is aimed at no more than this speed.
 const AIR_WISH_SPEED: f32 = 30.0;
 const DUCK_TIME: f32 = 0.4;
-const MAX_CLIP_PLANES: usize = 5;
-const MAX_BUMPS: usize = 4;
+const MAX_CLIP_PLANES: usize = 10;
+const MAX_BUMPS: usize = 8;
+/// Cap on brush physents collected for movement (≥2× stock).
+pub const MAX_PHYSENT_BRUSHES: usize = 1200;
+/// Cap on other-player AABB physents (≥2× stock clients).
+pub const MAX_PHYSENT_PLAYERS: usize = 128;
 /// Movement runs in steps no longer than this, as at 100 frames a second.
 const MAX_STEP: f32 = 0.01;
 
@@ -77,20 +81,47 @@ pub struct MoveInput {
 /// brush models placed in it.
 pub struct Solids<'a> {
     pub world: &'a WorldTrace,
-    /// Brush models by model index and origin.
-    pub brushes: Vec<(usize, Vec3)>,
+    /// Brush models: (model, origin, angles). Angles enable Xash-style
+    /// inverse-transform traces for rotating doors/plats.
+    pub brushes: Vec<(usize, Vec3, Vec3)>,
     pub ladders: Vec<(usize, Vec3, Vec3)>,
     pub water: Vec<(usize, Vec3)>,
     pub friction_volumes: Vec<(usize, Vec3, f32)>,
-    pub movers: Vec<(usize, Vec3, Vec3)>,
+    /// Movers: (model, origin, angles, push velocity).
+    pub movers: Vec<(usize, Vec3, Vec3, Vec3)>,
+    /// Other players as AABB physents: (origin, ducked).
+    pub players: Vec<(Vec3, bool)>,
 }
 
 impl Solids<'_> {
     /// The trace that stops first among everything solid.
     pub fn trace(&self, hull: Hull, start: Vec3, end: Vec3) -> Trace {
         let mut best = self.world.trace_hull(hull, start, end);
-        for &(model, origin) in &self.brushes {
-            let trace = self.world.trace_model(model, hull, origin, start, end);
+        for &(model, origin, angles) in &self.brushes {
+            let trace = self
+                .world
+                .trace_model_oriented(model, hull, origin, angles, start, end);
+            if trace.all_solid || trace.start_solid || trace.fraction < best.fraction {
+                let keep_solid = best.start_solid;
+                best = Trace {
+                    start_solid: trace.start_solid || keep_solid,
+                    ..trace
+                };
+            }
+        }
+        for &(origin, ducked) in &self.players {
+            let (mins, maxs) = if ducked {
+                (
+                    origin + Vec3::new(-16.0, -16.0, -18.0),
+                    origin + Vec3::new(16.0, 16.0, 18.0),
+                )
+            } else {
+                (
+                    origin + Vec3::new(-16.0, -16.0, -36.0),
+                    origin + Vec3::new(16.0, 16.0, 36.0),
+                )
+            };
+            let trace = self.world.trace_box(mins, maxs, hull, start, end);
             if trace.all_solid || trace.start_solid || trace.fraction < best.fraction {
                 let keep_solid = best.start_solid;
                 best = Trace {
@@ -123,8 +154,10 @@ impl Solids<'_> {
         let ground = self.trace(hull, point, end);
         self.movers
             .iter()
-            .find_map(|&(model, origin, velocity)| {
-                let hit = self.world.trace_model(model, hull, origin, point, end);
+            .find_map(|&(model, origin, angles, velocity)| {
+                let hit = self
+                    .world
+                    .trace_model_oriented(model, hull, origin, angles, point, end);
                 (hit.hit() && hit.normal.z >= GROUND_NORMAL && hit.fraction == ground.fraction)
                     .then_some(velocity)
             })
@@ -786,6 +819,7 @@ mod tests {
             water: Vec::new(),
             friction_volumes: Vec::new(),
             movers: Vec::new(),
+            players: Vec::new(),
         };
         let mut left = seconds;
         while left > 0.0 {
@@ -891,6 +925,7 @@ mod tests {
             water: Vec::new(),
             friction_volumes: Vec::new(),
             movers: Vec::new(),
+            players: Vec::new(),
         };
         let mut player = Player::standing_at(Vec3::NEG_X * 10.0);
         let vars = MoveVars::default();
@@ -936,6 +971,7 @@ mod tests {
             water: Vec::new(),
             friction_volumes: Vec::new(),
             movers: Vec::new(),
+            players: Vec::new(),
         };
         let vars = MoveVars::default();
         for (yaw, seconds) in [

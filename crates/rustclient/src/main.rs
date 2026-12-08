@@ -6,13 +6,16 @@ mod c_parse;
 mod camera;
 mod decals;
 mod demo_player;
+mod demo_record;
 mod dlights;
 mod effects;
 mod entity_tracks;
+mod freetype;
 mod game_files;
 mod gamma;
 mod gui_renderer;
 mod hud;
+mod hud_sprites;
 mod impacts;
 mod light_styles;
 mod lightmaps;
@@ -22,9 +25,11 @@ mod localization;
 mod menu;
 mod menu_shell;
 mod mesh;
+mod overview;
 mod particles;
 mod player_animation;
 mod player_move;
+mod pvs;
 mod render_fx;
 mod renderer;
 mod rgba_texture;
@@ -32,15 +37,17 @@ mod server_browser;
 mod settings;
 mod sky;
 mod sound;
-mod steam;
+mod spray;
 mod sprite_renderer;
 mod sprites;
+mod steam;
 mod studio_models;
 mod studio_renderer;
 mod temp_entities;
 mod temp_models;
 mod textures;
 mod tga;
+mod voice;
 mod weapon_events;
 mod weapons;
 mod world_light;
@@ -186,7 +193,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|keyboard|mouse|audio|video|voice|misc] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|keyboard|mouse|audio|video|voice] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -285,6 +292,7 @@ fn parse_view(text: &str) -> Option<Camera> {
         origin: Vec3::new(x, y, z),
         pitch,
         yaw,
+        roll: 0.0,
     })
 }
 
@@ -406,6 +414,16 @@ fn load_map(
         demo.load_models(files, &entities, &mut studio, &mut sprites);
     }
     let mut effects = Effects::load(files, &mut studio, &mut sprites);
+    effects.decals.bind_map(&map)?;
+    {
+        let settings = options.settings.borrow();
+        effects.decals.ensure_spray(
+            files,
+            &mut sprites,
+            &settings.get("cl_logofile"),
+            &settings.get("cl_logocolor"),
+        );
+    }
     if !options.check {
         effects.sound = Some(Sound::start(files.clone()));
     }
@@ -457,6 +475,7 @@ fn load_map(
         sprites,
         world_light,
         world_trace: WorldTrace::build(&map)?,
+        pvs: crate::pvs::Pvs::build(&map)?,
         effects,
         weapons,
         view_model: None,
@@ -518,6 +537,7 @@ fn spawn_camera(map: &Bsp) -> Camera {
             origin: Vec3::ZERO,
             pitch: 0.0,
             yaw: 0.0,
+            roll: 0.0,
         };
     };
 
@@ -532,5 +552,6 @@ fn spawn_camera(map: &Bsp) -> Camera {
         origin: origin + Vec3::Z * STANDING_VIEW_HEIGHT,
         pitch: 0.0,
         yaw,
+        roll: 0.0,
     }
 }

@@ -9,7 +9,7 @@ use protocol::state::EntityState;
 
 /// `ex_interp`: entities are drawn this many seconds in the past.
 pub const INTERPOLATION_DELAY: f32 = 0.1;
-const HISTORY: usize = 64;
+const HISTORY: usize = 128;
 /// `GAME_FPS`: a move longer than the fastest speed covers in one such
 /// frame is a teleport, not to be smoothed over.
 const TELEPORT_FPS: f32 = 20.0;

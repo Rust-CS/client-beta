@@ -422,11 +422,7 @@ impl StudioRenderer {
             let (light_color, ambient, shade) = match draw.mode {
                 // TransAdd replaces lit values with the blend, as
                 // R_StudioDrawPoints does.
-                RenderMode::TransAdd => (
-                    [draw.blend, draw.blend, draw.blend, 1.0],
-                    255.0,
-                    0.0,
-                ),
+                RenderMode::TransAdd => ([draw.blend, draw.blend, draw.blend, 1.0], 255.0, 0.0),
                 RenderMode::TransColor => (
                     [draw.tint[0], draw.tint[1], draw.tint[2], draw.blend],
                     light.ambient,
@@ -475,7 +471,7 @@ impl StudioRenderer {
                     1.0
                 };
                 pass.set_viewport(0.0, 0.0, size[0], size[1], 0.0, depth_end);
-                let pipelines = if draw.view_model {
+                let pipelines = if draw.view_model && draw.mirror_view {
                     &self.mirrored_pipelines
                 } else {
                     &self.pipelines

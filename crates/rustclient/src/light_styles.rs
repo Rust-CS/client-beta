@@ -2,7 +2,7 @@ use bsp::Entity;
 
 use crate::c_parse::atoi;
 
-pub const STYLE_COUNT: usize = 64;
+pub const STYLE_COUNT: usize = 128;
 /// Letters advance ten times a second.
 const FRAMES_PER_SECOND: f32 = 10.0;
 /// Styles from here up belong to switchable lights; the map compiler hands

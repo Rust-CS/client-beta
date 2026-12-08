@@ -1,7 +1,7 @@
 mod game_ui;
 mod utility;
-pub use utility::Kind as UtilityKind;
 pub use game_ui::Team as GameTeam;
+pub use utility::Kind as UtilityKind;
 
 use std::{collections::HashMap, fs, path::PathBuf, process::Command, sync::Arc};
 
@@ -49,6 +49,8 @@ enum Route {
 struct Entry {
     label: String,
     hotkey: Option<char>,
+    /// Underline only when the localization string used `&` (NextClient/Steam VGUI).
+    underline_hotkey: bool,
     route: Option<Route>,
     only_in_game: bool,
 }
@@ -60,6 +62,7 @@ impl Entry {
         Self {
             label: label.into(),
             hotkey: Some(hotkey),
+            underline_hotkey: false,
             route: Some(route),
             only_in_game,
         }
@@ -69,6 +72,7 @@ impl Entry {
         Self {
             label: String::new(),
             hotkey: None,
+            underline_hotkey: false,
             route: None,
             only_in_game,
         }
@@ -76,27 +80,28 @@ impl Entry {
 }
 
 fn default_entries() -> Vec<Entry> {
+    // NextClient gameui_english Title Case for the always-visible column.
     vec![
         Entry::new("Resume game", 'r', Route::Resume, true),
         Entry::new("Disconnect", 'd', Route::Disconnect, true),
         Entry::new("Player list", 'p', Route::Utility(Players), true),
         Entry::blank(true),
-        Entry::new("New game", 'n', Route::Utility(Create), false),
-        Entry::new("Find servers", 'f', Route::Utility(Servers), false),
+        Entry::new("New Game", 'n', Route::Utility(Create), false),
+        Entry::new("Find Servers", 'f', Route::Utility(Servers), false),
         Entry::new("Options", 'o', Route::Utility(Options), false),
         Entry::new("Quit", 'q', Route::Utility(Quit), false),
     ]
 }
 
-fn parse_label(text: &str) -> (String, Option<char>) {
+fn parse_label(text: &str) -> (String, Option<char>, bool) {
     let mut label = String::new();
-    let mut hotkey = None;
+    let mut marked = None;
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if ch == '&' {
             if let Some(next) = chars.next() {
                 if next != '&' {
-                    hotkey.get_or_insert(next);
+                    marked.get_or_insert(next);
                 }
                 label.push(next);
             }
@@ -104,13 +109,20 @@ fn parse_label(text: &str) -> (String, Option<char>) {
             label.push(ch);
         }
     }
-    if hotkey.is_none() {
-        hotkey = label.chars().find(char::is_ascii_alphabetic);
+    let underline = marked.is_some();
+    let hotkey = marked
+        .or_else(|| label.chars().find(char::is_ascii_alphabetic))
+        .map(|ch| ch.to_ascii_lowercase());
+    (label, hotkey, underline)
+}
+
+/// Steam ships sentence case; NextClient gameui_english uses Title Case for these.
+fn nextclient_menu_label(label: String) -> String {
+    match label.as_str() {
+        "New game" => "New Game".into(),
+        "Find servers" => "Find Servers".into(),
+        _ => label,
     }
-    (
-        label,
-        hotkey.map(|ch| ch.to_ascii_lowercase()),
-    )
 }
 
 fn load_entries(files: &GameFiles) -> Vec<Entry> {
@@ -130,7 +142,8 @@ fn load_entries(files: &GameFiles) -> Vec<Entry> {
         .map(|(_, value)| {
             let only_in_game = value.text("OnlyInGame") == Some("1");
             let command = value.text("command").unwrap_or_default();
-            let (label, hotkey) = parse_label(language.resolve(value.text("label").unwrap_or("")));
+            let (label, hotkey, underline_hotkey) =
+                parse_label(language.resolve(value.text("label").unwrap_or("")));
             let route = match command {
                 "ResumeGame" => Some(Route::Resume),
                 "Disconnect" => Some(Route::Disconnect),
@@ -142,8 +155,9 @@ fn load_entries(files: &GameFiles) -> Vec<Entry> {
                 _ => None,
             };
             Entry {
-                label,
+                label: nextclient_menu_label(label),
                 hotkey: route.and(hotkey),
+                underline_hotkey: route.is_some() && underline_hotkey,
                 route,
                 only_in_game,
             }
@@ -164,8 +178,10 @@ pub fn options_tab(value: &str) -> Option<usize> {
 }
 
 struct Artwork {
-    background: Option<Arc<Tga>>,
-    logo: Option<Arc<Tga>>,
+    /// Native layout image (800×600 tiles or fallback TGA).
+    source: Option<Arc<Tga>>,
+    /// Screen-sized bilinear soft copy for NextClient-like filtering.
+    soft: Option<(u32, u32, Arc<Tga>)>,
 }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -176,6 +192,7 @@ fn image(files: &GameFiles, path: &str) -> Option<Tga> {
     Tga::parse(&fs::read(files.find(path)?).ok()?).ok()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn cover(area: Rect, [width, height]: [f32; 2]) -> Rect {
     let scale = (area.w / width).max(area.h / height);
     let (w, h) = (width * scale, height * scale);
@@ -190,7 +207,7 @@ fn cover(area: Rect, [width, height]: [f32; 2]) -> Rect {
 impl Artwork {
     fn load(files: &GameFiles) -> Self {
         Self {
-            background: files
+            source: files
                 .find("resource/BackgroundLayout.txt")
                 .and_then(|path| fs::read(path).ok())
                 .and_then(|layout| Self::compose(files, &keyvalues::decode(&layout)))
@@ -201,11 +218,7 @@ impl Artwork {
                 })
                 .filter(|image| image.width > 0 && image.height > 0)
                 .map(Arc::new),
-            logo: ["resource/logo_game.tga", "resource/game_menu.tga"]
-                .into_iter()
-                .find_map(|path| image(files, path))
-                .filter(|image| image.width > 0 && image.height > 0)
-                .map(Arc::new),
+            soft: None,
         }
     }
 
@@ -231,11 +244,14 @@ impl Artwork {
         let (width, height) = (usize::from(width), usize::from(height));
         let mut tiles = Vec::new();
         for mut words in lines {
-            let (Some(path), Some("fit"), Some(x), Some(y)) =
+            let (Some(path), Some(mode), Some(x), Some(y)) =
                 (words.next(), words.next(), words.next(), words.next())
             else {
                 continue;
             };
+            if mode != "fit" && mode != "scaled" {
+                continue;
+            }
             let tile = image(files, &path.replace('\\', "/"))?;
             tiles.push((tile, x.parse::<usize>().ok()?, y.parse::<usize>().ok()?));
         }
@@ -265,26 +281,95 @@ impl Artwork {
         })
     }
 
-    fn paint(&self, area: Rect, out: &mut Vec<Draw>) {
-        if let Some(image) = &self.background {
-            out.push(Draw {
-                clip: area,
-                paint: Paint::Image(
-                    cover(area, [image.width as f32, image.height as f32]),
-                    "menu background".into(),
-                    image.clone(),
-                ),
-            });
+    fn paint(&mut self, area: Rect, out: &mut Vec<Draw>) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let tw = area.w.round().max(1.0) as u32;
+        let th = area.h.round().max(1.0) as u32;
+        // Keep baked copy inside the GUI atlas; GPU linear finishes the last stretch.
+        let max = crate::gui_renderer::ATLAS_SIZE - 1;
+        let (bw, bh) = if tw < max && th < max {
+            (tw, th)
+        } else {
+            let scale = (max as f32 / tw as f32).min(max as f32 / th as f32);
+            (
+                (tw as f32 * scale).round().max(1.0) as u32,
+                (th as f32 * scale).round().max(1.0) as u32,
+            )
+        };
+        // NextClient stretches tiles with GL_LINEAR — bake bilinear to near-screen size.
+        let image = match &self.soft {
+            Some((w, h, image)) if *w == bw && *h == bh => image.clone(),
+            _ => {
+                let image = Arc::new(resize_bilinear(source, bw, bh));
+                self.soft = Some((bw, bh, image.clone()));
+                image
+            }
+        };
+        out.push(Draw {
+            clip: area,
+            paint: Paint::Image(area, format!("menu background {bw}x{bh}"), image),
+        });
+    }
+}
+
+fn resize_bilinear(image: &Tga, tw: u32, th: u32) -> Tga {
+    let (sw, sh) = (image.width as usize, image.height as usize);
+    let (tw, th) = (tw as usize, th as usize);
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return Tga {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    }
+    if sw == tw && sh == th {
+        return Tga {
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba.clone(),
+        };
+    }
+    let mut rgba = vec![0_u8; tw * th * 4];
+    let x_ratio = if tw == 1 {
+        0.0
+    } else {
+        (sw - 1) as f32 / (tw - 1) as f32
+    };
+    let y_ratio = if th == 1 {
+        0.0
+    } else {
+        (sh - 1) as f32 / (th - 1) as f32
+    };
+    for y in 0..th {
+        let fy = y as f32 * y_ratio;
+        let y0 = fy as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = fy - y0 as f32;
+        for x in 0..tw {
+            let fx = x as f32 * x_ratio;
+            let x0 = fx as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = fx - x0 as f32;
+            let mut pixel = [0_u8; 4];
+            for c in 0..4 {
+                let p00 = image.rgba[(y0 * sw + x0) * 4 + c] as f32;
+                let p10 = image.rgba[(y0 * sw + x1) * 4 + c] as f32;
+                let p01 = image.rgba[(y1 * sw + x0) * 4 + c] as f32;
+                let p11 = image.rgba[(y1 * sw + x1) * 4 + c] as f32;
+                let top = p00 + (p10 - p00) * tx;
+                let bot = p01 + (p11 - p01) * tx;
+                pixel[c] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+            }
+            let o = (y * tw + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&pixel);
         }
     }
-
-    fn paint_logo(&self, bounds: Rect, out: &mut Vec<Draw>) {
-        if let Some(image) = &self.logo {
-            out.push(Draw {
-                clip: bounds,
-                paint: Paint::Image(bounds, "menu logo".into(), image.clone()),
-            });
-        }
+    Tga {
+        width: tw as u32,
+        height: th as u32,
+        rgba,
     }
 }
 
@@ -302,23 +387,27 @@ pub(crate) fn scaled_pixels(pixels: u16, scale: f32) -> u16 {
 }
 
 fn menu_metrics(size: [f32; 2], scheme: &Scheme, count: usize) -> (f32, f32, f32, f32) {
-    let item_h = scheme
+    // NextClient CGameMenu::SetMenuItemHeight(atoi("30")) and never calls Menu::SetFont,
+    // so the row height stays 30px even at 1080p (FHD windowed). Inset/X stay proportional.
+    let item_h: f32 = scheme
         .base_settings
         .get("mainmenu.menuitemheight")
         .or_else(|| scheme.base_settings.get("ingamedesktop.menuitemheight"))
         .and_then(|v| v.parse().ok())
         .unwrap_or(30.0);
-    let inset = scheme
-        .base_settings
-        .get("mainmenu.inset")
-        .or_else(|| scheme.base_settings.get("ingamedesktop.gamemenuinset"))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(32.0);
-    let item_h = proportional(size, item_h);
-    let inset = proportional(size, inset);
+    let inset = proportional(
+        size,
+        scheme
+            .base_settings
+            .get("mainmenu.inset")
+            .or_else(|| scheme.base_settings.get("ingamedesktop.gamemenuinset"))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(32.0),
+    );
     let x = proportional(size, 15.0);
     let menu_h = count as f32 * item_h;
-    let y = (size[1] - menu_h - inset).max(proportional(size, 240.0));
+    // BasePanel::PerformLayout: idealMenuY = tall - menuTall - inset.
+    let y = (size[1] - menu_h - inset).max(0.0);
     (x, y, item_h, inset)
 }
 
@@ -354,9 +443,7 @@ pub(crate) fn bundled_resource(name: &str) -> Option<Value> {
         "OptionsSubMultiplayer.res" => {
             Some(include_str!("../assets/schemes/OptionsSubMultiplayer.res"))
         }
-        "OptionsSubKeyboard.res" => {
-            Some(include_str!("../assets/schemes/OptionsSubKeyboard.res"))
-        }
+        "OptionsSubKeyboard.res" => Some(include_str!("../assets/schemes/OptionsSubKeyboard.res")),
         "OptionsSubMouse.res" => Some(include_str!("../assets/schemes/OptionsSubMouse.res")),
         _ => None,
     }?;
@@ -381,9 +468,9 @@ pub(crate) fn gameui_scheme(files: &GameFiles) -> Scheme {
             scheme.import(&value);
         }
     }
-    if let Some(value) =
-        load_scheme_text(include_str!("../assets/schemes/TrackerScheme_ClassicPlus.res"))
-    {
+    if let Some(value) = load_scheme_text(include_str!(
+        "../assets/schemes/TrackerScheme_ClassicPlus.res"
+    )) {
         scheme.import(&value);
     }
     scheme
@@ -402,7 +489,10 @@ impl Fonts {
             let Some(stem) = path.file_stem() else {
                 return;
             };
-            let name = stem.to_string_lossy().to_ascii_lowercase().replace([' ', '_'], "");
+            let name = stem
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .replace([' ', '_'], "");
             if fs::read(&path)
                 .ok()
                 .and_then(|bytes| FontArc::try_from_vec(bytes).ok())
@@ -415,7 +505,15 @@ impl Fonts {
             .custom_fonts
             .iter()
             .filter_map(|path| files.find(path))
-            .chain(files.find("resource/marlett.ttf"))
+            .chain(
+                [
+                    files.platform_resource("resource/marlett.ttf"),
+                    files.valve_fallback().find("resource/marlett.ttf"),
+                    files.find("resource/marlett.ttf"),
+                ]
+                .into_iter()
+                .flatten(),
+            )
         {
             register(path);
         }
@@ -445,7 +543,10 @@ impl Fonts {
             .or_else(|| fonts.custom.get("liberationsans-regular").cloned())
         {
             for alias in ["tahoma", "verdana", "arial", "trebuchetms"] {
-                fonts.custom.entry(alias.into()).or_insert_with(|| regular.clone());
+                fonts
+                    .custom
+                    .entry(alias.into())
+                    .or_insert_with(|| regular.clone());
             }
             fonts
                 .custom
@@ -459,8 +560,16 @@ impl Fonts {
             .or_else(|| fonts.custom.get("liberationsans-bold").cloned())
             .or_else(|| fonts.custom.get("firasans-medium").cloned())
         {
-            for alias in ["tahoma-bold", "verdana-bold", "arial-bold", "dejavusans-bold"] {
-                fonts.custom.entry(alias.into()).or_insert_with(|| bold.clone());
+            for alias in [
+                "tahoma-bold",
+                "verdana-bold",
+                "arial-bold",
+                "dejavusans-bold",
+            ] {
+                fonts
+                    .custom
+                    .entry(alias.into())
+                    .or_insert_with(|| bold.clone());
             }
         }
         fonts
@@ -473,7 +582,10 @@ impl Fonts {
         if let Some(path) = self
             .custom
             .get(&styled)
-            .or_else(|| bold.then(|| self.custom.get(&format!("{name}-bold"))).flatten())
+            .or_else(|| {
+                bold.then(|| self.custom.get(&format!("{name}-bold")))
+                    .flatten()
+            })
             .or_else(|| self.custom.get(&name))
         {
             return Some(path.clone());
@@ -487,7 +599,9 @@ impl Fonts {
                     &["DejaVu Sans", "Liberation Sans", "Noto Sans"][..]
                 }
             }
-            "lucidaconsole" | "couriernew" | "consolas" => &["Liberation Mono", "DejaVu Sans Mono"][..],
+            "lucidaconsole" | "couriernew" | "consolas" => {
+                &["Liberation Mono", "DejaVu Sans Mono"][..]
+            }
             _ => &[][..],
         };
         for family in preferred {
@@ -518,9 +632,7 @@ impl Fonts {
                 let ok = result.status.success()
                     && !path.is_empty()
                     && (family == "sans-serif"
-                        || matched
-                            .split(',')
-                            .any(|m| m.eq_ignore_ascii_case(family)));
+                        || matched.split(',').any(|m| m.eq_ignore_ascii_case(family)));
                 ok.then(|| PathBuf::from(path))
             })
             .clone()
@@ -548,39 +660,47 @@ impl Fonts {
                 path,
                 pixels: pixels.max(11),
                 antialias: true,
+                em: false,
             })
     }
 
     fn menu(&mut self, scheme: &Scheme, height: u32) -> Option<Face> {
-        let face = self.scheme(scheme, "MenuLarge", height).or_else(|| {
-            self.system("DejaVu Sans", 600).map(|path| Face {
-                path,
-                pixels: 16,
-                antialias: true,
-            })
-        })?;
+        // ClassicPlus MenuLarge: DejaVu Sans tall 16 weight 600 AA.
+        // Prefer the bolder FHD look (scheme weight → DejaVu Bold) over exact NC thinness.
+        let candidate = scheme.font_candidates("MenuLarge", height).next();
+        let tall = candidate.map(|font| font.height).unwrap_or(16);
+        let weight = candidate.map(|font| font.weight).unwrap_or(600);
+        let path = self
+            .system("DejaVu Sans", weight)
+            .or_else(|| self.system("Liberation Sans", weight))
+            .or_else(|| self.system("sans-serif", weight))?;
         Some(Face {
-            // Slightly heavier than raw scheme tall so menu stays readable at 720p+.
-            pixels: proportional_font(height, face.pixels.max(16)),
+            path,
+            pixels: menu_font_pixels(height, tall.max(16)),
             antialias: true,
-            ..face
+            em: false,
         })
     }
 }
 
+fn menu_font_pixels(screen_h: u32, tall: u16) -> u16 {
+    // Same sizing as the preferred w600 compare shot (~17px Bold at FHD).
+    let cell = f32::from(tall) * (screen_h as f32 / 480.0).min(1.15);
+    (cell * 0.95).round().clamp(11.0, 22.0) as u16
+}
+
 fn proportional_font(screen_h: u32, tall: u16) -> u16 {
-    ((tall as f32) * (screen_h as f32 / 480.0))
-        .round()
-        .clamp(13.0, 34.0) as u16
+    let cell = f32::from(tall) * (screen_h as f32 / 480.0);
+    (cell * 0.88).round().clamp(11.0, 40.0) as u16
 }
 
 fn face(path: PathBuf, font: &SchemeFont) -> Face {
     Face {
         path,
         pixels: font.height.clamp(11, 128),
-        // ClassicPlus Default/Tahoma is aliased; keep scheme antialias as-is for
-        // the crisp retail Options look (AA only where the .res opts in).
+        // Honor ClientScheme / TrackerScheme `"antialias" "0|1"` (NextClient retail).
         antialias: font.antialias,
+        em: false,
     }
 }
 
@@ -700,7 +820,7 @@ impl Menu {
         self.utility.open(kind);
     }
 
-    pub fn set_players(&mut self, players: Vec<(String, String, i16, i16)>) {
+    pub fn set_players(&mut self, players: Vec<(u8, String, String, i16, i16, bool)>) {
         self.utility.set_players(players);
     }
 
@@ -709,6 +829,10 @@ impl Menu {
             self.open_utility(UtilityKind::Loading);
         }
         self.utility.loading = progress;
+    }
+
+    pub fn poll(&mut self) -> Option<Action> {
+        self.utility.poll()
     }
 
     pub fn notice(&mut self, message: String) {
@@ -742,6 +866,14 @@ impl Menu {
             .enumerate()
             .filter(|(_, entry)| session.active || !entry.only_in_game)
             .collect()
+    }
+
+    pub fn cursor(&self) -> winit::window::CursorIcon {
+        if self.game_ui.is_none() && self.utility_open() {
+            self.utility.cursor()
+        } else {
+            winit::window::CursorIcon::Default
+        }
     }
 
     pub fn event(&mut self, event: &WindowEvent, session: Session) -> Option<Action> {
@@ -853,21 +985,23 @@ impl Menu {
             solid(&mut out, screen, screen, [0, 0, 0, 255]);
             self.artwork.paint(screen, &mut out);
         }
+        match self
+            .utility
+            .client
+            .borrow()
+            .get("ui_color_scheme")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dark" => solid(&mut out, screen, screen, [0, 0, 0, 90]),
+            "light" => solid(&mut out, screen, screen, [220, 220, 210, 50]),
+            _ => {}
+        }
         let menu_enabled = !self.utility_open();
         let visible = self.visible(session);
         let count = visible.len().max(1);
         let (x, y, item_h, _inset) = menu_metrics(size, &self.scheme, count);
-        if !session.active {
-            if let Some(logo) = &self.artwork.logo {
-                let logo_h = proportional(size, logo.height as f32);
-                let logo_w = logo_h * (logo.width as f32 / logo.height as f32);
-                // BasePanel: logo sits just above the menu column.
-                self.artwork.paint_logo(
-                    rect(x, (y - logo_h).max(0.0), logo_w, logo_h),
-                    &mut out,
-                );
-            }
-        }
+        // NextClient BasePanel leaves CreateGameLogo() commented out — no logo_game.
         let rows: Vec<(usize, String, bool, Rect)> = visible
             .into_iter()
             .enumerate()
@@ -882,14 +1016,15 @@ impl Menu {
             .collect();
         self.targets.clear();
         if menu_enabled {
-            self.targets.extend(rows.iter().filter_map(|(id, _, active, bounds)| {
-                active.then_some(Target {
-                    id: *id,
-                    clip: screen.intersect(*bounds),
-                    tab: (*id + 1) as i32,
-                    enabled: true,
-                })
-            }));
+            self.targets
+                .extend(rows.iter().filter_map(|(id, _, active, bounds)| {
+                    active.then_some(Target {
+                        id: *id,
+                        clip: screen.intersect(*bounds),
+                        tab: (*id + 1) as i32,
+                        enabled: true,
+                    })
+                }));
         }
         self.input.sync(&self.targets);
         let highlighted = self.input.hover.or(self.input.focus).or(self
@@ -908,58 +1043,58 @@ impl Menu {
         let depressed = self
             .scheme
             .resolve_color("MainMenu.DepressedTextColor")
-            .or_else(|| self.scheme.resolve_color("InGameDesktop.DepressedMenuColor"))
-            .unwrap_or([192, 186, 80, 255]);
-        let face = self.fonts.menu(&self.scheme, size[1] as u32);
-        let face_hot = self
-            .fonts
-            .system("DejaVu Sans", 700)
-            .map(|path| Face {
-                path,
-                pixels: face.as_ref().map_or(24, |f| f.pixels),
-                antialias: true,
+            .or_else(|| {
+                self.scheme
+                    .resolve_color("InGameDesktop.DepressedMenuColor")
             })
-            .or_else(|| face.clone());
+            .unwrap_or([192, 186, 80, 255]);
+        // MenuLarge only — hover is ArmedTextColor, not a bold face swap (NextClient).
+        let face = self.fonts.menu(&self.scheme, size[1] as u32);
         for (id, label, _, bounds) in &rows {
             if label.is_empty() {
                 continue;
             }
             let hot = menu_enabled && highlighted == Some(*id);
-            let color = if menu_enabled && self.input.pressed == Some(*id) {
+            let pressed = menu_enabled && self.input.pressed == Some(*id);
+            // NextClient CGameMenuItem uses PaintBackgroundType(2) → DrawBox, which
+            // no-ops without corner textures — hover is ArmedTextColor only.
+            let color = if pressed {
                 depressed
             } else if hot {
                 armed
             } else {
                 idle
             };
-            let row_face = if hot {
-                face_hot.clone()
-            } else {
-                face.clone()
-            };
-            let underline = self
-                .entries
-                .get(*id)
-                .and_then(|entry| entry.hotkey)
-                .and_then(|hotkey| {
-                    label
-                        .char_indices()
-                        .find(|(_, ch)| ch.eq_ignore_ascii_case(&hotkey))
-                        .map(|(index, _)| label[..index].chars().count())
-                });
+            let underline = self.entries.get(*id).and_then(|entry| {
+                if !entry.underline_hotkey {
+                    return None;
+                }
+                let hotkey = entry.hotkey?;
+                label
+                    .char_indices()
+                    .find(|(_, ch)| ch.eq_ignore_ascii_case(&hotkey))
+                    .map(|(index, _)| label[..index].chars().count())
+            });
             text_underlined(
                 &mut out,
                 screen,
                 *bounds,
                 label,
-                row_face,
+                face.clone(),
                 color,
                 Align::Left,
                 underline,
             );
         }
-        let footer = self.fonts.interface(proportional_font(size[1] as u32, 12), 400);
-        let footer_bounds = rect(x, size[1] - proportional(size, 24.0), size[0] - 2.0 * x, proportional(size, 16.0));
+        let footer = self
+            .fonts
+            .interface(proportional_font(size[1] as u32, 12), 400);
+        let footer_bounds = rect(
+            x,
+            size[1] - proportional(size, 24.0),
+            size[0] - 2.0 * x,
+            proportional(size, 16.0),
+        );
         if let Some(status) = &self.status {
             text(
                 &mut out,
@@ -1011,7 +1146,15 @@ fn text_underlined(
     {
         out.push(Draw {
             clip,
-            paint: Paint::Text(bounds, value.to_owned(), face, color, align, None, underline),
+            paint: Paint::Text(
+                bounds,
+                value.to_owned(),
+                face,
+                color,
+                align,
+                None,
+                underline,
+            ),
         });
     }
 }
@@ -1049,21 +1192,22 @@ mod tests {
         let find = menu.hotkey("f", session).unwrap();
         menu.paint_overlay([1280.0, 720.0], 1.0, session, true);
         let bounds = menu.targets[1].clip;
-        // 720/480 * 30 = 45 item height from TrackerScheme defaults.
-        assert!((bounds.h - 45.0).abs() < 0.01);
+        // NextClient keeps MenuItemHeight at scheme 30px (no Menu::SetFont bump).
+        assert!((bounds.h - 30.0).abs() < 0.01);
         let point = [bounds.x + 20.0, bounds.y + bounds.h * 0.4];
         menu.input.motion(point, &menu.targets);
         assert_eq!(menu.input.hover, Some(find));
 
-        // DPI alone must not change Valve proportional layout.
+        // DPI alone must not change layout when size is unchanged.
         menu.paint_overlay([1280.0, 720.0], 2.0, session, true);
         assert_eq!(menu.targets[1].clip.h, bounds.h);
         menu.input.motion(point, &menu.targets);
         menu.input.button(true);
         assert_eq!(menu.input.button(false), Some(find));
 
-        menu.paint_overlay([2560.0, 1440.0], 1.0, session, true);
-        assert!((menu.targets[1].clip.h - bounds.h * 2.0).abs() < 0.01);
+        // FHD windowed: still 30px rows, matching NextClient screenshots.
+        menu.paint_overlay([1920.0, 1080.0], 1.0, session, true);
+        assert!((menu.targets[1].clip.h - 30.0).abs() < 0.01);
         assert_eq!(menu.input.hover, None);
 
         menu.paint_overlay([640.0, 480.0], 1.0, session, true);
@@ -1122,7 +1266,12 @@ mod tests {
         assert!(
             menu.entries
                 .iter()
-                .any(|entry| entry.label.eq_ignore_ascii_case("New game"))
+                .any(|entry| entry.label == "New Game"
+                    || entry.label.eq_ignore_ascii_case("New game"))
+        );
+        assert!(
+            menu.entries.iter().any(|entry| entry.label == "New Game"),
+            "Steam sentence case should map to NextClient Title Case"
         );
     }
 }

@@ -508,6 +508,7 @@ impl DemoPlayer {
             origin,
             pitch: angles.x,
             yaw: angles.y,
+            roll: 0.0,
         })
     }
 
@@ -521,6 +522,7 @@ impl DemoPlayer {
         brushes: &mut BrushEntities,
         studio: &mut StudioScene,
         sprites: &mut SpriteScene,
+        min_models: bool,
     ) {
         for sound in self.new_sounds.drain(..) {
             effects.play(
@@ -580,7 +582,7 @@ impl DemoPlayer {
             let is_player = (1..=self.client.max_clients()).contains(&number);
             let model = match model {
                 NetModel::Studio(_) | NetModel::Missing if is_player => self
-                    .player_model(number - 1)
+                    .player_model_for(number - 1, min_models)
                     .map_or(model, NetModel::Studio),
                 _ => model,
             };
@@ -656,6 +658,7 @@ impl DemoPlayer {
                         transition: None,
                         number: Some(number),
                         view_model: false,
+                        mirror_view: false,
                         render,
                     };
                     if is_player {
@@ -700,6 +703,9 @@ impl DemoPlayer {
             _ => None,
         };
         for (at, te) in self.new_temp_entities.drain(..) {
+            if te.kind == kind::SMOKE {
+                effects.note_smoke(Vec3::from_array(te.origin), te.scale, at);
+            }
             effects.blood(&te, at);
             if matches!(
                 te.kind,
@@ -726,6 +732,15 @@ impl DemoPlayer {
                     brushes,
                 );
             }
+            if te.kind == kind::PLAYER_DECAL {
+                effects.decals.player(
+                    Vec3::from_array(te.origin),
+                    te.start_entity,
+                    te.color[0],
+                    world,
+                    brushes,
+                );
+            }
             if te.kind == kind::MODEL
                 && let Some(model) = studio_model(te.model)
             {
@@ -740,6 +755,7 @@ impl DemoPlayer {
                 );
             }
             effects.temp_lights(&te, at);
+            effects.temp_particles(&te, at);
             self.temp_entities
                 .spawn(&te, at, sprite, sprites, &self.palette);
             self.beams.spawn(&te, at, sprite);
@@ -927,6 +943,34 @@ impl DemoPlayer {
         let name = info_value(info, "model")?.to_ascii_lowercase();
         self.player_models.get(&name).copied()
     }
+
+    /// Prefer stock CT/T skins when `cl_minmodels` is on.
+    pub fn player_model_for(&self, slot: usize, min_models: bool) -> Option<usize> {
+        if !min_models {
+            return self.player_model(slot);
+        }
+        let info = self.client.user_info.get(&u8::try_from(slot).ok()?)?;
+        let team = info_value(info, "model")
+            .map(|m| m.to_ascii_lowercase())
+            .unwrap_or_default();
+        // Classic CS min models: urban (CT) / leet (T).
+        let preferred = if team.contains("urban")
+            || team.contains("gign")
+            || team.contains("gsg9")
+            || team.contains("sas")
+            || team.contains("spetsnaz")
+        {
+            "urban"
+        } else {
+            "leet"
+        };
+        self.player_models
+            .get(preferred)
+            .or_else(|| self.player_models.get("urban"))
+            .or_else(|| self.player_models.get("leet"))
+            .copied()
+            .or_else(|| self.player_model(slot))
+    }
 }
 
 /// `R_StudioSetupBones`' sequence lerp: for a moment after its sequence
@@ -985,6 +1029,7 @@ fn pose_player(
         entity.angles,
         entity.state.controllers,
         gait,
+        &model.sequences,
         state.frame_rate,
         elapsed,
     );

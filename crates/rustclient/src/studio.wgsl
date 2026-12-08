@@ -69,16 +69,17 @@ fn bone_irotate(bone: u32, v: vec3<f32>) -> vec3<f32> {
 
 fn chrome_texel(normal_bone: u32, normal: vec3<f32>) -> vec2<f32> {
     var tmp = bone_origin(normal_bone) - frame.view_origin.xyz;
-    let length = max(length(tmp), 0.0001);
-    tmp = tmp / length;
+    // Do not name locals `length` — naga 31 rejects shadowing the builtin.
+    let tmp_len = max(length(tmp), 0.0001);
+    tmp = tmp / tmp_len;
 
     var chromeup = cross(tmp, frame.view_right.xyz);
-    let up_length = max(length(chromeup), 0.0001);
-    chromeup = chromeup / up_length;
+    let up_len = max(length(chromeup), 0.0001);
+    chromeup = chromeup / up_len;
 
     var chromeright = cross(chromeup, tmp);
-    let right_length = max(length(chromeright), 0.0001);
-    chromeright = chromeright / right_length;
+    let right_len = max(length(chromeright), 0.0001);
+    chromeright = chromeright / right_len;
 
     let chromeup_bone = bone_irotate(normal_bone, chromeup);
     let chromeright_bone = bone_irotate(normal_bone, chromeright);

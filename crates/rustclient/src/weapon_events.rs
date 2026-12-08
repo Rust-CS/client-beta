@@ -196,11 +196,7 @@ fn weapon(script: &str) -> Option<Weapon> {
             spread: Spread::Buckshot {
                 pellets: if name == "m3" { 9 } else { 6 },
             },
-            ..Weapon::new(
-                (name == "xm1014").then_some(Shotgun),
-                [22.0, -9.0, 11.0],
-                Buckshot,
-            )
+            ..Weapon::new(Some(Shotgun), [22.0, -9.0, 11.0], Buckshot)
         },
         _ => return None,
     })
@@ -463,7 +459,10 @@ mod tests {
             Some(ShellModel::Rifle)
         );
         assert_eq!(weapon("events/awp.sc").unwrap().penetration, 3);
-        assert_eq!(weapon("events/m3.sc").unwrap().shell, None);
+        assert_eq!(
+            weapon("events/m3.sc").unwrap().shell,
+            Some(ShellModel::Shotgun)
+        );
         assert!(weapon("events/knife.sc").is_none());
         let right = weapon("events/elite_right.sc").unwrap();
         assert_eq!(right.side, 5.0);

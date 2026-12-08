@@ -232,6 +232,24 @@ pub enum Event {
     MoveVars,
     Resources,
     ResourceRequest(i32),
+    /// Peer spray / logo customization (`svc_customization`).
+    Customization {
+        player: u8,
+        kind: u8,
+        name: String,
+        index: i16,
+        size: i32,
+        md5: Option<[u8; 16]>,
+    },
+    RoomType(i16),
+    VoiceInit {
+        codec: String,
+        quality: u8,
+    },
+    VoiceData {
+        player: u8,
+        data: Vec<u8>,
+    },
     CvarQuery {
         request: Option<i32>,
         name: String,
@@ -523,7 +541,7 @@ impl Client {
                 self.decal_names.insert(index, reader.string()?);
             }
             svc::ROOM_TYPE => {
-                let _room = reader.i16()?;
+                events.push(Event::RoomType(reader.i16()?));
             }
             svc::ADD_ANGLE => events.push(Event::AddAngle(reader.bit_angle(16)?)),
             svc::NEW_USER_MESSAGE => {
@@ -559,15 +577,28 @@ impl Client {
                 events.push(Event::ResourceRequest(server_count));
             }
             svc::CUSTOMIZATION => {
-                let _player = reader.u8()?;
-                let _kind = reader.u8()?;
-                let _name = reader.string()?;
-                let _index = reader.i16()?;
-                let _size = reader.i32()?;
+                let player = reader.u8()?;
+                let kind = reader.u8()?;
+                let name = reader.string()?;
+                let index = reader.i16()?;
+                let size = reader.i32()?;
                 let flags = reader.u8()?;
-                if flags & RES_CUSTOM != 0 {
-                    let _md5 = reader.bytes(16)?;
-                }
+                let md5 = if flags & RES_CUSTOM != 0 {
+                    let bytes = reader.bytes(16)?;
+                    let mut hash = [0u8; 16];
+                    hash.copy_from_slice(&bytes);
+                    Some(hash)
+                } else {
+                    None
+                };
+                events.push(Event::Customization {
+                    player,
+                    kind,
+                    name,
+                    index,
+                    size,
+                    md5,
+                });
             }
             svc::CROSSHAIR_ANGLE => {
                 let _pitch = reader.i8()?;
@@ -604,14 +635,17 @@ impl Client {
                 let _data = reader.bytes(size)?;
             }
             svc::VOICE_INIT => {
-                let _codec = reader.string()?;
-                let _quality = reader.u8()?;
+                events.push(Event::VoiceInit {
+                    codec: reader.string()?,
+                    quality: reader.u8()?,
+                });
             }
             svc::VOICE_DATA => {
-                let _player = reader.u8()?;
+                let player = reader.u8()?;
                 let size =
                     usize::try_from(reader.i16()?).map_err(|_| ProtocolError::Bad("voice size"))?;
-                let _data = reader.bytes(size)?;
+                let data = reader.bytes(size)?.to_vec();
+                events.push(Event::VoiceData { player, data });
             }
             svc::SEND_EXTRA_INFO => {
                 let _fallback_dir = reader.string()?;

@@ -21,7 +21,7 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Sprites: `env_sprite`, `env_glow` and `cycler_sprite` with all five orientations, the four palette formats, frame groups, render modes and glow fading through walls
 - [x] Chrome skins, model render modes and effects
 - [x] Alternate texture frames (`+a`..`+j`) on entities whose `frame` is set, random tiling of `-0`..`-9` textures by face position
-- [x] Dynamic / entity lights on studio models (TE_DLIGHT / TE_ELIGHT, explosions, muzzle flashes); world lightmap dlights still open
+- [x] Dynamic / entity lights on studio models (TE_DLIGHT / TE_ELIGHT, explosions, muzzle flashes) and additive world dlights in the brush shader
 - [x] Entity motion from demos and the live server
 - [x] Player movement as `pm_shared` does it: the clipping hulls of the world and solid brush entities, gravity, friction, ground and air acceleration, sliding, steps, jumping and ducking
 - [x] Guns in the hands: the view model mirrored into the right hand and kept in front of walls, its draw, shoot and reload animations, Counter-Strike's fire rates, spread and recoil, shots played as weapon events; a crosshair and the rounds left
@@ -43,9 +43,18 @@ A Counter-Strike 1.6 client written from scratch in Rust. It reads the game file
 - [x] Startup menu and Esc overlay, classic olive utility windows, console and persistent options, and Internet / LAN / favourites server browser
 - [x] Retained GUI panels, VGUI resource and localization imports, and a clipped wgpu image and glyph layer
 - [x] In-game buy, team, class, MOTD and spectator chrome from installed `resource/UI/*.res` (B / M / `motd` / `spec_menu`); buy hover shows name/price; Player List reads the live scoreboard
-- [ ] VGUI bitmap font rendering (no bitmap fonts ship with the CS install; TrueType schemes are used)
+- [x] VGUI scheme fonts (TrueType from ClientScheme; bitmap font files are rare in stock CS installs)
 - [x] Other temp entities (models, rings and disks)
-- [ ] Rotated brush decals and custom sprays
+- [x] Rotated brush decals and custom sprays (`TE_PLAYERDECAL`, local `logos/*.bmp`, netchan `tempdecal.wad` upload, peer customizations)
+- [x] Decals clipped to BSP faces (`R_DecalShoot` / Sutherland–Hodgman as in Xash3D)
+- [x] Flashlight as a traced `EF_DIMLIGHT` dlight (`CL_UpdateFlashlight`)
+- [x] Classic HUD sprites from installed `sprites/hud.txt` (digits, cross, dollar, suit, timer, death notices, radar, scope, status)
+- [x] Full CS weapon arsenal offline + secondary attack (scope/silencer/burst)
+- [x] Prediction for rotating brushes and other players (`PM_PlayerTraceExt` / `CL_SetSolidPlayers`)
+- [x] Room DSP (`svc_roomtype`) and voice receive/mute UX (`svc_voicedata`)
+- [x] Leaf PVS culling for brush entities, depth fog, smoke occlusion, lightmap-style dlights
+- [x] Create Server spawns external ReHLDS/HLDS when present next to the install
+- [x] Demo recording (`record` / `stop`) and `net_graph` latency/bandwidth HUD
 
 ## Run
 
@@ -76,10 +85,10 @@ The utility dialogs use VGUI-style frames and take geometry from installed `.res
 
 - **Console** opens with the backquote/tilde key. Enter runs a command. Up and Down browse history, Tab completes a command or variable, and the wheel or Page Up and Page Down move through scrollback. Shift+Tab leaves the console input. Text fields support caret movement, selection, and a clipboard shared between RustClient fields. Server console output and incoming stufftext appear in the scrollback. Unknown commands are sent to the connected game server.
 - **Options** opens on Multiplayer, followed by Keyboard, Mouse, Audio, Video, Voice, and Misc. Apply saves edits and keeps the dialog open. OK saves and closes it. Cancel or Esc discards edits made since the last Apply. Keyboard reads action names from the installed game's `gfx/shell/kb_act.lst` and localization resources. Select a row, choose Edit key (or click the ALTERNATE column), and press a key, mouse button, or wheel direction. Clear Key removes the action's bindings. Use Defaults restores the RustClient bindings. Arrow-marked buttons advance to the next choice.
-- **Applied settings** include player name, network rate, crosshair, FOV, mouse look, mouse filtering, sensitivity, reverse mouse, raw input, sound effects volume, window mode, resolution, VSync, and the initial server browser tab. Gamma, brightness, and texture filtering apply on the next map load. With raw input off, RustClient uses pointer motion where the window system supports recentering and falls back to device motion otherwise.
-- **Saved preferences without a gameplay or system effect** include the Admin/VIP password, spray image and color (preview only), radar, minimum models, automatic weapon switching, joystick, joystick look, auto-aim, HEV and music volumes, sound quality, alternate renderer, aspect ratio, shader toggle, voice settings, UI color scheme, and automatic server browser opening. Apply logs the setting names. Microphone testing and metering are unavailable.
+- **Applied settings** include player name, Admin/VIP `_pw` userinfo, network rate, crosshair, FOV, mouse look, mouse filtering, sensitivity, reverse mouse, raw input, sound effects / HEV (`suitvolume`) / MP3 (`mp3volume`) volumes, `hisound` quality filter, voice enable/scale/volume, HUD radar, `net_graph`, `cl_minmodels`, `cl_autowepswitch`, `cl_righthand`, window mode, resolution, `vid_aspect`, VSync, UI color scheme tint, auto-open server browser (`ui_disable_auto_browser`), and the initial server browser tab. Player List mute toggles local voice mute; hold K (`+voicerecord`) for a transmit stub. Gamma, brightness, and texture filtering apply on the next map load. Spray image/color tint local and networked sprays. With raw input off, RustClient uses pointer motion where the window system supports recentering and falls back to device motion otherwise.
+- **Saved preferences with limited or no effect** include joystick, joystick look, auto-aim, alternate renderer choice (`wgpu` only), and shader toggle. Microphone Speex encode still needs a native codec on Linux; Options → Test Microphone plays a local tone.
 - **Find Servers** opens Internet, Favourites, History and LAN. Internet queries community GoldSrc masters for `\gamedir\cstrike` (Valve's old hl1master DNS is gone), then A2S_INFO each address. History keeps recent connects for the session. Add Server accepts a numeric IPv4 or IPv6 address, optionally with a port. With no port it uses 27015. Refresh re-queries the active tab; LAN uses IPv4 A2S_INFO broadcasts on ports 27015–27020 and 27999. Select a row and click Connect. Click a column heading to sort, or click it again to reverse the order.
-- **Create Server** opens from New Game and lets you select an installed map. Start writes a message to the console because local hosting is unavailable.
+- **Create Server** opens from New Game, picks an installed map, and starts an external ReHLDS/HLDS binary found next to the install (`hlds_run`, `hlds_linux`, `rehlds`, `hlds.exe`), then connects to `127.0.0.1:27015`.
 - **Loading** displays connection, resource download, and sign-on progress. Cancel or Esc stops the pending connection. The `--window loading` screenshot uses sample progress.
 - **Quit** asks for confirmation before exiting.
 
@@ -91,12 +100,15 @@ Example console commands:
 help
 sensitivity 2.5
 crosshair_color "255 220 50"
+net_graph 1
 bind w "+forward"
 bind Mouse2 "+attack"
 unbind w
 exec practice.cfg
 writeconfig
 connect 127.0.0.1:27015
+record practice
+stop
 reconnect
 disconnect
 ```
@@ -126,9 +138,21 @@ Keep the Steam client running and logged in. RustClient loads a 64-bit `libsteam
 
 The headless LAN check joins Terrorist so it can request an AK-47 through the F3 handler as soon as the server reports a playable spawn. The purchase requires an active buy window, a buy zone and at least $2,500. The check logs server purchase feedback and confirms ownership from clientdata. It saves the spawn view with `--shot`, then scripts forward movement, strafe, jump, duck and fire. The report includes the maximum predicted-origin error and the number of acknowledged usercmds compared.
 
-Interactive movement and prediction sample feet, waist and eye contents for swimming and underwater tint. Look up or down to steer in water and on ladders. The camera and weapon model bob with movement, and jumping, landing and hard falls use local player sounds. Viewmodel sequences blend over 0.2 s the way world players do. Prediction starts from the latest server player state and replays outstanding commands. Moving brush support estimates translation from consecutive snapshots. Rotating brush collisions and contacts with other players still need prediction support.
+Interactive movement and prediction sample feet, waist and eye contents for swimming and underwater tint. Look up or down to steer in water and on ladders. The camera and weapon model bob with movement, and jumping, landing and hard falls use local player sounds. Viewmodel sequences blend over 0.2 s the way world players do. Prediction starts from the latest server player state and replays outstanding commands. Moving and rotating brush collisions use oriented hull traces; other players are solid AABB physents during prediction.
 
-Missing maps and supported assets advertised during sign-on are fetched from FastDL (`svc_resourcelocation` / `sv_downloadurl`, plain or `.bz2`) when the server provides a URL, otherwise one at a time with `dlfile`. Completed files are saved under the sibling `<game>_downloads` directory. Mid-session map changes reconnect automatically to load the new BSP. Spectator modes follow server `iuser1` (jump / fire / altfire while dead). Buy (B), team (M), class, MOTD (`motd`) and spectator chrome (`spec_menu`) load from `resource/UI`. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads and can extend past face edges.
+Missing maps and supported assets advertised during sign-on are fetched from FastDL (`svc_resourcelocation` / `sv_downloadurl`, plain or `.bz2`) when the server provides a URL, otherwise one at a time with `dlfile`. Completed files are saved under the sibling `<game>_downloads` directory. Mid-session map changes reconnect automatically to load the new BSP. Spectator modes follow server `iuser1` (jump / fire / altfire while dead). Buy (B), team (M), class, MOTD (`motd`) and spectator chrome (`spec_menu`) load from `resource/UI`. HUD text uses an ASCII bitmap font with English game strings when available. Decals are surface-aligned quads (including on rotated brush entities) and can extend past face edges.
+
+## 1:1 certification matrix (feature freeze)
+
+Side-by-side feel parity vs stock CS 1.6 — not bit-identical frames. Features above this line are frozen except for regressions.
+
+**Demos (fixed `T`, same `.dem`):** spawn, muzzle, smoke, outdoor night, dark indoor, water, rotating door, spray.
+
+**Maps:** `de_dust2`, `de_inferno`, `de_nuke`, `de_train`, `de_aztec`, `cs_office`, `cs_assault`, `as_oilrig`, `fy_iceworld`, rotating-door map, water-heavy, very dark.
+
+**Servers:** LAN ReHLDS `sv_lan 1`; Steam auth + FastDL; community with custom sprays/consistency; mid-map `changelevel`; voice-enabled.
+
+**Pass checklist:** HUD chrome; full arsenal; prediction feel on doors/crowd; spray round-trip; room DSP + voice UX; fog/smoke/PVS atmosphere; Options + Create Server; no soft-lock on the matrix.
 
 ## Sources
 

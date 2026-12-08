@@ -46,6 +46,22 @@ pub struct Batch {
     pub indices: Range<u32>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceBucket {
+    Opaque,
+    Water,
+    Sky,
+}
+
+/// One world BSP face's index range, for leaf PVS culling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaceDraw {
+    pub face: u32,
+    pub texture: usize,
+    pub indices: Range<u32>,
+    pub bucket: FaceBucket,
+}
+
 /// The triangles of one model as one entity shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Part {
@@ -61,6 +77,8 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     /// One per range passed to `build`.
     pub parts: Vec<Part>,
+    /// World (part 0) faces with absolute index ranges for PVS draws.
+    pub world_faces: Vec<FaceDraw>,
 }
 
 #[derive(Debug)]
@@ -95,10 +113,12 @@ impl Mesh {
             vertices: Vec::with_capacity(outlines.positions.len()),
             indices: Vec::new(),
             parts: Vec::with_capacity(parts.len()),
+            world_faces: Vec::new(),
         };
 
         let animations = TextureAnimations::new(images.iter().map(|image| image.name.as_str()));
-        for range in parts {
+        for (part_index, range) in parts.iter().enumerate() {
+            let record_faces = part_index == 0;
             let part = mesh.build_part(
                 outlines,
                 range.clone(),
@@ -106,6 +126,7 @@ impl Mesh {
                 images,
                 lightmaps,
                 &animations,
+                record_faces,
             )?;
             mesh.parts.push(part);
         }
@@ -121,10 +142,13 @@ impl Mesh {
         images: &[Image],
         lightmaps: &LightmapAtlas,
         animations: &TextureAnimations,
+        record_faces: bool,
     ) -> Result<Part, MeshError> {
         let atlas_size = [lightmaps.width as f32, lightmaps.height as f32];
         let mut by_texture: Vec<Vec<u32>> = vec![Vec::new(); images.len()];
         let mut sky_indices = Vec::new();
+        // (bsp_face, texture_or_usize::MAX for sky, start, end) in the temp bucket.
+        let mut pending: Vec<(u32, usize, usize, usize)> = Vec::new();
 
         for face in faces {
             let span = &outlines.faces[face];
@@ -143,11 +167,13 @@ impl Mesh {
                 texture_mins,
                 [image.width, image.height],
             );
-            let out = if image.is_sky() {
+            let sky = image.is_sky();
+            let out = if sky {
                 &mut sky_indices
             } else {
                 &mut by_texture[texture]
             };
+            let bucket_start = out.len();
 
             if image.is_water() {
                 // Liquids are never lightmapped.
@@ -163,6 +189,9 @@ impl Mesh {
                             texel_width: 0.0,
                         }
                     });
+                }
+                if record_faces {
+                    pending.push((span.face, texture, bucket_start, out.len()));
                 }
                 continue;
             }
@@ -183,15 +212,21 @@ impl Mesh {
                     texel_width: 1.0 / image.width as f32,
                 }
             });
+            if record_faces {
+                let tex_key = if sky { usize::MAX } else { texture };
+                pending.push((span.face, tex_key, bucket_start, out.len()));
+            }
         }
 
         let mut part = Part::default();
+        let mut texture_base = vec![0u32; images.len()];
         for (texture, texture_indices) in by_texture.into_iter().enumerate() {
             if texture_indices.is_empty() {
                 continue;
             }
 
             let start = self.indices.len() as u32;
+            texture_base[texture] = start;
             self.indices.extend(texture_indices);
             let batch = Batch {
                 texture,
@@ -208,6 +243,27 @@ impl Mesh {
         let sky_start = self.indices.len() as u32;
         self.indices.extend(sky_indices);
         part.sky = sky_start..self.indices.len() as u32;
+
+        if record_faces {
+            for (face, tex_key, start, end) in pending {
+                if start >= end {
+                    continue;
+                }
+                let (base, bucket) = if tex_key == usize::MAX {
+                    (sky_start, FaceBucket::Sky)
+                } else if images[tex_key].is_water() {
+                    (texture_base[tex_key], FaceBucket::Water)
+                } else {
+                    (texture_base[tex_key], FaceBucket::Opaque)
+                };
+                self.world_faces.push(FaceDraw {
+                    face,
+                    texture: if tex_key == usize::MAX { 0 } else { tex_key },
+                    indices: base + start as u32..base + end as u32,
+                    bucket,
+                });
+            }
+        }
 
         Ok(part)
     }

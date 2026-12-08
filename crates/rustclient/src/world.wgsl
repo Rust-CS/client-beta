@@ -1,8 +1,9 @@
 struct Frame {
     view_projection: mat4x4<f32>,
     camera: vec4<f32>,
-    // Seconds since the map started, in x.
+    // Seconds in x, dlight count in y, fog density in z.
     clock: vec4<f32>,
+    fog_color: vec4<f32>,
 }
 
 // How the current entity draws, matching EntityUniform in renderer.rs.
@@ -36,10 +37,21 @@ const WARP_REPEAT: f32 = 64.0;
 
 @group(2) @binding(0) var<uniform> entity: Entity;
 
+struct DLight {
+    origin: vec3<f32>,
+    radius: f32,
+    color: vec3<f32>,
+    _pad: f32,
+}
+
+// Matches `MAX_WORLD_DLIGHTS` / `MAX_DLIGHTS` in renderer.rs / dlights.rs.
+@group(0) @binding(3) var<storage, read> dlights: array<DLight, 64>;
+
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) light_uv: vec2<f32>,
+    @location(2) world: vec3<f32>,
 }
 
 fn turbsin(angle: f32) -> f32 {
@@ -82,24 +94,55 @@ fn vs_main(
         texture_uv.x += fract(time * direction * abs(speed) * texel_width);
     }
 
+    let world = entity.transform * vec4<f32>(local, 1.0);
     var out: VertexOut;
-    out.clip = frame.view_projection * entity.transform * vec4<f32>(local, 1.0);
+    out.clip = frame.view_projection * world;
     out.uv = texture_uv;
     out.light_uv = light_uv;
+    out.world = world.xyz;
     return out;
+}
+
+fn dlight_add(world: vec3<f32>) -> vec3<f32> {
+    // Approximate `R_AddDynamicLights`: inverse-square within the radius,
+    // scaled like lightmap luxels rather than a soft additive blob.
+    var add = vec3<f32>(0.0);
+    let count = u32(frame.clock.y);
+    for (var i = 0u; i < count; i++) {
+        let light = dlights[i];
+        let dist = distance(world, light.origin);
+        if dist < light.radius && light.radius > 0.0 {
+            let atten = 1.0 / (1.0 + dist * dist * (1.0 / (light.radius * light.radius)));
+            let edge = 1.0 - dist / light.radius;
+            add += light.color * (atten * edge);
+        }
+    }
+    return add;
+}
+
+fn apply_fog(color: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let density = frame.clock.z;
+    if density <= 0.0 {
+        return color;
+    }
+    let dist = distance(world, frame.camera.xyz);
+    let factor = clamp(exp(-density * dist * 0.001), 0.0, 1.0);
+    return mix(frame.fog_color.xyz, color, factor);
 }
 
 fn light(in: VertexOut) -> vec3<f32> {
     if entity.params.z < 0.5 {
-        return vec3<f32>(1.0);
+        return vec3<f32>(1.0) + dlight_add(in.world);
     }
-    return textureSample(lightmap_texture, lightmap_sampler, in.light_uv).rgb;
+    return textureSample(lightmap_texture, lightmap_sampler, in.light_uv).rgb
+        + dlight_add(in.world);
 }
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let color = textureSample(surface_texture, surface_sampler, in.uv);
-    return vec4<f32>(color.rgb * light(in) * entity.color.rgb, color.a * entity.color.a);
+    let lit = apply_fog(color.rgb * light(in) * entity.color.rgb, in.world);
+    return vec4<f32>(lit, color.a * entity.color.a);
 }
 
 @fragment
@@ -108,7 +151,8 @@ fn fs_masked(in: VertexOut) -> @location(0) vec4<f32> {
     if color.a <= entity.params.w {
         discard;
     }
-    return vec4<f32>(color.rgb * light(in) * entity.color.rgb, 1.0);
+    let lit = apply_fog(color.rgb * light(in) * entity.color.rgb, in.world);
+    return vec4<f32>(lit, 1.0);
 }
 
 // kRenderTransColor: the brush in one flat color, no texture or light.

@@ -65,9 +65,10 @@ pub struct ModelEntity {
     pub transition: Option<Transition>,
     /// The entity number a server gave it.
     pub number: Option<usize>,
-    /// The gun in the player's hands: mirrored into the right hand, as
-    /// `cl_righthand` does, and drawn in front of the world.
+    /// The gun in the player's hands: drawn in front of the world.
     pub view_model: bool,
+    /// Mirror the viewmodel on X (`cl_righthand` 1 → right hand).
+    pub mirror_view: bool,
     pub render: Render,
 }
 
@@ -78,9 +79,10 @@ pub struct StudioDraw {
     pub body: i32,
     pub bones: Vec<Matrix3x4>,
     pub light: ModelLight,
-    /// Drawn mirrored and in front of everything, see
-    /// `ModelEntity::view_model`.
+    /// Drawn in front of everything, see `ModelEntity::view_model`.
     pub view_model: bool,
+    /// Use the mirrored pipeline / bone flip (`cl_righthand`).
+    pub mirror_view: bool,
     pub mode: RenderMode,
     /// Opacity 0..=1 from `CL_FxBlend`.
     pub blend: f32,
@@ -153,6 +155,7 @@ impl StudioScene {
         eye: Vec3,
         forward: Vec3,
         lights: &[ActiveLight],
+        mut in_pvs: impl FnMut(Vec3) -> bool,
     ) -> (Vec<StudioDraw>, Vec<Attachments>) {
         let entity_count = self.entities.len();
         let total = entity_count + self.transient.len();
@@ -169,7 +172,8 @@ impl StudioScene {
                 entity
                     .render
                     .blend(number, entity.origin, seconds, eye, forward, random);
-            let skip = entity.render.mode != RenderMode::Normal && blend_byte <= 0;
+            let culled = !entity.view_model && !in_pvs(entity.origin);
+            let skip = culled || (entity.render.mode != RenderMode::Normal && blend_byte <= 0);
             let blend = if entity.render.mode == RenderMode::Normal {
                 1.0
             } else {
@@ -197,10 +201,10 @@ impl StudioScene {
             };
             let model = &self.models[entity.model];
             let mut root = entity_matrix(entity.origin.to_array(), entity.angles.to_array());
-            if entity.view_model {
+            if entity.view_model && entity.mirror_view {
                 // Counter-Strike's view models are built for the left
                 // hand; mirroring the model's sideways axis moves them
-                // into the right.
+                // into the right (`cl_righthand 1`).
                 for row in &mut root {
                     row[1] = -row[1];
                 }
@@ -254,6 +258,7 @@ impl StudioScene {
                     bones: carried_bones,
                     light,
                     view_model: entity.view_model,
+                    mirror_view: entity.mirror_view,
                     mode,
                     blend,
                     tint,
@@ -266,6 +271,7 @@ impl StudioScene {
                 bones,
                 light,
                 view_model: entity.view_model,
+                mirror_view: entity.mirror_view,
                 mode,
                 blend,
                 tint,
@@ -283,7 +289,9 @@ impl StudioScene {
     /// Prints every placed model with its pose at the map's start and the
     /// light it gets.
     pub fn dump(&mut self, world: &WorldLight, styles: &[u32; STYLE_COUNT]) {
-        let draws = self.draws(0.0, world, styles, Vec3::ZERO, Vec3::X, &[]).0;
+        let draws = self
+            .draws(0.0, world, styles, Vec3::ZERO, Vec3::X, &[], |_| true)
+            .0;
         for (draw, entity) in draws.iter().zip(&self.entities) {
             let model = &self.models[draw.model];
             let sequence = model
@@ -464,6 +472,7 @@ fn spawn_one(
         transition: None,
         number: None,
         view_model: false,
+        mirror_view: false,
         render: Render::from_entity(entity),
     })
 }

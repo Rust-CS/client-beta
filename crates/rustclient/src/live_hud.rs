@@ -8,7 +8,9 @@ use protocol::temp_entity::TextMessage;
 
 use crate::demo_player::info_value;
 use crate::game_files::GameFiles;
-use crate::hud::{HUD_COLOR, HudRect, number, text};
+use crate::hud::{HUD_COLOR, HUD_COLOR_FULL, HudRect, number, text};
+use crate::hud_sprites::HudSprites;
+use crate::overview::Overview;
 
 const HIDE_WEAPONS: u8 = 1 << 0;
 const HIDE_ALL: u8 = 1 << 2;
@@ -22,6 +24,20 @@ const ITEM_DEFUSER: u8 = 1 << 1;
 
 struct Notice {
     text: String,
+    expires: Instant,
+}
+
+/// Classic top-right death notice with `d_*` weapon sprites.
+struct DeathNotice {
+    killer: String,
+    victim: String,
+    /// Sprite name without path, e.g. `d_ak47` / `d_skull`.
+    weapon: String,
+    headshot: bool,
+    /// Teamkill tint (green) vs normal orange weapon.
+    teamkill: bool,
+    killer_color: [f32; 4],
+    victim_color: [f32; 4],
     expires: Instant,
 }
 
@@ -50,6 +66,8 @@ pub struct PlayerStatus {
     pub playable: bool,
     pub spectator_mode: i32,
     pub spectator_target: String,
+    /// 1-based entity / score slot of the watched player (`iuser2`).
+    pub spectator_target_id: u8,
     pub fov: f32,
     /// When health last changed — flash the number briefly.
     pub health_flash_until: Option<Instant>,
@@ -62,6 +80,7 @@ impl Default for PlayerStatus {
             playable: false,
             spectator_mode: 0,
             spectator_target: String::new(),
+            spectator_target_id: 0,
             fov: 90.0,
             health_flash_until: None,
         }
@@ -75,6 +94,8 @@ struct ScreenFade {
     color: [f32; 4],
     fade_out: bool,
     stay: bool,
+    /// `FFADE_MODULATE` (bit 1): multiply-ish darken instead of alpha blend.
+    modulate: bool,
 }
 
 struct DamageMark {
@@ -117,6 +138,9 @@ pub struct LiveHud {
     pub scoreboard: bool,
     money: i32,
     money_blink_until: Option<Instant>,
+    /// Last money delta for the +/- popup (`CHudMoney::m_iDelta`).
+    money_delta: i32,
+    money_delta_until: Option<Instant>,
     armor: i16,
     /// 0 = kevlar, 1 = vest+helm.
     armor_type: u8,
@@ -126,18 +150,26 @@ pub struct LiveHud {
     ammo_type: Option<u8>,
     weapon_id: u8,
     weapon_name: String,
+    /// Bare weapon stem for ammo icon lookup (`ak47` → `ammo_ak47`).
+    weapon_key: String,
     round_deadline: Option<Instant>,
     show_timer: bool,
     menu: Option<ServerMenu>,
     menu_chunks: String,
-    status: PlayerStatus,
+    pub status: PlayerStatus,
     buy_zone: bool,
     icons: BTreeMap<String, [u8; 3]>,
     team_score: (i16, i16),
     fade: Option<ScreenFade>,
     damage: Vec<DamageMark>,
     pending_damage: Option<[f32; 3]>,
+    /// Brief full-frame red flash after a Damage usermsg.
+    damage_pulse_until: Option<Instant>,
     radar: Vec<RadarBlip>,
+    /// `hud_radar` cvar — Options → Multiplayer.
+    pub radar_enabled: bool,
+    /// `cl_radartype` 1 → solid/opaque radar sprite.
+    pub radar_solid: bool,
     /// Plant/defuse progress: (deadline, total duration).
     bar: Option<(Instant, Duration)>,
     /// Bot / objective caption progress (0–100) from `BotProgress`.
@@ -145,6 +177,8 @@ pub struct LiveHud {
     nightvision: bool,
     flash_battery: u8,
     spec_health: i32,
+    /// Strip map title for SpectatorGUI (`Map: de_inferno`).
+    map_label: String,
     item_status: u8,
     location: String,
     locations: BTreeMap<u8, String>,
@@ -177,6 +211,36 @@ pub struct LiveHud {
     corpses: Vec<ClientCorpse>,
     /// Optional fog tint from the `Fog` usermsg (rgb + density).
     fog: Option<([f32; 3], f32)>,
+    /// Classic `sprites/hud.txt` chrome (digits, cross, dollar, …).
+    sprites: Option<HudSprites>,
+    /// Top-right kill feed with weapon sprites (`CHudDeathNotice`).
+    death_notices: VecDeque<DeathNotice>,
+    /// `net_graph` samples: inbound bytes + latency ms.
+    pub net_graph: Vec<(u16, u16)>,
+    /// 0 off, 1 compact+text, 2 text+bars, 3 text+loss/choke.
+    pub net_graph_mode: u8,
+    pub net_latency_ms: u16,
+    pub net_fps: f32,
+    pub net_in_bytes: u16,
+    pub net_out_bytes: u16,
+    pub net_in_kbs: f32,
+    pub net_out_kbs: f32,
+    pub net_updaterate: f32,
+    pub net_loss: f32,
+    pub net_choke: f32,
+    /// Client-side spectator options panel (duck / `spec_menu`).
+    pub spec_menu_open: bool,
+    /// Picture-in-picture overview inset (`spec_mode` PIP / Options).
+    pub spec_pip: bool,
+    /// Loaded `overviews/<map>` layer for map / inset modes.
+    overview: Option<Overview>,
+    /// Bumps when the overview BMP is replaced (GPU upload gate).
+    overview_gen: u64,
+    /// World positions for overview blips: (x, y, kind, is_target).
+    /// kind: 0 = T, 1 = CT, 2 = bomb, 3 = hostage.
+    overview_blips: Vec<(f32, f32, u8, bool)>,
+    /// Watched player facing cone: world (x, y, yaw_degrees).
+    overview_focus: Option<(f32, f32, f32)>,
 }
 
 /// A body left behind after a player dies (ClCorpse usermsg).
@@ -244,6 +308,8 @@ impl LiveHud {
             scoreboard: false,
             money: 0,
             money_blink_until: None,
+            money_delta: 0,
+            money_delta_until: None,
             armor: 0,
             armor_type: 0,
             hide: 0,
@@ -252,6 +318,7 @@ impl LiveHud {
             ammo_type: None,
             weapon_id: 0,
             weapon_name: String::new(),
+            weapon_key: String::new(),
             round_deadline: None,
             show_timer: true,
             menu: None,
@@ -263,12 +330,16 @@ impl LiveHud {
             fade: None,
             damage: Vec::new(),
             pending_damage: None,
+            damage_pulse_until: None,
             radar: Vec::new(),
+            radar_enabled: true,
+            radar_solid: false,
             bar: None,
             bot_progress: None,
             nightvision: false,
             flash_battery: 99,
             spec_health: 0,
+            map_label: String::new(),
             item_status: 0,
             location: String::new(),
             locations: BTreeMap::new(),
@@ -292,7 +363,34 @@ impl LiveHud {
             talking: BTreeMap::new(),
             corpses: Vec::new(),
             fog: None,
+            sprites: HudSprites::load(files),
+            death_notices: VecDeque::new(),
+            net_graph: Vec::new(),
+            net_graph_mode: 0,
+            net_fps: 0.0,
+            net_in_bytes: 0,
+            net_out_bytes: 0,
+            net_in_kbs: 0.0,
+            net_out_kbs: 0.0,
+            net_updaterate: 0.0,
+            net_loss: 0.0,
+            net_choke: 0.0,
+            net_latency_ms: 0,
+            spec_menu_open: false,
+            // CS inset overview is on by default while observing.
+            spec_pip: true,
+            overview: None,
+            overview_gen: 0,
+            overview_blips: Vec::new(),
+            overview_focus: None,
         }
+    }
+
+    /// Packed HUD sprite atlas for the wgpu HUD pass, when `hud.txt` loaded.
+    pub fn sprite_atlas(&self) -> Option<(&[u8], [u32; 2])> {
+        self.sprites
+            .as_ref()
+            .map(|sprites| (sprites.atlas.as_slice(), sprites.atlas_size))
     }
 
     pub fn prune_corpses(&mut self) {
@@ -305,15 +403,15 @@ impl LiveHud {
         self.corpses.iter().filter(move |c| c.expires > now)
     }
 
-    /// Decaying GoldSrc view shake: (origin offset xyz, pitch/yaw add).
-    pub fn shake_offset(&self) -> ([f32; 3], [f32; 2]) {
+    /// Decaying GoldSrc view shake: (origin offset xyz, pitch/yaw/roll add).
+    pub fn shake_offset(&self) -> ([f32; 3], [f32; 3]) {
         let Some(shake) = &self.shake else {
-            return ([0.0; 3], [0.0; 2]);
+            return ([0.0; 3], [0.0; 3]);
         };
         let elapsed = shake.started.elapsed().as_secs_f32();
         let total = shake.duration.as_secs_f32().max(0.001);
         if elapsed >= total || shake.amplitude <= 0.0 {
-            return ([0.0; 3], [0.0; 2]);
+            return ([0.0; 3], [0.0; 3]);
         }
         let falloff = 1.0 - elapsed / total;
         let amp = shake.amplitude * falloff;
@@ -323,11 +421,21 @@ impl LiveHud {
         let z = (phase * 0.7).sin() * amp * 0.35;
         let pitch = (phase * 1.1).sin() * amp * 0.15;
         let yaw = (phase * 0.9).cos() * amp * 0.12;
-        ([x, y, z], [pitch, yaw])
+        let roll = (phase * 1.7).sin() * amp * 0.08;
+        ([x, y, z], [pitch, yaw, roll])
     }
 
     pub fn toggle_nightvision(&mut self) {
         self.nightvision = !self.nightvision;
+    }
+
+    pub fn nightvision(&self) -> bool {
+        self.nightvision
+    }
+
+    /// `ReceiveW` precipitation: 0 clear, 1 rain, 2 snow.
+    pub fn weather(&self) -> u8 {
+        self.weather
     }
 
     fn title<'a>(&'a self, text: &'a str) -> &'a str {
@@ -375,8 +483,7 @@ impl LiveHud {
 
     pub fn set_status(&mut self, status: PlayerStatus) {
         if status.health != self.status.health {
-            self.status.health_flash_until =
-                Some(Instant::now() + Duration::from_millis(800));
+            self.status.health_flash_until = Some(Instant::now() + Duration::from_millis(800));
         }
         let flash = self.status.health_flash_until;
         self.status = status;
@@ -385,6 +492,53 @@ impl LiveHud {
 
     pub fn set_radar(&mut self, blips: Vec<RadarBlip>) {
         self.radar = blips;
+    }
+
+    /// `maps/de_inferno.bsp` → `Map: de_inferno` for the spectator top bar.
+    pub fn set_map_label(&mut self, path: &str) {
+        let stem = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .trim_end_matches(".bsp")
+            .trim_end_matches(".BSP");
+        if stem.is_empty() {
+            return;
+        }
+        self.map_label = format!("Map: {stem}");
+    }
+
+    /// Load / refresh overview assets for `map_path` (once per map).
+    pub fn load_overview(&mut self, files: &GameFiles, map_path: &str) {
+        let label = {
+            let stem = map_path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(map_path)
+                .trim_end_matches(".bsp")
+                .trim_end_matches(".BSP");
+            format!("Map: {stem}")
+        };
+        if self.map_label == label && self.overview.is_some() {
+            return;
+        }
+        self.map_label = label;
+        self.overview = Overview::load(files, map_path);
+        self.overview_gen = self.overview_gen.wrapping_add(1);
+    }
+
+    pub fn overview_atlas(&self) -> Option<(&[u8], [u32; 2], u64)> {
+        self.overview
+            .as_ref()
+            .map(|ov| (ov.rgba.as_slice(), ov.size, self.overview_gen))
+    }
+
+    pub fn set_overview_blips(&mut self, blips: Vec<(f32, f32, u8, bool)>) {
+        self.overview_blips = blips;
+    }
+
+    pub fn set_overview_focus(&mut self, focus: Option<(f32, f32, f32)>) {
+        self.overview_focus = focus;
     }
 
     /// Convert any pending world-space damage hits into view-relative marks.
@@ -431,10 +585,9 @@ impl LiveHud {
     }
 
     pub fn menu(&self) -> Option<&ServerMenu> {
-        self.menu.as_ref().filter(|menu| {
-            menu.expires
-                .is_none_or(|expires| expires > Instant::now())
-        })
+        self.menu
+            .as_ref()
+            .filter(|menu| menu.expires.is_none_or(|expires| expires > Instant::now()))
     }
 
     pub fn clear_menu(&mut self) {
@@ -449,6 +602,16 @@ impl LiveHud {
         };
         let bit = if digit == 0 { 1 << 9 } else { 1 << (digit - 1) };
         menu.slots & bit != 0
+    }
+
+    /// True while the `Flashlight` usermsg reports the beam is on.
+    /// Depth fog for the world pass (`Fog` usermsg), when active.
+    pub fn world_fog(&self) -> Option<([f32; 3], f32)> {
+        self.fog
+    }
+
+    pub fn flashlight_on(&self) -> bool {
+        self.flashlight_on
     }
 
     pub fn hide_crosshair(&self) -> bool {
@@ -469,10 +632,7 @@ impl LiveHud {
 
     /// World-space bomb / hostage markers for the classic radar.
     pub fn objective_origins(&self) -> (Option<[f32; 3]>, Vec<[f32; 3]>) {
-        (
-            self.bomb_origin,
-            self.hostages.values().copied().collect(),
-        )
+        (self.bomb_origin, self.hostages.values().copied().collect())
     }
 
     pub fn take_motd(&mut self) -> Option<(String, String)> {
@@ -485,12 +645,10 @@ impl LiveHud {
                 if let [a, b, c, d, rest @ ..] = data {
                     let next = i32::from_le_bytes([*a, *b, *c, *d]);
                     let track = rest.first().copied().unwrap_or(0) != 0;
-                    if track {
-                        let delta = next - self.money;
-                        if delta != 0 {
-                            let sign = if delta > 0 { "+" } else { "" };
-                            self.print(&format!("{sign}${delta}"), false);
-                        }
+                    let delta = next - self.money;
+                    if track && delta != 0 {
+                        self.money_delta = delta;
+                        self.money_delta_until = Some(Instant::now() + Duration::from_millis(5000));
                     }
                     self.money = next;
                 }
@@ -498,6 +656,7 @@ impl LiveHud {
             "InitHUD" => {
                 self.hide = 0;
                 self.feed.clear();
+                self.death_notices.clear();
                 self.center = None;
                 self.channels.clear();
                 self.icons.clear();
@@ -568,7 +727,15 @@ impl LiveHud {
             }
             "SpecHealth2" => {
                 // health byte + target player index
-                if let [health, ..] = data {
+                if let [health, target, ..] = data {
+                    self.spec_health = i32::from(*health);
+                    if *target > 0 {
+                        self.status.spectator_target_id = *target;
+                        if let Some(name) = player_name(client, *target) {
+                            self.status.spectator_target = name.to_owned();
+                        }
+                    }
+                } else if let [health, ..] = data {
                     self.spec_health = i32::from(*health);
                 }
             }
@@ -645,8 +812,7 @@ impl LiveHud {
                         "longjump" => "items/cliprelease1.wav",
                         _ => "items/gunpickup2.wav",
                     };
-                    self.pending_sounds
-                        .push_back((sound.into(), 100, 1.0));
+                    self.pending_sounds.push_back((sound.into(), 100, 1.0));
                 }
             }
             "BotProgress" => self.bot_progress_msg(data),
@@ -891,6 +1057,7 @@ impl LiveHud {
                 self.ammo_type = Some(ammo_type);
             }
             let bare = name.strip_prefix("weapon_").unwrap_or(name);
+            self.weapon_key = bare.to_ascii_lowercase();
             let labeled = bare.to_ascii_uppercase();
             let title = self
                 .titles
@@ -977,9 +1144,7 @@ impl LiveHud {
             .push_back((path, i32::from(pitch.max(1)), 1.0));
         if sender != 0 {
             let name = player_name(client, sender).unwrap_or("Player");
-            let key = sentence
-                .trim_start_matches("%!")
-                .trim_start_matches('!');
+            let key = sentence.trim_start_matches("%!").trim_start_matches('!');
             let label = self
                 .titles
                 .get(key)
@@ -1002,9 +1167,8 @@ impl LiveHud {
             return;
         }
         let read_long = |at: usize| i32::from_le_bytes(rest[at..at + 4].try_into().unwrap());
-        let read_coord = |at: usize| {
-            i16::from_le_bytes(rest[at..at + 2].try_into().unwrap()) as f32 / 8.0
-        };
+        let read_coord =
+            |at: usize| i16::from_le_bytes(rest[at..at + 2].try_into().unwrap()) as f32 / 8.0;
         let origin = [
             read_long(0) as f32 / 128.0,
             read_long(4) as f32 / 128.0,
@@ -1064,9 +1228,7 @@ impl LiveHud {
         self.bomb_planted = flag != 0;
         self.bomb_origin = Some(origin);
         if self.bomb_planted {
-            self.icons
-                .entry("c4".into())
-                .or_insert([255, 80, 40]);
+            self.icons.entry("c4".into()).or_insert([255, 80, 40]);
         }
     }
 
@@ -1105,7 +1267,10 @@ impl LiveHud {
             };
         }
         // Fallback: %!MRAD_COVERME -> radio/coverme.wav
-        let short = key.strip_prefix("MRAD_").unwrap_or(&key).to_ascii_lowercase();
+        let short = key
+            .strip_prefix("MRAD_")
+            .unwrap_or(&key)
+            .to_ascii_lowercase();
         format!("radio/{short}.wav")
     }
 
@@ -1172,6 +1337,7 @@ impl LiveHud {
             return;
         };
         self.pending_damage = Some(origin);
+        self.damage_pulse_until = Some(Instant::now() + Duration::from_millis(120));
     }
 
     fn screen_shake(&mut self, data: &[u8]) {
@@ -1215,6 +1381,7 @@ impl LiveHud {
             ],
             fade_out: flags & 1 != 0,
             stay: flags & 4 != 0,
+            modulate: flags & 2 != 0,
         });
     }
 
@@ -1264,7 +1431,8 @@ impl LiveHud {
                 .split(|&byte| byte == 0)
                 .next()
                 .unwrap_or_default(),
-        );
+        )
+        .into_owned();
         if victim > 0 {
             let score = self.scores.entry(victim).or_default();
             score.attrib |= SCORE_DEAD;
@@ -1274,37 +1442,50 @@ impl LiveHud {
             let score = self.scores.entry(killer).or_default();
             score.attrib &= !SCORE_DEAD;
         }
-        let killer_name = player_name(client, killer).unwrap_or("World");
-        let victim_name = player_name(client, victim).unwrap_or("Player");
-        let weapon_label = match weapon.as_ref() {
-            "knife" => "knife",
-            "hegrenade" => "HE",
-            "flashbang" => "flash",
-            "smokegrenade" => "smoke",
-            "c4" => "C4",
-            "" => "world",
-            other => other,
-        };
-        let hs = if headshot { " ★" } else { "" };
-        let line = if killer == 0 || killer == victim {
-            if weapon_label == "world" || weapon.is_empty() {
-                format!("{victim_name} died")
+        let killer_name = player_name(client, killer).unwrap_or("World").to_owned();
+        let victim_name = player_name(client, victim).unwrap_or("Player").to_owned();
+        // CS maps the DeathMsg weapon string to `d_*` sprites.
+        let sprite = death_weapon_sprite(&weapon);
+        let teamkill = killer > 0
+            && victim > 0
+            && killer != victim
+            && self.team_of(killer) == self.team_of(victim)
+            && self.team_of(killer).is_some();
+        self.death_notices.push_back(DeathNotice {
+            killer: if killer == 0 || killer == victim {
+                String::new()
             } else {
-                format!("{victim_name} [{weapon_label}]")
-            }
-        } else {
-            format!("{killer_name} [{weapon_label}]{hs} {victim_name}")
-        };
-        self.print(&line, false);
+                killer_name
+            },
+            victim: victim_name,
+            weapon: sprite,
+            headshot,
+            teamkill,
+            killer_color: team_hud_color(self.team_of(killer)),
+            victim_color: team_hud_color(self.team_of(victim)),
+            expires: Instant::now() + Duration::from_secs(6),
+        });
+        // Stock MAX_DEATHNOTICES = 4.
+        while self.death_notices.len() > 4 {
+            self.death_notices.pop_front();
+        }
     }
 
-    /// Name, team, frags and deaths for the Current Players dialog.
-    pub fn roster(&self, client: &Client) -> Vec<(String, String, i16, i16)> {
+    /// Mark a 1-based score slot as currently talking (scoreboard / player list).
+    pub fn mark_talking(&mut self, score_id: u8) {
+        self.talking
+            .insert(score_id, Instant::now() + Duration::from_secs(1));
+    }
+
+    /// Score slot, name, team, frags and deaths for the Current Players dialog.
+    /// Slot is 1-based (`ScoreInfo` / entity index).
+    pub fn roster(&self, client: &Client) -> Vec<(u8, String, String, i16, i16)> {
         let mut rows: Vec<_> = self
             .scores
             .iter()
             .filter_map(|(&id, score)| {
                 Some((
+                    id,
                     player_name(client, id)?.to_owned(),
                     score.team.clone(),
                     score.frags,
@@ -1313,20 +1494,22 @@ impl LiveHud {
             })
             .collect();
         rows.sort_by(|a, b| {
-            (&a.1, std::cmp::Reverse(a.2), &a.0).cmp(&(&b.1, std::cmp::Reverse(b.2), &b.0))
+            (&a.2, std::cmp::Reverse(a.3), &a.1).cmp(&(&b.2, std::cmp::Reverse(b.3), &b.1))
         });
         rows
     }
 
     pub fn draw(&self, size: [f32; 2], client: &Client, rects: &mut Vec<HudRect>) {
         let now = Instant::now();
-        let scale = (size[1] / 420.0).round().max(1.0);
+        // Continuous YRES factor (GoldSrc: y * ScreenHeight/480); do not round the factor.
+        let scale = (size[1] / 480.0).max(1.0);
         let margin = 12.0 * scale;
         let line = 12.0 * scale;
         let columns = ((size[0] - 2.0 * margin) / (6.0 * scale)).max(1.0) as usize;
 
         if self.hide & HIDE_ALL == 0 {
             self.draw_game_hud(size, scale, rects);
+            self.draw_death_notices(size, scale, rects);
         }
         self.draw_scope(size, rects);
         self.draw_status_id(size, scale, client, rects);
@@ -1335,14 +1518,19 @@ impl LiveHud {
                 min: [0.0, 0.0],
                 max: size,
                 color: [0.15, 0.85, 0.2, 0.22],
+                uv: None,
+                overview: false,
             });
+            self.draw_nvg_battery(size, scale, rects);
         }
-        if let Some((rgb, density)) = self.fog {
+        if let Some((rgb, density)) = self.world_fog() {
             let alpha = (0.08 + density * 0.35).clamp(0.05, 0.45);
             rects.push(HudRect {
                 min: [0.0, 0.0],
                 max: size,
                 color: [rgb[0], rgb[1], rgb[2], alpha],
+                uv: None,
+                overview: false,
             });
         }
         self.draw_fade(size, rects);
@@ -1351,6 +1539,7 @@ impl LiveHud {
         if self.status.playable && self.hide & HIDE_ALL == 0 {
             self.draw_radar(size, scale, rects);
         }
+        self.draw_net_graph(size, scale, rects);
         if let Some(menu) = self.menu() {
             self.draw_menu(size, scale, menu, rects);
         }
@@ -1399,306 +1588,528 @@ impl LiveHud {
         if let Some(msg) = self.center.as_ref().filter(|msg| msg.expires > now) {
             label(&msg.text, None, size[1] * 0.34, HUD_COLOR);
         }
+        // Keep server/channel captions clear of the radar disc.
+        let radar_clear_y = if self.radar_enabled && self.status.playable {
+            let hud_scale = (size[1] / 480.0).max(1.0);
+            4.0 * hud_scale + 128.0 * hud_scale + 6.0 * scale
+        } else {
+            0.0
+        };
         for (message, notice) in self.channels.values().filter(|(_, msg)| msg.expires > now) {
             let [x, y] = message.position;
             let x = (x >= 0.0).then_some(x * size[0]);
             let y = if y < 0.0 { 0.5 } else { y };
+            let mut py = y * size[1];
+            if x.is_some_and(|px| px < size[0] * 0.35) && py < radar_clear_y {
+                py = radar_clear_y;
+            }
             let [r, g, b, _] = message.color.map(|n| f32::from(n) / 255.0);
-            label(&notice.text, x, y * size[1], [r, g, b, 1.0]);
+            label(&notice.text, x, py, [r, g, b, 1.0]);
         }
+        drop(label);
         if !self.status.playable {
             if self.status.spectator_mode != 0 {
-                let mode = spectator_mode_name(self.status.spectator_mode);
-                let target = if self.status.spectator_target.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", self.status.spectator_target)
-                };
-                let health = if self.spec_health > 0 {
-                    format!("  HP {}", self.spec_health)
-                } else {
-                    String::new()
-                };
-                label(
-                    &format!("SPECTATING{target}{health}  [{mode}]"),
-                    None,
-                    size[1] * 0.88,
-                    [1.0, 0.85, 0.35, 1.0],
-                );
-                label(
-                    "JUMP cycle cam  ·  FIRE next  ·  ALTFIRE prev",
-                    None,
-                    size[1] * 0.92,
-                    [0.75, 0.75, 0.75, 0.9],
-                );
+                self.draw_spectator_gui(size, scale, client, rects);
             } else if self.status.health <= 0 {
-                label(
+                // Pre-observer deathcam: thin bars + prompt.
+                let bar = (size[1] * (66.0 / 480.0)).round().max(40.0);
+                rects.push(HudRect::solid(
+                    [0.0, 0.0],
+                    [size[0], bar * 0.55],
+                    [0.0, 0.0, 0.0, 0.6],
+                ));
+                rects.push(HudRect::solid(
+                    [0.0, size[1] - bar * 0.55],
+                    [size[0], size[1]],
+                    [0.0, 0.0, 0.0, 0.6],
+                ));
+                text(
+                    rects,
                     "You are dead",
-                    None,
-                    size[1] * 0.88,
+                    [size[0] * 0.5 - 48.0 * scale, size[1] - bar * 0.35],
+                    scale * 1.1,
                     [1.0, 0.35, 0.3, 1.0],
                 );
-                label(
+                text(
+                    rects,
                     "FIRE to respawn when ready",
-                    None,
-                    size[1] * 0.92,
+                    [size[0] * 0.5 - 90.0 * scale, size[1] - bar * 0.18],
+                    scale,
                     [0.85, 0.85, 0.85, 0.9],
                 );
             }
         }
-        drop(label);
         if self.scoreboard {
             self.draw_scores(size, client, rects);
         }
     }
 
     fn draw_game_hud(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>) {
-        let height = (size[1] / 18.0).round().max(18.0);
-        let bottom = size[1] - height * 1.55;
-        let left = height * 0.45;
+        // CS 1.6 layout (640×480 design space via YRES = height/480):
+        //   bottom row: HP (left) · AP (ScreenWidth/5) · timer (center) · ammo (right)
+        //   money row:  $ + digits at bottom-right, one font-height above ammo
+        //   top-left:   radar; top-right: flashlight
+        let hud_scale = (size[1] / 480.0).max(1.0);
+        let font_h = self
+            .sprites
+            .as_ref()
+            .and_then(|s| s.size_of("number_0"))
+            .map(|[_, h]| (h * hud_scale).round())
+            .unwrap_or((25.0 * hud_scale).round());
+        let digit_w = self
+            .sprites
+            .as_ref()
+            .and_then(|s| s.size_of("number_0"))
+            .map(|[w, _]| (w * hud_scale).round())
+            .unwrap_or((20.0 * hud_scale).round());
+        // y = ScreenHeight - FontHeight - FontHeight/2
+        let bottom = (size[1] - font_h - font_h * 0.5).round();
+        let money_y = (size[1] - 3.0 * font_h).round();
 
+        // ── Health (bottom-left) ──────────────────────────────────────────
         if self.status.playable && self.hide & HIDE_HEALTH == 0 {
-            text(
-                rects,
-                "HP",
-                [left, bottom - 14.0 * scale],
-                scale,
-                HUD_COLOR,
-            );
             let mut hp_color = health_color(self.status.health);
             if self
                 .status
                 .health_flash_until
                 .is_some_and(|until| until > Instant::now())
             {
-                // Brief bright flash after taking damage / healing.
                 hp_color = [1.0, 0.35, 0.25, 1.0];
             }
-            rects.extend(number(
-                self.status.health.max(0) as u32,
-                left + height * 3.2,
-                bottom,
-                height,
-                hp_color,
-            ));
-            let ap_label = if self.armor_type != 0 { "HELM" } else { "AP" };
-            text(
-                rects,
-                ap_label,
-                [left + height * 4.0, bottom - 14.0 * scale],
-                scale,
-                HUD_COLOR,
-            );
-            rects.extend(number(
-                self.armor.max(0) as u32,
-                left + height * 7.2,
-                bottom,
-                height,
-                HUD_COLOR,
-            ));
+            if let Some(sprites) = &self.sprites {
+                let cross_w = sprites
+                    .size_of("cross")
+                    .map(|[w, _]| w * hud_scale)
+                    .unwrap_or(24.0 * hud_scale);
+                let x0 = (cross_w * 0.5).round();
+                // Cross uses the same pain tint as the digits (GetPainColor).
+                if let Some(cross) = sprites.blit("cross", [x0, bottom], hud_scale, hp_color) {
+                    rects.push(cross);
+                }
+                // x = CrossWidth + HealthWidth/2, then DHN_3DIGITS|DHN_DRAWZERO
+                let num_x = (cross_w + digit_w * 0.5).round();
+                let (digits, _) = sprites.number_field(
+                    self.status.health.max(0) as u32,
+                    num_x,
+                    bottom,
+                    hud_scale,
+                    hp_color,
+                    3,
+                    true,
+                );
+                rects.extend(digits);
+            } else {
+                text(rects, "HP", [8.0 * scale, bottom], scale, HUD_COLOR);
+                rects.extend(number(
+                    self.status.health.max(0) as u32,
+                    8.0 * scale + font_h * 3.2,
+                    bottom,
+                    font_h,
+                    hp_color,
+                ));
+            }
         }
 
+        // ── Armor (ScreenWidth/5) with empty overlay ─────────────────────
+        if self.status.playable && self.hide & HIDE_HEALTH == 0 {
+            if let Some(sprites) = &self.sprites {
+                let (full, empty) = if self.armor_type != 0 {
+                    ("suithelmet_full", "suithelmet_empty")
+                } else {
+                    ("suit_full", "suit_empty")
+                };
+                let x = (size[0] / 5.0).round();
+                if let Some(icon) = sprites.blit(full, [x, bottom], hud_scale, HUD_COLOR) {
+                    rects.push(icon);
+                }
+                let missing = (100.0 - f32::from(self.armor.max(0)).min(100.0)) / 100.0;
+                if missing > 0.0
+                    && let Some(drain) =
+                        sprites.blit_top_drain(empty, [x, bottom], hud_scale, missing, HUD_COLOR)
+                {
+                    rects.push(drain);
+                }
+                let suit_w = sprites
+                    .size_of(full)
+                    .map(|[w, _]| w * hud_scale)
+                    .unwrap_or(24.0 * hud_scale);
+                let (digits, _) = sprites.number_field(
+                    self.armor.max(0) as u32,
+                    x + suit_w,
+                    bottom,
+                    hud_scale,
+                    HUD_COLOR,
+                    3,
+                    true,
+                );
+                rects.extend(digits);
+            } else {
+                let ap_label = if self.armor_type != 0 { "HELM" } else { "AP" };
+                text(rects, ap_label, [size[0] / 5.0, bottom], scale, HUD_COLOR);
+                rects.extend(number(
+                    self.armor.max(0) as u32,
+                    size[0] / 5.0 + font_h * 3.2,
+                    bottom,
+                    font_h,
+                    HUD_COLOR,
+                ));
+            }
+        }
+
+        // ── Round timer + scenario (bottom center) ───────────────────────
+        let mut timer_right = size[0] * 0.5;
+        if self.hide & HIDE_TIMER == 0
+            && self.show_timer
+            && !self.bomb_planted
+            && let Some(deadline) = self.round_deadline
+        {
+            let left_secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+            let mins = left_secs / 60;
+            let secs = left_secs % 60;
+            // Panic blink under 20s (cs16-client timer.cpp).
+            let critical = left_secs <= 20
+                && Instant::now().elapsed().as_millis() / ((secs.max(1) as u128) * 25 + 100) % 2
+                    == 0;
+            let color = if critical {
+                [1.0, 0.2, 0.15, 1.0]
+            } else {
+                HUD_COLOR
+            };
+            if let Some(sprites) = &self.sprites {
+                let watch_w = sprites
+                    .size_of("stopwatch")
+                    .map(|[w, _]| (w * hud_scale).round())
+                    .unwrap_or((24.0 * hud_scale).round());
+                let colon_w = (digit_w * 0.5).round();
+                // Always reserve 2+2 digits so the block doesn't jump.
+                let total = watch_w + 2.0 * digit_w + colon_w + 2.0 * digit_w;
+                let mut x = ((size[0] - total) * 0.5).round();
+                if let Some(watch) = sprites.blit("stopwatch", [x, bottom], hud_scale, color) {
+                    x = watch.max[0];
+                    rects.push(watch);
+                }
+                // Minutes: skip leading zero visually but keep slot (DrawHudNumber2).
+                if mins < 10 {
+                    x += digit_w;
+                    let (r, after) =
+                        sprites.number_ltr(mins as u32, x, bottom, hud_scale, color, 1);
+                    rects.extend(r);
+                    x = after;
+                } else {
+                    let (r, after) =
+                        sprites.number_ltr(mins as u32, x, bottom, hud_scale, color, 2);
+                    rects.extend(r);
+                    x = after;
+                }
+                // Colon = two FillRGBA 2×2 dots (stock client, not scaled).
+                let dot = 2.0_f32;
+                let cx = x + (colon_w * 0.5 - dot * 0.5).round();
+                rects.push(HudRect::solid(
+                    [cx, bottom + font_h * 0.25],
+                    [cx + dot, bottom + font_h * 0.25 + dot],
+                    [color[0], color[1], color[2], 100.0 / 255.0],
+                ));
+                rects.push(HudRect::solid(
+                    [cx, bottom + font_h - font_h * 0.25 - dot],
+                    [cx + dot, bottom + font_h - font_h * 0.25],
+                    [color[0], color[1], color[2], 100.0 / 255.0],
+                ));
+                x += colon_w;
+                let (r, after) = sprites.number_ltr(secs as u32, x, bottom, hud_scale, color, 2);
+                rects.extend(r);
+                timer_right = after;
+            } else {
+                let timer = format!("{mins}:{secs:02}");
+                let width = timer.chars().count() as f32 * 6.5 * scale;
+                text(
+                    rects,
+                    &timer,
+                    [(size[0] - width) * 0.5, bottom],
+                    scale * 1.2,
+                    color,
+                );
+                timer_right = (size[0] + width) * 0.5;
+            }
+        }
+
+        // Scenario icon sits to the right of the timer (CHudScenario).
+        if let Some(name) = self.scenario.as_deref() {
+            let flash = Instant::now().elapsed().as_millis() / 400 % 2 == 0;
+            if flash || name != "bombticking" {
+                if let Some(sprites) = &self.sprites {
+                    let sh = sprites
+                        .size_of(name)
+                        .map(|[_, h]| h * hud_scale)
+                        .unwrap_or(font_h);
+                    let y = bottom - ((sh - font_h) * 0.5).round();
+                    let x = timer_right + digit_w * 1.5;
+                    if let Some(icon) = sprites.blit(name, [x, y], hud_scale, HUD_COLOR) {
+                        rects.push(icon);
+                    }
+                }
+            }
+        }
+
+        // ── Money (bottom-right, above ammo) ─────────────────────────────
         if self.status.playable && self.hide & HIDE_MONEY == 0 {
-            let money_y = bottom - height * 1.35;
             let blinking = self.money_blink_until.is_some_and(|until| {
-                until > Instant::now()
-                    && (until - Instant::now()).as_millis() / 175 % 2 == 0
+                until > Instant::now() && (until - Instant::now()).as_millis() / 500 % 2 == 0
             });
             let color = if blinking {
                 [1.0, 0.2, 0.15, 1.0]
-            } else if self.buy_zone {
-                [0.35, 1.0, 0.45, 1.0]
             } else {
                 HUD_COLOR
             };
-            text(
-                rects,
-                &format!("${}", self.money.max(0)),
-                [left, money_y],
-                scale * 1.15,
-                color,
-            );
-            if self.buy_zone {
-                text(
-                    rects,
-                    "BUY",
-                    [left + 72.0 * scale, money_y + 2.0 * scale],
-                    scale,
-                    [0.35, 1.0, 0.45, 0.85],
-                );
-            }
-        }
-
-        if self.hide & HIDE_TIMER == 0
-            && self.show_timer
-            && let Some(deadline) = self.round_deadline
-        {
-            let left_secs = deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs();
-            let mins = left_secs / 60;
-            let secs = left_secs % 60;
-            let timer = format!("{mins}:{secs:02}");
-            let width = timer.chars().count() as f32 * 6.5 * scale;
-            let critical = left_secs <= 10
-                && Instant::now().elapsed().as_millis() / 300 % 2 == 0;
-            let color = if critical {
-                [1.0, 0.2, 0.15, 1.0]
-            } else if self.bomb_planted {
-                [1.0, 0.45, 0.2, 1.0]
-            } else {
-                HUD_COLOR
-            };
-            text(
-                rects,
-                &timer,
-                [(size[0] - width) * 0.5, 10.0 * scale],
-                scale * 1.2,
-                color,
-            );
-        }
-
-        if self.status.playable && self.hide & HIDE_WEAPONS == 0 {
-            let right = size[0] - height * 0.6;
-            if self.clip >= 0 {
-                let empty = self.clip == 0;
-                let low = self.clip > 0 && self.clip <= 5;
-                let flash = Instant::now().elapsed().as_millis() / 250 % 2 == 0;
-                let clip_color = if empty && flash {
-                    [1.0, 0.2, 0.15, 1.0]
-                } else if low {
-                    [1.0, 0.75, 0.25, 1.0]
-                } else {
-                    HUD_COLOR
-                };
-                rects.extend(number(
-                    self.clip as u32,
-                    right - height * 2.4,
-                    bottom,
-                    height,
-                    clip_color,
+            if let Some(sprites) = &self.sprites {
+                let dollar_w = sprites
+                    .size_of("dollar")
+                    .map(|[w, _]| (w * hud_scale).round())
+                    .unwrap_or((18.0 * hud_scale).round());
+                // x = ScreenWidth - DollarWidth * 7
+                let x = (size[0] - dollar_w * 7.0).round();
+                if let Some(dollar) = sprites.blit("dollar", [x, money_y], hud_scale, color) {
+                    rects.push(dollar);
+                }
+                // Tiny account bar under the dollar (FillRGBA 2×2 in stock client).
+                let bar = 2.0_f32;
+                rects.push(HudRect::solid(
+                    [x + dollar_w * 0.25, money_y + font_h * 0.25],
+                    [x + dollar_w * 0.25 + bar, money_y + font_h * 0.25 + bar],
+                    color,
                 ));
-                let reserve = self
-                    .ammo_type
-                    .and_then(|ammo| self.ammo_types.get(ammo as usize).copied())
-                    .unwrap_or(0);
-                text(
-                    rects,
-                    &format!("| {reserve}"),
-                    [right - height * 2.1, bottom + height * 0.15],
-                    scale * 1.1,
-                    if reserve == 0 && empty {
-                        [1.0, 0.25, 0.2, 1.0]
-                    } else {
-                        HUD_COLOR
-                    },
+                let (digits, _) = sprites.number_field(
+                    self.money.max(0) as u32,
+                    x + dollar_w,
+                    money_y,
+                    hud_scale,
+                    color,
+                    5,
+                    false,
                 );
-            }
-            if !self.weapon_name.is_empty() {
-                let name = &self.weapon_name;
-                let width = name.chars().count() as f32 * 6.0 * scale;
+                rects.extend(digits);
+
+                // +/- delta popup above the balance.
+                if let Some(until) = self.money_delta_until.filter(|u| *u > Instant::now()) {
+                    let remain = (until - Instant::now()).as_secs_f32() / 5.0;
+                    let alpha = remain.clamp(0.0, 1.0);
+                    let delta = self.money_delta;
+                    let (sign_spr, dcolor) = if delta >= 0 {
+                        ("plus", [0.35, 1.0, 0.45, alpha])
+                    } else {
+                        ("minus", [1.0, 0.25, 0.2, alpha])
+                    };
+                    let dy = money_y - dollar_w * 1.5;
+                    if let Some(sign) = sprites.blit(sign_spr, [x, dy], hud_scale, dcolor) {
+                        rects.push(sign);
+                    }
+                    let (d_rects, _) = sprites.number_field(
+                        delta.unsigned_abs(),
+                        x + dollar_w,
+                        dy,
+                        hud_scale,
+                        dcolor,
+                        5,
+                        false,
+                    );
+                    rects.extend(d_rects);
+                }
+            } else {
                 text(
                     rects,
-                    name,
-                    [size[0] - width - height * 0.6, bottom - 14.0 * scale],
-                    scale,
-                    HUD_COLOR,
+                    &format!("${}", self.money.max(0)),
+                    [size[0] - 80.0 * scale, money_y],
+                    scale * 1.15,
+                    color,
                 );
             }
         }
 
-        if self.flash_battery < 99 {
+        // ── Ammo (bottom-right) ──────────────────────────────────────────
+        if self.status.playable && self.hide & HIDE_WEAPONS == 0 {
+            let empty = self.clip == 0;
+            let low = self.clip > 0 && self.clip <= 5;
+            let flash = Instant::now().elapsed().as_millis() / 250 % 2 == 0;
+            let clip_color = if empty && flash {
+                [1.0, 0.2, 0.15, 1.0]
+            } else if low {
+                [1.0, 0.75, 0.25, 1.0]
+            } else {
+                HUD_COLOR
+            };
+            let reserve = self
+                .ammo_type
+                .and_then(|ammo| self.ammo_types.get(ammo as usize).copied())
+                .unwrap_or(0);
+            if let Some(sprites) = &self.sprites {
+                let ammo_key = format!("ammo_{}", self.weapon_key);
+                let icon_w = sprites
+                    .size_of(&ammo_key)
+                    .map(|[w, _]| w * hud_scale)
+                    .unwrap_or(24.0 * hud_scale);
+                let icon_h = sprites
+                    .size_of(&ammo_key)
+                    .map(|[_, h]| h * hud_scale)
+                    .unwrap_or(24.0 * hud_scale);
+                if self.clip >= 0 {
+                    // CHudAmmo: ScreenWidth - 8*AmmoWidth - iIconWidth
+                    let x0 = (size[0] - 8.0 * digit_w - icon_w).round();
+                    let (clip_rects, mut x) = sprites.number_field(
+                        self.clip as u32,
+                        x0,
+                        bottom,
+                        hud_scale,
+                        clip_color,
+                        3,
+                        true,
+                    );
+                    rects.extend(clip_rects);
+                    // Vertical bar separator.
+                    x += digit_w * 0.5;
+                    let bar_w = (digit_w / 10.0).round().max(2.0);
+                    rects.push(HudRect::solid(
+                        [x, bottom],
+                        [x + bar_w, bottom + font_h],
+                        HUD_COLOR,
+                    ));
+                    x += bar_w + digit_w * 0.5;
+                    let (res_rects, after) = sprites.number_field(
+                        u32::from(reserve),
+                        x,
+                        bottom,
+                        hud_scale,
+                        HUD_COLOR,
+                        3,
+                        true,
+                    );
+                    rects.extend(res_rects);
+                    let icon_x = after;
+                    let icon_y = bottom - (icon_h / 8.0).round();
+                    if let Some(icon) =
+                        sprites.blit(&ammo_key, [icon_x, icon_y], hud_scale, HUD_COLOR)
+                    {
+                        rects.push(icon);
+                    }
+                } else if reserve > 0 {
+                    // No clip: ScreenWidth - 4*AmmoWidth - iIconWidth
+                    let x0 = (size[0] - 4.0 * digit_w - icon_w).round();
+                    let (res_rects, after) = sprites.number_field(
+                        u32::from(reserve),
+                        x0,
+                        bottom,
+                        hud_scale,
+                        HUD_COLOR,
+                        3,
+                        true,
+                    );
+                    rects.extend(res_rects);
+                    let icon_y = bottom - (icon_h / 8.0).round();
+                    if let Some(icon) =
+                        sprites.blit(&ammo_key, [after, icon_y], hud_scale, HUD_COLOR)
+                    {
+                        rects.push(icon);
+                    }
+                }
+            } else if self.clip >= 0 {
+                text(
+                    rects,
+                    &format!("{} | {reserve}", self.clip),
+                    [size[0] - 90.0 * scale, bottom],
+                    scale * 1.1,
+                    clip_color,
+                );
+            }
+        }
+
+        // ── Flashlight (top-right) ───────────────────────────────────────
+        if let Some(sprites) = &self.sprites {
+            if let Some([fw, fh]) = sprites.size_of("flash_empty") {
+                let x = size[0] - fw * hud_scale - fw * hud_scale * 0.5;
+                let y = fh * hud_scale * 0.5;
+                let bat = (self.flashlight_battery as f32 / 100.0).clamp(0.0, 1.0);
+                if let Some(empty) = sprites.blit("flash_empty", [x, y], hud_scale, HUD_COLOR) {
+                    rects.push(empty);
+                }
+                if bat > 0.0
+                    && let Some(full) =
+                        sprites.blit_fill("flash_full", [x, y], hud_scale, bat, HUD_COLOR)
+                {
+                    rects.push(full);
+                }
+                if self.flashlight_on
+                    && let Some(beam) = sprites.blit(
+                        "flash_beam",
+                        [size[0] - fw * hud_scale * 0.5, y],
+                        hud_scale,
+                        [1.0, 1.0, 0.85, 0.95],
+                    )
+                {
+                    rects.push(beam);
+                }
+            }
+        }
+
+        // ── Status icons (mid-left, upward) ──────────────────────────────
+        let mut icon_y = size[1] * 0.5;
+        let icon_x = 5.0 * hud_scale;
+        let mut status_icons: Vec<(&str, [f32; 4])> = Vec::new();
+        if self.item_status & ITEM_DEFUSER != 0 {
+            status_icons.push(("defuser", [0.35, 0.85, 1.0, 1.0]));
+        }
+        if self.item_status & ITEM_NIGHTVISION != 0 {
+            status_icons.push(("nvg", [0.35, 1.0, 0.45, 1.0]));
+        }
+        if self.buy_zone {
+            status_icons.push(("buyzone", [0.35, 1.0, 0.45, 1.0]));
+        }
+        for (name, rgb) in &self.icons {
+            if name == "buyzone" || status_icons.len() >= 5 {
+                continue;
+            }
+            status_icons.push((
+                name.as_str(),
+                [
+                    f32::from(rgb[0]) / 255.0,
+                    f32::from(rgb[1]) / 255.0,
+                    f32::from(rgb[2]) / 255.0,
+                    1.0,
+                ],
+            ));
+        }
+        for (name, color) in status_icons.into_iter().take(5) {
+            if name == "nvg" {
+                text(rects, "NVG", [icon_x, icon_y], scale, color);
+                icon_y -= 14.0 * scale;
+                continue;
+            }
+            if let Some(sprites) = &self.sprites
+                && let Some(icon) = sprites.blit(name, [icon_x, icon_y], hud_scale, color)
+            {
+                icon_y -= icon.max[1] - icon.min[1] + 2.0 * hud_scale;
+                rects.push(icon);
+                continue;
+            }
             text(
                 rects,
-                &format!("FLASH {}", self.flash_battery),
-                [left, size[1] * 0.08],
+                &name.to_ascii_uppercase(),
+                [icon_x, icon_y],
                 scale,
-                [1.0, 1.0, 0.55, 0.9],
+                color,
             );
+            icon_y -= 14.0 * scale;
         }
-        if self.flashlight_on {
-            text(
-                rects,
-                &format!("LIGHT {}", self.flashlight_battery),
-                [left, size[1] * 0.08 + 12.0 * scale],
-                scale,
-                [1.0, 1.0, 0.75, 0.95],
-            );
-        }
-        if self.weather != 0 {
-            let label = if self.weather == 2 { "SNOW" } else { "RAIN" };
+
+        // Location under the radar (CHudRadar::DrawPlayerLocation).
+        if !self.location.is_empty() && self.status.playable {
+            let radar_h = 128.0 * hud_scale;
+            let label = &self.location;
+            let width = label.chars().count() as f32 * 6.0 * scale;
+            let x = ((radar_h * 0.5) - width * 0.5).max(0.0);
             text(
                 rects,
                 label,
-                [size[0] - 48.0 * scale, size[1] * 0.08],
+                [x, radar_h + 10.0 * hud_scale],
                 scale,
-                [0.7, 0.85, 1.0, 0.7],
-            );
-        }
-
-        let mut icon_x = left;
-        let icon_y = 10.0 * scale + 18.0 * scale;
-        let mut draw_icon = |label: &str, color: [f32; 4], icon_x: &mut f32| {
-            text(rects, label, [*icon_x, icon_y], scale, color);
-            *icon_x += (label.chars().count() as f32 * 7.0 + 10.0) * scale;
-        };
-        if self.item_status & ITEM_DEFUSER != 0 {
-            draw_icon("KIT", [0.35, 0.85, 1.0, 1.0], &mut icon_x);
-        }
-        if self.item_status & ITEM_NIGHTVISION != 0 {
-            draw_icon("NVG", [0.35, 1.0, 0.45, 1.0], &mut icon_x);
-        }
-        for (name, rgb) in &self.icons {
-            if name == "buyzone" {
-                continue;
-            }
-            let label = match name.as_str() {
-                "c4" => "C4",
-                "defuser" => "KIT",
-                "rescue" => "RESCUE",
-                "escape" => "ESCAPE",
-                "vipsafety" => "VIP",
-                other => other,
-            };
-            let color = [
-                f32::from(rgb[0]) / 255.0,
-                f32::from(rgb[1]) / 255.0,
-                f32::from(rgb[2]) / 255.0,
-                1.0,
-            ];
-            draw_icon(label, color, &mut icon_x);
-        }
-        if let Some(scenario) = &self.scenario {
-            let label = match scenario.as_str() {
-                "bombticking" => "BOMB PLANTED",
-                other => other,
-            };
-            let flash = Instant::now().elapsed().as_millis() / 400 % 2 == 0;
-            if flash {
-                draw_icon(label, [1.0, 0.25, 0.15, 1.0], &mut icon_x);
-            }
-        }
-
-        if !self.location.is_empty() && self.status.playable {
-            text(
-                rects,
-                &self.location,
-                [left, size[1] * 0.14],
-                scale,
-                [0.85, 0.85, 0.55, 0.95],
-            );
-        }
-
-        let (t_wins, ct_wins) = self.team_score;
-        if t_wins != 0 || ct_wins != 0 {
-            let score = format!("T {t_wins}  :  {ct_wins} CT");
-            let width = score.chars().count() as f32 * 6.5 * scale;
-            text(
-                rects,
-                &score,
-                [(size[0] - width) * 0.5, 28.0 * scale],
-                scale,
-                [0.95, 0.95, 0.95, 0.95],
+                [0.2, 0.85, 0.25, 0.95],
             );
         }
     }
@@ -1725,12 +2136,7 @@ impl LiveHud {
             3 => [1.0, 0.85, 0.35, 1.0], // hostage
             _ => [0.9, 0.9, 0.9, 1.0],
         };
-        let value = |index: u32| {
-            self.status_values
-                .get(index as usize)
-                .copied()
-                .unwrap_or(0)
-        };
+        let value = |index: u32| self.status_values.get(index as usize).copied().unwrap_or(0);
         let mut out = String::new();
         let bytes = self.status_text.as_bytes();
         let mut i = 0;
@@ -1752,7 +2158,9 @@ impl LiveHud {
                     .map(|d| d - b'0');
                 match (kind, digit) {
                     (Some(b'p'), Some(d)) => {
-                        out.push_str(player_name(client, value(u32::from(d)) as u8).unwrap_or("Player"));
+                        out.push_str(
+                            player_name(client, value(u32::from(d)) as u8).unwrap_or("Player"),
+                        );
                         i += 3;
                     }
                     (Some(b'i'), Some(d)) => {
@@ -1810,140 +2218,388 @@ impl LiveHud {
     }
 
     fn draw_bar(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>) {
-        let width = 180.0 * scale;
-        let height = 8.0 * scale;
-        let x = (size[0] - width) * 0.5;
-        let y = size[1] * 0.62;
+        // Stock CHudProgressBar: ScreenWidth/4, ScreenHeight*2/3, w=ScreenWidth/2.
+        let width = size[0] * 0.5;
+        let height = (10.0 * scale).round().max(8.0);
+        let x = size[0] * 0.25;
+        let y = size[1] * 2.0 / 3.0;
+        let inset = (2.0 * scale).max(2.0);
         if let Some((deadline, total)) = self.bar {
             let left = deadline.saturating_duration_since(Instant::now());
             if !left.is_zero() {
                 let fraction =
-                    1.0 - (left.as_secs_f32() / total.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
-                rects.push(HudRect {
-                    min: [x, y],
-                    max: [x + width, y + height],
-                    color: [0.05, 0.05, 0.05, 0.75],
-                });
-                rects.push(HudRect {
-                    min: [x, y],
-                    max: [x + width * fraction, y + height],
-                    color: [1.0, 0.75, 0.15, 0.9],
-                });
+                    (1.0 - left.as_secs_f32() / total.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
+                rects.push(HudRect::solid(
+                    [x, y],
+                    [x + width, y + height],
+                    [0.05, 0.05, 0.05, 0.75],
+                ));
+                rects.push(HudRect::solid(
+                    [x + inset, y + inset],
+                    [
+                        x + inset + fraction * (width - inset * 2.0),
+                        y + height - inset,
+                    ],
+                    [1.0, 0.55, 0.0, 1.0],
+                ));
                 return;
             }
         }
         if let Some((percent, caption)) = &self.bot_progress {
             let fraction = f32::from(*percent) / 100.0;
-            rects.push(HudRect {
-                min: [x, y],
-                max: [x + width, y + height],
-                color: [0.05, 0.05, 0.05, 0.75],
-            });
-            rects.push(HudRect {
-                min: [x, y],
-                max: [x + width * fraction, y + height],
-                color: [0.45, 0.85, 1.0, 0.9],
-            });
-            if !caption.is_empty() {
-                let label = format!("{caption} {percent}%");
-                let text_w = label.chars().count() as f32 * 6.0 * scale;
+            let bar_y = if caption.is_empty() {
+                y
+            } else {
+                let hy = size[1] * 0.5;
+                let text_w = caption.chars().count() as f32 * 6.0 * scale;
                 text(
                     rects,
-                    &label,
-                    [(size[0] - text_w) * 0.5, y - 14.0 * scale],
+                    caption,
+                    [(size[0] - text_w) * 0.5, hy],
                     scale,
-                    [0.85, 0.95, 1.0, 0.95],
+                    HUD_COLOR,
                 );
-            }
+                hy + 16.0 * scale
+            };
+            rects.push(HudRect::solid(
+                [x, bar_y],
+                [x + width, bar_y + height],
+                [0.05, 0.05, 0.05, 0.75],
+            ));
+            rects.push(HudRect::solid(
+                [x + inset, bar_y + inset],
+                [
+                    x + inset + fraction * (width - inset * 2.0),
+                    bar_y + height - inset,
+                ],
+                [1.0, 0.55, 0.0, 1.0],
+            ));
         }
     }
 
     fn draw_scope(&self, size: [f32; 2], rects: &mut Vec<HudRect>) {
-        if !self.status.playable || self.status.fov >= 55.0 {
+        // CS sniper scope activates at FOV ≤ 40.
+        if !self.status.playable || self.status.fov > 40.0 {
             return;
         }
         let [w, h] = size;
-        let radius = h * 0.42;
         let [cx, cy] = [w * 0.5, h * 0.5];
-        // Four black panels leave a circular-ish opening approximated by a cross hole.
-        let inset = radius * 0.92;
-        rects.push(HudRect {
-            min: [0.0, 0.0],
-            max: [w, cy - inset],
-            color: [0.0, 0.0, 0.0, 0.92],
-        });
-        rects.push(HudRect {
-            min: [0.0, cy + inset],
-            max: [w, h],
-            color: [0.0, 0.0, 0.0, 0.92],
-        });
-        rects.push(HudRect {
-            min: [0.0, cy - inset],
-            max: [cx - inset, cy + inset],
-            color: [0.0, 0.0, 0.0, 0.92],
-        });
-        rects.push(HudRect {
-            min: [cx + inset, cy - inset],
-            max: [w, cy + inset],
-            color: [0.0, 0.0, 0.0, 0.92],
-        });
-        // Crosshair inside the scope.
-        let arm = radius * 0.55;
-        let thick = 1.5;
-        rects.push(HudRect {
-            min: [cx - arm, cy - thick * 0.5],
-            max: [cx + arm, cy + thick * 0.5],
-            color: [0.0, 0.0, 0.0, 0.85],
-        });
-        rects.push(HudRect {
-            min: [cx - thick * 0.5, cy - arm],
-            max: [cx + thick * 0.5, cy + arm],
-            color: [0.0, 0.0, 0.0, 0.85],
-        });
+        let side = h.min(w);
+        let left = cx - side * 0.5;
+        let top = cy - side * 0.5;
+        let right = left + side;
+        let bottom = top + side;
+        // Letterbox bars outside the square viewport.
+        let black = [0.0, 0.0, 0.0, 1.0];
+        if left > 0.0 {
+            rects.push(HudRect::solid([0.0, 0.0], [left, h], black));
+            rects.push(HudRect::solid([right, 0.0], [w, h], black));
+        }
+        if top > 0.0 {
+            rects.push(HudRect::solid([left, 0.0], [right, top], black));
+            rects.push(HudRect::solid([left, bottom], [right, h], black));
+        }
+        let half = side * 0.5;
+        if let Some(sprites) = &self.sprites {
+            let white = [1.0, 1.0, 1.0, 1.0];
+            // Arc TGAs are quarter-circles; scale each to half the viewport.
+            let scale = half
+                / sprites
+                    .size_of("scope_nw")
+                    .map(|s| s[0].max(1.0))
+                    .unwrap_or(256.0);
+            for (name, pos) in [
+                ("scope_nw", [left, top]),
+                ("scope_ne", [cx, top]),
+                ("scope_sw", [left, cy]),
+                ("scope_se", [cx, cy]),
+            ] {
+                if let Some(arc) = sprites.blit(name, pos, scale, white) {
+                    rects.push(arc);
+                }
+            }
+        } else {
+            // Fallback black panels if arcs failed to load.
+            rects.push(HudRect::solid([left, top], [cx, cy], black));
+            rects.push(HudRect::solid([cx, top], [right, cy], black));
+            rects.push(HudRect::solid([left, cy], [cx, bottom], black));
+            rects.push(HudRect::solid([cx, cy], [right, bottom], black));
+        }
+        // 1px crosshair through the scope centre.
+        rects.push(HudRect::solid(
+            [left, cy],
+            [right, cy + 1.0],
+            [0.0, 0.0, 0.0, 0.9],
+        ));
+        rects.push(HudRect::solid(
+            [cx, top],
+            [cx + 1.0, bottom],
+            [0.0, 0.0, 0.0, 0.9],
+        ));
     }
 
     fn draw_damage(&self, size: [f32; 2], rects: &mut Vec<HudRect>) {
         let now = Instant::now();
+        if self.damage_pulse_until.is_some_and(|until| until > now) {
+            let remain = self
+                .damage_pulse_until
+                .map(|until| (until - now).as_secs_f32() / 0.12)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            rects.push(HudRect {
+                min: [0.0, 0.0],
+                max: size,
+                color: [0.85, 0.05, 0.02, 0.28 * remain],
+                uv: None,
+                overview: false,
+            });
+        }
         let [cx, cy] = [size[0] * 0.5, size[1] * 0.5];
         let radius = size[1] * 0.28;
+        let scale = (size[1] / 480.0).max(1.0);
+        // `dmg_*` sprites in hud.txt are status icons (bio/cold/…), not
+        // directional pain wedges — using them here drew a huge random glyph.
         for mark in self.damage.iter().filter(|mark| mark.expires > now) {
             let alpha = ((mark.expires - now).as_secs_f32() / 0.8).clamp(0.0, 1.0);
             // Screen Y is down; yaw 0 is forward (+screen up).
             let x = cx + mark.yaw.sin() * radius;
             let y = cy - mark.yaw.cos() * radius;
-            let thick = 4.0;
-            let len = 18.0;
+            let color = [1.0, 0.15, 0.1, 0.7 * alpha];
+            let (sx, sy) = (mark.yaw.sin(), -mark.yaw.cos());
+            let (px, py) = (-sy, sx);
+            let tip = [x + sx * 14.0 * scale, y + sy * 14.0 * scale];
+            let base = [x - sx * 6.0 * scale, y - sy * 6.0 * scale];
+            let half = 7.0 * scale;
+            let thick = (2.5 * scale).max(2.0);
             rects.push(HudRect {
-                min: [x - thick * 0.5, y - len * 0.5],
-                max: [x + thick * 0.5, y + len * 0.5],
-                color: [1.0, 0.15, 0.1, 0.55 * alpha],
+                min: [
+                    tip[0].min(base[0]) - thick * 0.5,
+                    tip[1].min(base[1]) - thick * 0.5,
+                ],
+                max: [
+                    tip[0].max(base[0]) + thick * 0.5,
+                    tip[1].max(base[1]) + thick * 0.5,
+                ],
+                color,
+                uv: None,
+                overview: false,
             });
+            let left = [base[0] + px * half, base[1] + py * half];
+            let right = [base[0] - px * half, base[1] - py * half];
             rects.push(HudRect {
-                min: [x - len * 0.5, y - thick * 0.5],
-                max: [x + len * 0.5, y + thick * 0.5],
-                color: [1.0, 0.15, 0.1, 0.35 * alpha],
+                min: [
+                    left[0].min(right[0]) - thick * 0.35,
+                    left[1].min(right[1]) - thick * 0.35,
+                ],
+                max: [
+                    left[0].max(right[0]) + thick * 0.35,
+                    left[1].max(right[1]) + thick * 0.35,
+                ],
+                color: [color[0], color[1], color[2], color[3] * 0.85],
+                uv: None,
+                overview: false,
             });
         }
     }
 
+    fn draw_nvg_battery(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>) {
+        let hud_scale = (size[1] / 480.0).max(1.0);
+        let bat = (self.flash_battery as f32 / 100.0).clamp(0.0, 1.0);
+        let green = [0.25, 1.0, 0.35, 0.95];
+        if let Some(sprites) = &self.sprites {
+            if let Some([fw, fh]) = sprites.size_of("flash_empty") {
+                let x = size[0] - fw * hud_scale - fw * hud_scale * 0.5;
+                let y = fh * hud_scale * 0.5 + fh * hud_scale * 1.15;
+                if let Some(empty) = sprites.blit("flash_empty", [x, y], hud_scale, green) {
+                    rects.push(empty);
+                }
+                if bat > 0.0
+                    && let Some(full) =
+                        sprites.blit_fill("flash_full", [x, y], hud_scale, bat, green)
+                {
+                    rects.push(full);
+                }
+                return;
+            }
+        }
+        text(
+            rects,
+            &format!("NVG {}", self.flash_battery),
+            [size[0] - 72.0 * scale, size[1] * 0.14],
+            scale,
+            green,
+        );
+    }
+
+    fn draw_death_notices(&self, size: [f32; 2], _scale: f32, rects: &mut Vec<HudRect>) {
+        let now = Instant::now();
+        let hud_scale = (size[1] / 480.0).max(1.0);
+        // YRES(DEATHNOTICE_TOP=32); console string ~6px per char at 640.
+        let char_w = 6.0 * hud_scale;
+        let row_h = 20.0 * hud_scale;
+        // Keep kill feed below the spectator top bar when observing.
+        let top = if !self.status.playable && self.status.spectator_mode != 0 {
+            66.0 * hud_scale + 4.0
+        } else {
+            32.0 * hud_scale + 2.0
+        };
+        let y = top;
+        let weapon_color = |teamkill| {
+            if teamkill {
+                [10.0 / 255.0, 240.0 / 255.0, 10.0 / 255.0, 1.0]
+            } else {
+                [1.0, 80.0 / 255.0, 0.0, 1.0]
+            }
+        };
+        for (i, notice) in self
+            .death_notices
+            .iter()
+            .filter(|n| n.expires > now)
+            .take(4)
+            .enumerate()
+        {
+            let y = y + row_h * i as f32;
+            let mut x = size[0];
+            let victim_w = notice.victim.chars().count() as f32 * char_w;
+            let killer_w = if notice.killer.is_empty() {
+                0.0
+            } else {
+                notice.killer.chars().count() as f32 * char_w
+            };
+            let (wpn_w, hs_w) = if let Some(sprites) = &self.sprites {
+                let name = if sprites.contains(&notice.weapon) {
+                    notice.weapon.as_str()
+                } else {
+                    "d_skull"
+                };
+                let ww = sprites
+                    .size_of(name)
+                    .map(|[w, _]| w * hud_scale)
+                    .unwrap_or(0.0);
+                let hw = if notice.headshot {
+                    sprites
+                        .size_of("d_headshot")
+                        .map(|[w, _]| w * hud_scale)
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                (ww, hw)
+            } else {
+                (0.0, 0.0)
+            };
+            // Right-align: … killer · weapon · [hs] · victim
+            x -= victim_w;
+            if hs_w > 0.0 {
+                x -= hs_w;
+            }
+            x -= wpn_w;
+            if killer_w > 0.0 {
+                x -= 5.0 * hud_scale + killer_w;
+            }
+            if !notice.killer.is_empty() {
+                text(
+                    rects,
+                    &notice.killer,
+                    [x, y],
+                    hud_scale,
+                    notice.killer_color,
+                );
+                x += killer_w + 5.0 * hud_scale;
+            }
+            if let Some(sprites) = &self.sprites {
+                let name = if sprites.contains(&notice.weapon) {
+                    notice.weapon.as_str()
+                } else {
+                    "d_skull"
+                };
+                if let Some([_, sh]) = sprites.size_of(name) {
+                    let oy = y + ((row_h - sh * hud_scale) * 0.5).max(0.0);
+                    if let Some(wpn) =
+                        sprites.blit(name, [x, oy], hud_scale, weapon_color(notice.teamkill))
+                    {
+                        rects.push(wpn);
+                    }
+                    x += wpn_w;
+                }
+                if notice.headshot
+                    && let Some([_, sh]) = sprites.size_of("d_headshot")
+                {
+                    let oy = y + ((row_h - sh * hud_scale) * 0.5).max(0.0);
+                    if let Some(hs) = sprites.blit(
+                        "d_headshot",
+                        [x, oy],
+                        hud_scale,
+                        weapon_color(notice.teamkill),
+                    ) {
+                        rects.push(hs);
+                    }
+                    x += hs_w;
+                }
+            }
+            text(
+                rects,
+                &notice.victim,
+                [x, y],
+                hud_scale,
+                notice.victim_color,
+            );
+        }
+    }
+
     fn draw_radar(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>) {
+        if !self.radar_enabled {
+            return;
+        }
         if self.radar.is_empty() && !self.status.playable {
             return;
         }
-        let radius = 36.0 * scale;
-        let cx = size[0] - radius - 16.0 * scale;
-        let cy = radius + 16.0 * scale;
-        rects.push(HudRect {
-            min: [cx - radius, cy - radius],
-            max: [cx + radius, cy + radius],
-            color: [0.02, 0.05, 0.02, 0.55],
-        });
-        // Player marker.
-        rects.push(HudRect {
-            min: [cx - 2.0 * scale, cy - 2.0 * scale],
-            max: [cx + 2.0 * scale, cy + 2.0 * scale],
-            color: [1.0, 0.85, 0.2, 0.95],
-        });
+        let hud_scale = (size[1] / 480.0).max(1.0);
+        // Stock CS draws radar at (0,0); opaque when cl_radartype≠0.
+        let (cx, cy, radius) = if let Some(sprites) = &self.sprites {
+            // cl_radartype 0 = transparent, 1 = solid/opaque.
+            let solid = self.radar_solid;
+            let sheet = if solid && sprites.contains("radaropaque") {
+                "radaropaque"
+            } else {
+                "radar"
+            };
+            // Additive green tint matches SPR_Set(…, 25,75,25) + DrawAdditive.
+            let tint = if sheet == "radaropaque" {
+                [0.78, 0.78, 0.78, 1.0]
+            } else {
+                [0.1, 0.29, 0.1, 1.0]
+            };
+            if let Some(bg) = sprites.blit(sheet, [0.0, 0.0], hud_scale, tint) {
+                let radius = (bg.max[0] - bg.min[0]) * 0.5;
+                let cx = bg.min[0] + radius;
+                let cy = bg.min[1] + radius;
+                rects.push(bg);
+                (cx, cy, radius)
+            } else {
+                let radius = 64.0 * hud_scale;
+                rects.push(HudRect::solid(
+                    [0.0, 0.0],
+                    [radius * 2.0, radius * 2.0],
+                    [0.02, 0.05, 0.02, 0.55],
+                ));
+                (radius, radius, radius)
+            }
+        } else {
+            let radius = 36.0 * scale;
+            rects.push(HudRect::solid(
+                [0.0, 0.0],
+                [radius * 2.0, radius * 2.0],
+                [0.02, 0.05, 0.02, 0.55],
+            ));
+            (radius, radius, radius)
+        };
+        // Player marker at centre.
+        rects.push(HudRect::solid(
+            [cx - 2.0 * scale, cy - 2.0 * scale],
+            [cx + 2.0 * scale, cy + 2.0 * scale],
+            [1.0, 0.85, 0.2, 0.95],
+        ));
         let range = 800.0;
         for blip in &self.radar {
             let x = cx + (blip.right / range).clamp(-1.0, 1.0) * radius * 0.9;
@@ -1961,7 +2617,105 @@ impl LiveHud {
                 min: [x - size_px * scale, y - size_px * scale],
                 max: [x + size_px * scale, y + size_px * scale],
                 color,
+                uv: None,
+                overview: false,
             });
+        }
+    }
+
+    fn draw_net_graph(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>) {
+        // Modes match stock CS: 1 compact, 2 + traffic bars, 3 text + loss/choke.
+        let mode = self.net_graph_mode;
+        if mode == 0 {
+            return;
+        }
+        let line = 11.0 * scale;
+        let show_bars = mode == 2 && !self.net_graph.is_empty();
+        let lines = if mode == 3 { 5 } else { 4 };
+        let text_h = line * lines as f32 + 6.0 * scale;
+        let bar_h = if show_bars { 48.0 * scale } else { 0.0 };
+        let width = (220.0 * scale).min(size[0] * 0.45);
+        let height = text_h + bar_h;
+        let x0 = size[0] - width - 8.0 * scale;
+        let y0 = size[1] - height - 8.0 * scale;
+        rects.push(HudRect::solid(
+            [x0, y0],
+            [x0 + width, y0 + height],
+            [0.0, 0.0, 0.0, 0.5],
+        ));
+        if show_bars {
+            let n = self.net_graph.len().max(1) as f32;
+            let bar_w = (width / n).max(1.0);
+            for (i, &(bytes, latency)) in self.net_graph.iter().enumerate() {
+                let h = ((bytes as f32 / 1400.0).clamp(0.05, 1.0)) * (bar_h - 4.0 * scale);
+                let x = x0 + i as f32 * bar_w;
+                rects.push(HudRect::solid(
+                    [x, y0 + bar_h - h],
+                    [x + bar_w.max(1.0), y0 + bar_h],
+                    [0.2, 0.85, 0.3, 0.85],
+                ));
+                let lh = ((latency as f32 / 200.0).clamp(0.0, 1.0)) * 8.0 * scale;
+                rects.push(HudRect::solid(
+                    [x, y0],
+                    [x + bar_w.max(1.0), y0 + lh.max(1.0)],
+                    [0.95, 0.75, 0.15, 0.9],
+                ));
+            }
+        }
+        let white = [1.0, 1.0, 1.0, 0.92];
+        let mut y = y0 + bar_h + 3.0 * scale;
+        let fps = if self.net_fps > 0.0 {
+            self.net_fps
+        } else {
+            0.0
+        };
+        text(
+            rects,
+            &format!(
+                "{fps:.0} fps  {} ms  {:.0}/s",
+                self.net_latency_ms, self.net_updaterate
+            ),
+            [x0 + 4.0 * scale, y],
+            scale,
+            white,
+        );
+        y += line;
+        text(
+            rects,
+            &format!("in : {:4}  {:.2} k/s", self.net_in_bytes, self.net_in_kbs),
+            [x0 + 4.0 * scale, y],
+            scale,
+            white,
+        );
+        y += line;
+        text(
+            rects,
+            &format!("out: {:4}  {:.2} k/s", self.net_out_bytes, self.net_out_kbs),
+            [x0 + 4.0 * scale, y],
+            scale,
+            white,
+        );
+        y += line;
+        if mode == 3 {
+            text(
+                rects,
+                &format!(
+                    "loss: {:4.1}    choke: {:4.1}",
+                    self.net_loss, self.net_choke
+                ),
+                [x0 + 4.0 * scale, y],
+                scale,
+                white,
+            );
+        } else {
+            // Mode 1/2: cmdrate-ish line (our ~60 Hz send).
+            text(
+                rects,
+                "cmd:  60/s",
+                [x0 + 4.0 * scale, y],
+                scale,
+                [0.85, 0.85, 0.85, 0.85],
+            );
         }
     }
 
@@ -1973,29 +2727,419 @@ impl LiveHud {
         let alpha = if fade.stay && elapsed >= fade.duration {
             fade.color[3]
         } else if elapsed < fade.duration {
-            let t = (elapsed.as_secs_f32() / fade.duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
+            let t =
+                (elapsed.as_secs_f32() / fade.duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
             if fade.fade_out {
                 fade.color[3] * t
             } else {
                 fade.color[3] * (1.0 - t)
             }
         } else if elapsed < fade.duration + fade.hold {
-            if fade.fade_out {
-                fade.color[3]
-            } else {
-                0.0
-            }
+            if fade.fade_out { fade.color[3] } else { 0.0 }
         } else {
             0.0
         };
         if alpha < 0.02 {
             return;
         }
+        let color = if fade.modulate {
+            // Approximate FFADE_MODULATE (dst * mix(1, colour, alpha)): darker cover.
+            let [r, g, b, _] = fade.color;
+            let factor = [
+                r * alpha + (1.0 - alpha),
+                g * alpha + (1.0 - alpha),
+                b * alpha + (1.0 - alpha),
+            ];
+            let cover = (1.0 - factor[0].min(factor[1]).min(factor[2])).clamp(0.05, 0.95);
+            [
+                (1.0 - factor[0]).clamp(0.0, 1.0),
+                (1.0 - factor[1]).clamp(0.0, 1.0),
+                (1.0 - factor[2]).clamp(0.0, 1.0),
+                cover,
+            ]
+        } else {
+            [fade.color[0], fade.color[1], fade.color[2], alpha]
+        };
         rects.push(HudRect {
             min: [0.0, 0.0],
             max: size,
-            color: [fade.color[0], fade.color[1], fade.color[2], alpha],
+            color,
+            uv: None,
+            overview: false,
         });
+    }
+
+    /// CS Steam SpectatorGUI: letterbox bars + scores/timer/map + target strip.
+    fn draw_spectator_gui(
+        &self,
+        size: [f32; 2],
+        scale: f32,
+        _client: &Client,
+        rects: &mut Vec<HudRect>,
+    ) {
+        let hud_scale = (size[1] / 480.0).max(1.0);
+        // Spectator.res TopBar/BottomBar tall = 66 @ 480.
+        let bar = (66.0 * hud_scale).round().max(48.0);
+        let orange = [1.0, 176.0 / 255.0, 0.0, 1.0];
+        let bar_alpha = [0.0, 0.0, 0.0, 153.0 / 255.0];
+        let char_w = 6.0 * hud_scale;
+
+        // ── Letterbox ────────────────────────────────────────────────────
+        rects.push(HudRect::solid([0.0, 0.0], [size[0], bar], bar_alpha));
+        rects.push(HudRect::solid(
+            [0.0, size[1] - bar],
+            [size[0], size[1]],
+            bar_alpha,
+        ));
+
+        // ── Top bar: team scores (right of center) + map/timer (far right)
+        let (t_wins, ct_wins) = self.team_score;
+        let top_y1 = (12.0 * hud_scale).round();
+        let top_y2 = (24.0 * hud_scale).round();
+        let ct_label = self
+            .titles
+            .get("Cstrike_Spec_CT_Score")
+            .map(String::as_str)
+            .unwrap_or("Counter-Terrorists :");
+        let t_label = self
+            .titles
+            .get("Cstrike_Spec_Ter_Score")
+            .map(String::as_str)
+            .unwrap_or("Terrorists :");
+        // Spectator.res: labels r233 (east), values r80 (west), divider r64,
+        // extrainfo r56, timerimage 12×12 @ r56/y26, timerlabel r42.
+        let xres = |x: f32| (x * size[0] / 640.0).round();
+        let label_right = size[0] - xres(233.0) + xres(150.0); // east edge of label box
+        let value_x = size[0] - xres(80.0);
+        let div_x = size[0] - xres(64.0);
+        let info_x = size[0] - xres(56.0);
+        let timer_label_x = size[0] - xres(42.0);
+        let ct_val = format!("{ct_wins}");
+        let t_val = format!("{t_wins}");
+        let ct_lab_w = ct_label.chars().count() as f32 * char_w;
+        let t_lab_w = t_label.chars().count() as f32 * char_w;
+        text(
+            rects,
+            ct_label,
+            [label_right - ct_lab_w, top_y1],
+            hud_scale,
+            orange,
+        );
+        text(rects, &ct_val, [value_x, top_y1], hud_scale, orange);
+        text(
+            rects,
+            t_label,
+            [label_right - t_lab_w, top_y2],
+            hud_scale,
+            orange,
+        );
+        text(rects, &t_val, [value_x, top_y2], hud_scale, orange);
+        // BorderBright ≈ 188 112 0 128
+        rects.push(HudRect::solid(
+            [div_x, top_y1],
+            [div_x + 1.0, top_y1 + 30.0 * hud_scale],
+            [188.0 / 255.0, 112.0 / 255.0, 0.0, 128.0 / 255.0],
+        ));
+        let map = if self.map_label.is_empty() {
+            "Map: —"
+        } else {
+            self.map_label.as_str()
+        };
+        text(rects, map, [info_x, top_y1], hud_scale, orange);
+        let timer = if self.bomb_planted {
+            "BOMB".to_owned()
+        } else if let Some(deadline) = self.round_deadline {
+            let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
+            format!("{}:{:02}", secs / 60, secs % 60)
+        } else {
+            String::new()
+        };
+        if !timer.is_empty() {
+            let timer_img_y = (26.0 * hud_scale).round();
+            if let Some(sprites) = &self.sprites {
+                // Force ~12×12 screen px (Spectator.res timerimage).
+                let native = sprites.size_of("stopwatch").map(|[w, _]| w).unwrap_or(24.0);
+                let img_scale = (12.0 * hud_scale) / native.max(1.0);
+                if let Some(watch) =
+                    sprites.blit("stopwatch", [info_x, timer_img_y], img_scale, orange)
+                {
+                    rects.push(watch);
+                }
+            }
+            text(rects, &timer, [timer_label_x, top_y2], hud_scale, orange);
+        }
+
+        // ── Bottom bar: Options | ◄ name (hp) ► | camera mode ───────────
+        let btn_y = size[1] - bar + (30.0 * hud_scale).round();
+        let btn_h = (22.0 * hud_scale).round();
+        let frame = |rects: &mut Vec<HudRect>, x: f32, w: f32| {
+            // Hollow orange button outline (DrawRectangle look).
+            let thick = (1.0 * hud_scale).max(1.0);
+            let y = btn_y;
+            let color = [orange[0], orange[1], orange[2], 0.85];
+            rects.push(HudRect::solid([x, y], [x + w, y + thick], color));
+            rects.push(HudRect::solid(
+                [x, y + btn_h - thick],
+                [x + w, y + btn_h],
+                color,
+            ));
+            rects.push(HudRect::solid([x, y], [x + thick, y + btn_h], color));
+            rects.push(HudRect::solid(
+                [x + w - thick, y],
+                [x + w, y + btn_h],
+                color,
+            ));
+        };
+
+        // Options (left) — DUCK / spec_menu
+        let opt_x = 5.0 * hud_scale;
+        let opt_w = 135.0 * hud_scale;
+        frame(rects, opt_x, opt_w);
+        text(
+            rects,
+            "Options",
+            [opt_x + 10.0 * hud_scale, btn_y + 4.0 * hud_scale],
+            hud_scale,
+            orange,
+        );
+
+        // BottomSpectator.res: playerprev c-175, playercombo c-150×300, playernext c155.
+        let name = if self.status.spectator_target.is_empty() {
+            "No target".to_owned()
+        } else if self.spec_health > 0 {
+            format!("{} ({})", self.status.spectator_target, self.spec_health)
+        } else {
+            self.status.spectator_target.clone()
+        };
+        let name_color = team_hud_color(self.team_of(self.status.spectator_target_id));
+        let mid_w = xres(300.0);
+        let mid_x = size[0] * 0.5 - xres(150.0);
+        let arrow_w = xres(20.0);
+        let prev_x = size[0] * 0.5 - xres(175.0);
+        let next_x = size[0] * 0.5 + xres(155.0);
+        frame(rects, prev_x, arrow_w);
+        text(
+            rects,
+            "<",
+            [prev_x + 6.0 * hud_scale, btn_y + 4.0 * hud_scale],
+            hud_scale,
+            orange,
+        );
+        frame(rects, mid_x, mid_w);
+        let name_x = mid_x + (mid_w - name.chars().count() as f32 * char_w) * 0.5;
+        text(
+            rects,
+            &name,
+            [name_x, btn_y + 4.0 * hud_scale],
+            hud_scale,
+            name_color,
+        );
+        frame(rects, next_x, arrow_w);
+        text(
+            rects,
+            ">",
+            [next_x + 6.0 * hud_scale, btn_y + 4.0 * hud_scale],
+            hud_scale,
+            orange,
+        );
+
+        // viewcombo: r140, 135×22
+        let mode = spectator_mode_name(self.status.spectator_mode);
+        let view_w = xres(135.0);
+        let view_x = size[0] - xres(140.0);
+        frame(rects, view_x, view_w);
+        text(
+            rects,
+            mode,
+            [view_x + 8.0 * hud_scale, btn_y + 4.0 * hud_scale],
+            hud_scale,
+            orange,
+        );
+
+        // Full-screen overview for MAP_FREE / MAP_CHASE; inset PiP otherwise.
+        let map_mode = matches!(self.status.spectator_mode, 5 | 6);
+        if map_mode {
+            self.draw_overview_panel(size, hud_scale, true, rects);
+        } else if self.spec_pip {
+            self.draw_overview_panel(size, hud_scale, false, rects);
+        }
+
+        if self.spec_menu_open {
+            self.draw_spectator_options(size, hud_scale, rects);
+        }
+
+        let _ = scale;
+    }
+
+    /// Draw overview BMP either full (between letterbox bars) or as inset PiP.
+    fn draw_overview_panel(
+        &self,
+        size: [f32; 2],
+        hud_scale: f32,
+        fullscreen: bool,
+        rects: &mut Vec<HudRect>,
+    ) {
+        let Some(ov) = &self.overview else {
+            return;
+        };
+        let bar = (66.0 * hud_scale).round();
+        let (x, y, w, h) = if fullscreen {
+            let y = bar;
+            let h = (size[1] - bar * 2.0).max(64.0);
+            let aspect = ov.size[0] as f32 / (ov.size[1] as f32).max(1.0);
+            let mut w = size[0];
+            let mut hh = w / aspect;
+            if hh > h {
+                hh = h;
+                w = hh * aspect;
+            }
+            ((size[0] - w) * 0.5, y + (h - hh) * 0.5, w, hh)
+        } else {
+            // XRES inset from overview txt (default 4,4,240,180), under top bar.
+            let [ix, iy, iw, ih] = ov.inset;
+            (
+                ix * hud_scale,
+                bar + iy * hud_scale,
+                iw * hud_scale,
+                ih * hud_scale,
+            )
+        };
+        // Dark backing
+        rects.push(HudRect::solid(
+            [x - 2.0, y - 2.0],
+            [x + w + 2.0, y + h + 2.0],
+            [0.0, 0.0, 0.0, 0.85],
+        ));
+        rects.push(HudRect::overview_image(
+            [x, y],
+            [x + w, y + h],
+            [0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+        ));
+        // Player / objective blips
+        let dot = (3.0 * hud_scale).max(2.0);
+        for &(wx, wy, kind, is_target) in &self.overview_blips {
+            let [u, v] = ov.world_to_uv(wx, wy);
+            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                continue;
+            }
+            let px = x + u * w;
+            let py = y + v * h;
+            let (color, s) = match kind {
+                2 => ([1.0, 0.2, 0.15, 1.0], dot * 1.4),  // bomb
+                3 => ([1.0, 0.85, 0.35, 1.0], dot * 1.2), // hostage
+                _ if is_target => ([1.0, 1.0, 0.2, 1.0], dot * 1.6),
+                1 => ([0.35, 0.65, 1.0, 1.0], dot),
+                _ => ([1.0, 0.55, 0.15, 1.0], dot),
+            };
+            rects.push(HudRect::solid([px - s, py - s], [px + s, py + s], color));
+        }
+        // Facing markers for the watched player (CS overview cone).
+        if let Some((fx, fy, yaw)) = self.overview_focus {
+            let [u, v] = ov.world_to_uv(fx, fy);
+            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                let px = x + u * w;
+                let py = y + v * h;
+                // Overview v flips world Y; yaw 0 = +X in GoldSrc.
+                let mut rad = yaw.to_radians();
+                if ov.rotated {
+                    rad -= std::f32::consts::FRAC_PI_2;
+                }
+                let len = (16.0 * hud_scale).max(10.0);
+                let cone = [1.0, 1.0, 0.35, 0.9];
+                for i in 1..=5 {
+                    let t = i as f32 / 5.0;
+                    let sx = px + rad.cos() * len * t;
+                    let sy = py - rad.sin() * len * t;
+                    let s = if i == 5 { dot * 1.1 } else { dot * 0.55 };
+                    rects.push(HudRect::solid([sx - s, sy - s], [sx + s, sy + s], cone));
+                }
+            }
+        }
+    }
+
+    /// Spectate Options panel (right column of CHudSpectatorGui).
+    fn draw_spectator_options(&self, size: [f32; 2], hud_scale: f32, rects: &mut Vec<HudRect>) {
+        let orange = [1.0, 176.0 / 255.0, 0.0, 1.0];
+        let entries: [(&str, i32); 6] = [
+            ("Chase Map Overview", 6),
+            ("Free Map Overview", 5),
+            ("First Person", 4),
+            ("Free Look", 3),
+            ("Free Chase Camera", 2),
+            ("Locked Chase Camera", 1),
+        ];
+        let bar = (66.0 * hud_scale).round();
+        let btn_h = (size[1] / 10.0).round().max(28.0);
+        let btn_w = (size[0] / 16.0 * 4.0).round();
+        let x = size[0] - btn_w - (size[0] / 16.0 * 0.5);
+        // Stack upward from above the bottom bar (YPOS 7.5 → 2.5 in 10-row grid).
+        let mut y = size[1] - bar - btn_h - 4.0 * hud_scale;
+        for (label, mode) in entries.into_iter().rev() {
+            let active = self.status.spectator_mode == mode;
+            let fill = if active {
+                [orange[0], orange[1], orange[2], 0.22]
+            } else {
+                [0.0, 0.0, 0.0, 0.55]
+            };
+            rects.push(HudRect::solid([x, y], [x + btn_w, y + btn_h], fill));
+            let thick = (1.0 * hud_scale).max(1.0);
+            let border = [
+                orange[0],
+                orange[1],
+                orange[2],
+                if active { 1.0 } else { 0.7 },
+            ];
+            rects.push(HudRect::solid([x, y], [x + btn_w, y + thick], border));
+            rects.push(HudRect::solid(
+                [x, y + btn_h - thick],
+                [x + btn_w, y + btn_h],
+                border,
+            ));
+            rects.push(HudRect::solid([x, y], [x + thick, y + btn_h], border));
+            rects.push(HudRect::solid(
+                [x + btn_w - thick, y],
+                [x + btn_w, y + btn_h],
+                border,
+            ));
+            text(
+                rects,
+                label,
+                [x + 8.0 * hud_scale, y + btn_h * 0.3],
+                hud_scale,
+                orange,
+            );
+            y -= btn_h + 2.0 * hud_scale;
+        }
+        // Left Options column shortcuts.
+        let lx = size[0] / 16.0 * 0.5;
+        let pip = if self.spec_pip {
+            "PiP (O)  [ON]"
+        } else {
+            "PiP (O)  [off]"
+        };
+        let left_items = ["Close (DUCK)", pip, "Show Scores (TAB)"];
+        let mut ly = bar + 8.0 * hud_scale;
+        for label in left_items {
+            let active = label.starts_with("PiP") && self.spec_pip;
+            rects.push(HudRect::solid(
+                [lx, ly],
+                [lx + btn_w, ly + btn_h],
+                if active {
+                    [orange[0], orange[1], orange[2], 0.22]
+                } else {
+                    [0.0, 0.0, 0.0, 0.55]
+                },
+            ));
+            text(
+                rects,
+                label,
+                [lx + 8.0 * hud_scale, ly + btn_h * 0.3],
+                hud_scale,
+                orange,
+            );
+            ly += btn_h + 2.0 * hud_scale;
+        }
     }
 
     fn draw_menu(&self, size: [f32; 2], scale: f32, menu: &ServerMenu, rects: &mut Vec<HudRect>) {
@@ -2016,12 +3160,17 @@ impl LiveHud {
             min: [x, y],
             max: [x + width, y + height],
             color: [0.0, 0.0, 0.0, 0.72],
+            uv: None,
+            overview: false,
         });
         for (index, line) in lines.into_iter().enumerate() {
             text(
                 rects,
                 line,
-                [x + 10.0 * scale, y + 8.0 * scale + index as f32 * 12.0 * scale],
+                [
+                    x + 10.0 * scale,
+                    y + 8.0 * scale + index as f32 * 12.0 * scale,
+                ],
                 scale,
                 [1.0, 0.9, 0.55, 1.0],
             );
@@ -2029,13 +3178,13 @@ impl LiveHud {
     }
 
     fn draw_scores(&self, size: [f32; 2], client: &Client, rects: &mut Vec<HudRect>) {
-        let scale = (size[1] / 420.0)
-            .round()
-            .max(1.0)
-            .min((size[0] / 320.0).max(1.0));
-        let width = 320.0 * scale;
+        // ScoreBoard.res: c-260, ypos 48, wide 520, tall 340 @ 640×480.
+        let xres = |x: f32| (x * size[0] / 640.0).round();
+        let yres = |y: f32| (y * size[1] / 480.0).round();
+        let scale = (size[1] / 480.0).max(1.0);
+        let width = xres(520.0);
         let x = (size[0] - width) * 0.5;
-        let y = size[1] * 0.10;
+        let y = yres(48.0);
         let mut rows: Vec<_> = self
             .scores
             .iter()
@@ -2050,34 +3199,51 @@ impl LiveHud {
             };
             (order, std::cmp::Reverse(score.frags), *id)
         });
-        let line = 11.0 * scale;
-        let header = 28.0 * scale;
-        let height = header + line * (rows.len() as f32 + 4.0);
-        rects.push(HudRect {
-            min: [x, y],
-            max: [x + width, y + height],
-            color: [0.02, 0.03, 0.04, 0.94],
-        });
+        let line = yres(13.0);
+        let header = yres(28.0);
+        let height = yres(340.0);
+        // ClientScheme ListBG ≈ 0 0 0 128
+        rects.push(HudRect::solid(
+            [x, y],
+            [x + width, y + height],
+            [0.0, 0.0, 0.0, 128.0 / 255.0],
+        ));
+        let server = if self.server_name.is_empty() {
+            "Scoreboard"
+        } else {
+            self.server_name.as_str()
+        };
+        text(
+            rects,
+            server,
+            [x + xres(3.0), y + yres(2.0)],
+            scale,
+            [1.0, 1.0, 1.0, 1.0],
+        );
         text(
             rects,
             &format!(
                 "Counter-Terrorists  {}     Terrorists  {}",
                 self.team_score.1, self.team_score.0
             ),
-            [x + 10.0 * scale, y + 6.0 * scale],
+            [x + xres(10.0), y + yres(18.0)],
             scale,
-            HUD_COLOR,
+            HUD_COLOR_FULL,
         );
         text(
             rects,
             "PLAYER                        Kills  Deaths",
-            [x + 10.0 * scale, y + 18.0 * scale],
+            [x + xres(10.0), y + yres(30.0)],
             scale * 0.95,
             [0.75, 0.75, 0.75, 1.0],
         );
         let mut cursor = y + header;
+        let bottom = y + height - line;
         let mut last_team = "";
         for (id, name, score) in rows {
+            if cursor > bottom {
+                break;
+            }
             let team = score.team.as_str();
             if team != last_team {
                 let (label, color) = match team {
@@ -2086,9 +3252,12 @@ impl LiveHud {
                     "SPECTATOR" => ("— SPECTATORS —", [0.7, 0.7, 0.7, 1.0]),
                     _ => ("— UNASSIGNED —", [0.85, 0.85, 0.85, 1.0]),
                 };
-                text(rects, label, [x + 10.0 * scale, cursor], scale, color);
+                text(rects, label, [x + xres(10.0), cursor], scale, color);
                 cursor += line;
                 last_team = team;
+            }
+            if cursor > bottom {
+                break;
             }
             let mut color = match team {
                 "CT" => [0.55, 0.78, 1.0, 1.0],
@@ -2118,7 +3287,7 @@ impl LiveHud {
             text(
                 rects,
                 &format!("{tag}{name:26.26} {:>5}  {:>6}", score.frags, score.deaths),
-                [x + 10.0 * scale, cursor],
+                [x + xres(10.0), cursor],
                 scale,
                 color,
             );
@@ -2127,25 +3296,47 @@ impl LiveHud {
     }
 }
 
+/// Maps a DeathMsg weapon string to a `hud.txt` `d_*` sprite name.
+fn death_weapon_sprite(weapon: &str) -> String {
+    let key = match weapon {
+        "" | "world" => return "d_skull".into(),
+        "hegrenade" => "grenade",
+        "mp5n" => "mp5navy",
+        other => other,
+    };
+    let name = format!("d_{key}");
+    name
+}
+
 fn health_color(health: i32) -> [f32; 4] {
+    // cs16-client GetPainColor: default HUD until ≤25, then red.
     if health <= 25 {
-        [1.0, 0.25, 0.2, 0.95]
-    } else if health <= 50 {
-        [1.0, 0.7, 0.2, 0.9]
+        [250.0 / 255.0, 0.0, 0.0, HUD_COLOR[3]]
     } else {
         HUD_COLOR
     }
 }
 
+/// Console/death-notice team tint (`GetClientColor`).
+fn team_hud_color(team: Option<&str>) -> [f32; 4] {
+    match team.map(|t| t.to_ascii_uppercase()).as_deref() {
+        Some("CT") => [0.55, 0.78, 1.0, 1.0],
+        Some("TERRORIST") | Some("T") => [1.0, 0.65, 0.2, 1.0],
+        Some("SPECTATOR") => [0.7, 0.7, 0.7, 1.0],
+        _ => [1.0, 1.0, 1.0, 1.0],
+    }
+}
+
 fn spectator_mode_name(mode: i32) -> &'static str {
+    // Labels match Spectate Options in CHudSpectatorGui.
     match mode {
-        1 => "CHASE LOCKED",
-        2 => "CHASE FREE",
-        3 => "ROAMING",
-        4 => "FIRST PERSON",
-        5 => "MAP FREE",
-        6 => "MAP CHASE",
-        _ => "SPECTATOR",
+        1 => "Locked Chase",
+        2 => "Free Chase",
+        3 => "Free Look",
+        4 => "First Person",
+        5 => "Free Overview",
+        6 => "Chase Overview",
+        _ => "Spectator",
     }
 }
 
@@ -2218,8 +3409,8 @@ mod tests {
         assert_eq!(
             roster,
             [
-                ("Alice".into(), "CT".into(), 3, 1),
-                ("Bob".into(), "TERRORIST".into(), 5, 2),
+                (1, "Alice".into(), "CT".into(), 3, 1),
+                (2, "Bob".into(), "TERRORIST".into(), 5, 2),
             ]
         );
     }
@@ -2242,10 +3433,7 @@ mod tests {
             say_command(" hello; \"there\" "),
             Some("say \"hello there\"".into())
         );
-        assert_eq!(
-            say_team_command("stack"),
-            Some("say_team \"stack\"".into())
-        );
+        assert_eq!(say_team_command("stack"), Some("say_team \"stack\"".into()));
     }
 
     #[test]
@@ -2273,11 +3461,8 @@ mod tests {
         paid = 16800i32.to_le_bytes().to_vec();
         paid.push(1);
         hud.user_message("Money", &paid, &client);
-        assert!(
-            hud.feed
-                .back()
-                .is_some_and(|n| n.text.contains("+$800") || n.text.contains("$800"))
-        );
+        assert_eq!(hud.money_delta, 800);
+        assert!(hud.money_delta_until.is_some());
         hud.user_message("Battery", &100i16.to_le_bytes(), &client);
         hud.user_message("RoundTime", &125u16.to_le_bytes(), &client);
         hud.user_message("CurWeapon", &[1, 28, 30], &client);
@@ -2315,7 +3500,11 @@ mod tests {
         client.user_info.insert(0, r"\name\Alice".to_owned());
         client.user_info.insert(1, r"\name\Bob".to_owned());
         hud.user_message("DeathMsg", b"\x01\x02\x01ak47\0", &client);
-        assert_eq!(hud.feed.back().unwrap().text, "Alice [ak47] ★ Bob");
+        let notice = hud.death_notices.back().unwrap();
+        assert_eq!(notice.killer, "Alice");
+        assert_eq!(notice.victim, "Bob");
+        assert_eq!(notice.weapon, "d_ak47");
+        assert!(notice.headshot);
         assert_eq!(
             hud.scores.get(&2).map(|s| s.attrib & SCORE_DEAD),
             Some(SCORE_DEAD)
@@ -2380,10 +3569,7 @@ mod tests {
         assert_eq!(reload[0].0, "weapons/generic_reload.wav");
         assert!((reload[0].2 - 128.0 / 255.0).abs() < 0.01);
         hud.user_message("ReloadSound", &[200, 0], &client);
-        assert_eq!(
-            hud.take_sounds()[0].0,
-            "weapons/generic_shot_reload.wav"
-        );
+        assert_eq!(hud.take_sounds()[0].0, "weapons/generic_shot_reload.wav");
 
         // Bomb radar + NVG / crosshair / score attribs.
         let mut drop = Vec::new();

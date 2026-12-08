@@ -6,12 +6,16 @@
 use glam::Vec3;
 use studio::pose::AnimationState;
 
-use crate::render_fx::FxRandom;
+use crate::render_fx::{FxRandom, Render, RenderMode};
 use crate::studio_models::{ModelEntity, StudioScene};
 use crate::world_trace::WorldTrace;
 
+/// Cap on live temp models (≥2× GoldSrc); oldest are dropped on overflow.
+const MAX_TEMP_MODELS: usize = 1000;
 /// How long a shell lies around.
 const SHELL_LIFE: f32 = 2.5;
+/// How long a resting shell takes to fade out.
+const REST_FADE: f32 = 0.75;
 /// The longest step a frame takes, so a pause or a jump in time does not
 /// throw shells through walls.
 const MAX_STEP: f32 = 0.1;
@@ -23,9 +27,17 @@ const GRAVITY_DAMP: f32 = 0.5;
 const SPIN_DAMP: f32 = 0.9;
 
 /// `TE_BOUNCE_*` sound types from the engine's `const.h`.
-const BOUNCE_NULL: i32 = 0;
-const BOUNCE_SHELL: i32 = 1;
-const BOUNCE_SHOTSHELL: i32 = 2;
+pub const BOUNCE_NULL: i32 = 0;
+pub const BOUNCE_SHELL: i32 = 1;
+pub const BOUNCE_SHOTSHELL: i32 = 2;
+
+/// A bounce that should play a hit sound.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellBounce {
+    pub origin: Vec3,
+    pub bounce: i32,
+    pub speed: f32,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct TempModel {
@@ -39,6 +51,9 @@ struct TempModel {
     moving: bool,
     /// 1.0 normally; 0.5 with `FTENT_SLOWGRAVITY` (shotshells).
     gravity_scale: f32,
+    bounce: i32,
+    /// How many times this shell has already hit something.
+    hits: u32,
     die: f32,
 }
 
@@ -54,6 +69,19 @@ impl TempModels {
     /// `R_TempModel` with `TE_BOUNCE_SHELL`: a shell thrown at `velocity`.
     pub fn shell(&mut self, model: usize, origin: Vec3, velocity: Vec3, yaw: f32, time: f32) {
         self.spawn(model, origin, velocity, yaw, SHELL_LIFE, BOUNCE_SHELL, time);
+    }
+
+    /// Shotgun shell: slower gravity and shotshell bounce sounds.
+    pub fn shotshell(&mut self, model: usize, origin: Vec3, velocity: Vec3, yaw: f32, time: f32) {
+        self.spawn(
+            model,
+            origin,
+            velocity,
+            yaw,
+            SHELL_LIFE,
+            BOUNCE_SHOTSHELL,
+            time,
+        );
     }
 
     /// `R_TempModel`: a studio tempent with the bounce type the server sent.
@@ -72,6 +100,9 @@ impl TempModels {
             BOUNCE_SHOTSHELL => (self.random_spin(), 0.5),
             _ => (Vec3::ZERO, 1.0),
         };
+        if self.models.len() >= MAX_TEMP_MODELS {
+            self.models.remove(0);
+        }
         self.models.push(TempModel {
             model,
             origin,
@@ -80,6 +111,8 @@ impl TempModels {
             spin,
             moving: true,
             gravity_scale,
+            bounce,
+            hits: 0,
             die: time + life.max(0.0),
         });
     }
@@ -93,8 +126,15 @@ impl TempModels {
     }
 
     /// Moves everything on to `time` in the world, with `gravity` in
-    /// units a second squared.
-    pub fn step(&mut self, time: f32, gravity: f32, world: &WorldTrace) {
+    /// units a second squared. Bounce hits are collected for the caller
+    /// to play sounds.
+    pub fn step(
+        &mut self,
+        time: f32,
+        gravity: f32,
+        world: &WorldTrace,
+        bounces: &mut Vec<ShellBounce>,
+    ) {
         let elapsed = self.stepped_at.map_or(0.0, |at| time - at);
         self.stepped_at = Some(time);
         self.models.retain(|model| model.die > time);
@@ -103,13 +143,21 @@ impl TempModels {
         }
         let frame_time = elapsed.min(MAX_STEP);
         for model in &mut self.models {
-            model.step(frame_time, gravity, world);
+            if let Some(bounce) = model.step(frame_time, time, gravity, world) {
+                bounces.push(bounce);
+            }
         }
     }
 
     /// Puts the models into the studio scene for this frame.
-    pub fn place(&self, scene: &mut StudioScene) {
+    pub fn place(&self, time: f32, scene: &mut StudioScene) {
         for model in &self.models {
+            let left = model.die - time;
+            let amount = if model.moving {
+                255
+            } else {
+                ((left.clamp(0.0, REST_FADE) / REST_FADE) * 255.0) as i32
+            };
             scene.transient.push(ModelEntity {
                 model: model.model,
                 origin: model.origin,
@@ -122,16 +170,27 @@ impl TempModels {
                 transition: None,
                 number: None,
                 view_model: false,
-                render: Default::default(),
+                mirror_view: false,
+                render: Render {
+                    mode: RenderMode::TransTexture,
+                    amount,
+                    ..Render::default()
+                },
             });
         }
     }
 }
 
 impl TempModel {
-    fn step(&mut self, frame_time: f32, gravity: f32, world: &WorldTrace) {
+    fn step(
+        &mut self,
+        frame_time: f32,
+        time: f32,
+        gravity: f32,
+        world: &WorldTrace,
+    ) -> Option<ShellBounce> {
         if !self.moving {
-            return;
+            return None;
         }
         let previous = self.origin;
         self.origin += self.velocity * frame_time;
@@ -139,8 +198,10 @@ impl TempModel {
 
         let fall = -frame_time * gravity * self.gravity_scale;
         let trace = world.trace(previous, self.origin);
+        let mut bounce = None;
         if trace.hit() {
             self.origin = previous + self.velocity * (trace.fraction * frame_time);
+            let speed = self.velocity.z.abs();
             let mut damp = GRAVITY_DAMP;
             // Landing slowly on a floor ends the motion.
             if trace.normal.z > FLOOR_NORMAL
@@ -151,6 +212,7 @@ impl TempModel {
                 self.moving = false;
                 self.angles.x = 0.0;
                 self.angles.z = 0.0;
+                self.die = self.die.min(time + REST_FADE);
             }
             if damp != 0.0 {
                 let into = self.velocity.dot(trace.normal);
@@ -161,11 +223,25 @@ impl TempModel {
                 self.velocity *= damp;
                 self.angles *= SPIN_DAMP;
             }
+            if self.bounce != BOUNCE_NULL {
+                // First bounce always; then about one in three, matching
+                // `CL_TempEntPlaySound` for shell casings.
+                let play = self.hits == 0 || (speed >= 200.0 && self.hits % 3 == 0);
+                self.hits += 1;
+                if play {
+                    bounce = Some(ShellBounce {
+                        origin: self.origin,
+                        bounce: self.bounce,
+                        speed,
+                    });
+                }
+            }
         }
 
         if self.moving {
             self.velocity.z += fall;
         }
+        bounce
     }
 }
 

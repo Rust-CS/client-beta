@@ -1,4 +1,12 @@
-use std::{error::Error, net::SocketAddr, sync::Arc};
+use std::{
+    error::Error,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use crate::settings::{Effect, mouse_key};
 
@@ -140,9 +148,19 @@ impl<'a> Shell<'a> {
         options: &'a Options,
         app: Option<App>,
     ) -> Self {
+        let mut menu = Menu::load(files.clone(), hover, options.settings.clone());
+        let menu_open = app.is_none();
+        // When enabled (cvar 0), stock GameUI opens the server browser on boot.
+        if menu_open
+            && options.window.is_none()
+            && options.options_tab.is_none()
+            && options.settings.borrow().get("ui_disable_auto_browser") == "0"
+        {
+            menu.open_utility(crate::menu::UtilityKind::Servers);
+        }
         Self {
-            menu: Menu::load(files.clone(), hover, options.settings.clone()),
-            menu_open: app.is_none(),
+            menu,
+            menu_open,
             files,
             options,
             app,
@@ -238,6 +256,70 @@ impl<'a> Shell<'a> {
             .borrow_mut()
             .print(&format!("Connecting to {address}…"));
         Ok(())
+    }
+
+    /// Spawn an external ReHLDS/HLDS next to the install, then connect to LAN.
+    fn create_server(&mut self, map: &str) -> Result<(), Box<dyn Error>> {
+        let map = map.trim_end_matches(".bsp");
+        let Some(game_dir) = self.files.game_dir() else {
+            self.options
+                .settings
+                .borrow_mut()
+                .print("Create Server: game directory unknown.");
+            return Ok(());
+        };
+        let Some(binary) = find_dedicated_server(game_dir) else {
+            self.options.settings.borrow_mut().print(
+                "Create Server: no ReHLDS/HLDS binary found next to the game install \
+                 (looked for hlds_run, hlds_linux, hlds.exe, rehlds).",
+            );
+            return Ok(());
+        };
+        let work_dir = binary
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let game = game_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("cstrike");
+        self.options.settings.borrow_mut().print(&format!(
+            "Starting dedicated server ({}) map {map}…",
+            binary.display()
+        ));
+        let mut command = Command::new(&binary);
+        command
+            .current_dir(&work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .args([
+                "-game",
+                game,
+                "+maxplayers",
+                "10",
+                "+sv_lan",
+                "1",
+                "+map",
+                map,
+            ]);
+        match command.spawn() {
+            Ok(child) => {
+                // Detach: keep the process alive after RustClient exits.
+                std::mem::forget(child);
+            }
+            Err(error) => {
+                self.options
+                    .settings
+                    .borrow_mut()
+                    .print(&format!("Could not start dedicated server: {error}"));
+                return Ok(());
+            }
+        }
+        // Brief settle so the listen socket is up before connect.
+        thread::sleep(Duration::from_millis(800));
+        let address: SocketAddr = "127.0.0.1:27015".parse()?;
+        self.connect(address)
     }
 
     fn poll_connect(&mut self) -> Result<(), Box<dyn Error>> {
@@ -339,6 +421,7 @@ impl<'a> Shell<'a> {
             }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
+            Action::Command(Effect::CreateServer(map)) => self.create_server(&map)?,
             Action::Command(Effect::Reconnect) => {
                 let address = self
                     .app
@@ -363,6 +446,11 @@ impl<'a> Shell<'a> {
                     app.suspend_input();
                     self.menu_open = !self.menu_open;
                     self.menu.reset();
+                }
+            }
+            Action::Command(Effect::ToggleMute(score_id)) => {
+                if let Some(app) = &mut self.app {
+                    app.toggle_voice_mute(score_id);
                 }
             }
             Action::Command(Effect::Forward(command)) => {
@@ -405,6 +493,17 @@ impl<'a> Shell<'a> {
 
     fn handle_local_command(&mut self, command: &str) -> bool {
         match command {
+            "__mic_test" => {
+                if let Some(app) = &mut self.app {
+                    app.play_mic_test();
+                } else {
+                    let sound = crate::sound::Sound::start(self.files.clone());
+                    sound.play_mic_test();
+                    // Keep the mixer thread alive for the short tone.
+                    std::mem::forget(sound);
+                }
+                true
+            }
             "buy" | "buyequip" => {
                 if let Some(app) = &mut self.app {
                     app.suspend_input();
@@ -438,8 +537,14 @@ impl<'a> Shell<'a> {
                     false
                 }
             }
-            "spec_menu" | "specmode" => {
-                if let Some(app) = &mut self.app {
+            "spec_menu" => {
+                if let Some(app) = &mut self.app
+                    && let Some(live) = app.live_hud_mut()
+                {
+                    live.spec_menu_open = !live.spec_menu_open;
+                    true
+                } else if let Some(app) = &mut self.app {
+                    // Fallback: VGUI Spectator.res page when not in-game observing.
                     app.suspend_input();
                     self.menu_open = false;
                     self.menu.open_spectator();
@@ -448,8 +553,51 @@ impl<'a> Shell<'a> {
                     false
                 }
             }
+            _ if command.to_ascii_lowercase().starts_with("record ")
+                || command.eq_ignore_ascii_case("stop") =>
+            {
+                self.handle_demo_record(command)
+            }
             _ => false,
         }
+    }
+
+    fn handle_demo_record(&mut self, command: &str) -> bool {
+        let lower = command.to_ascii_lowercase();
+        if lower == "stop" {
+            let message = match self.app.as_mut().map(App::stop_demo_record) {
+                Some(Ok(true)) => "Demo recording finished.".into(),
+                Some(Ok(false)) => "Not recording.".into(),
+                Some(Err(error)) => format!("Demo stop failed: {error}"),
+                None => "Not recording.".into(),
+            };
+            self.options.settings.borrow_mut().print(&message);
+            return true;
+        }
+        let Some(name) = lower.strip_prefix("record ").map(str::trim) else {
+            return false;
+        };
+        let name = if name.ends_with(".dem") {
+            name.to_owned()
+        } else {
+            format!("{name}.dem")
+        };
+        let game = self
+            .files
+            .game_dir()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("cstrike")
+            .to_owned();
+        let message = match self.app.as_mut() {
+            Some(app) => match app.start_demo_record(&name, &game) {
+                Ok(()) => format!("Recording to {name}"),
+                Err(error) => format!("record failed: {error}"),
+            },
+            None => "record: join a server first".into(),
+        };
+        self.options.settings.borrow_mut().print(&message);
+        true
     }
 }
 
@@ -504,8 +652,7 @@ impl ApplicationHandler for Shell<'_> {
         if !self.menu.game_ui_open() && self.handle_overlay_binding(&event, event_loop) {
             return;
         }
-        let had_overlay =
-            self.menu_open || self.menu.utility_open() || self.menu.game_ui_open();
+        let had_overlay = self.menu_open || self.menu.utility_open() || self.menu.game_ui_open();
         let dpi = self
             .window
             .as_ref()
@@ -544,7 +691,15 @@ impl ApplicationHandler for Shell<'_> {
                 .app
                 .as_ref()
                 .map_or_else(Session::default, App::session);
-            if let Some(action) = self.menu.event(&event, session)
+            let action = self.menu.event(&event, session);
+            if matches!(
+                event,
+                WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
+            ) && let Some(window) = &self.window
+            {
+                window.set_cursor(self.menu.cursor());
+            }
+            if let Some(action) = action
                 && let Err(error) = self.apply(action, event_loop)
             {
                 let message = format!("Menu: {error}");
@@ -553,6 +708,12 @@ impl ApplicationHandler for Shell<'_> {
                 self.menu.notice(message.clone());
                 self.menu.status(Some(message));
             }
+        }
+        if matches!(event, WindowEvent::RedrawRequested)
+            && let Some(action) = self.menu.poll()
+            && let Err(error) = self.apply(action, event_loop)
+        {
+            self.menu.notice(format!("Menu: {error}"));
         }
         if matches!(event, WindowEvent::RedrawRequested)
             && let Err(error) = self.poll_connect()
@@ -617,10 +778,7 @@ impl ApplicationHandler for Shell<'_> {
             self.menu.open_motd(&title, &body);
         }
         if self.app.as_ref().is_some_and(App::session_failed) {
-            let reconnect = self
-                .app
-                .as_ref()
-                .and_then(App::reconnect_address);
+            let reconnect = self.app.as_ref().and_then(App::reconnect_address);
             match self.leave_game() {
                 Ok(()) => {
                     if let Some(address) = reconnect {
@@ -635,8 +793,7 @@ impl ApplicationHandler for Shell<'_> {
                             self.menu.status(Some(message));
                         }
                     } else {
-                        self.menu
-                            .status(Some("LAN session ended. See log.".into()));
+                        self.menu.status(Some("LAN session ended. See log.".into()));
                     }
                 }
                 Err(error) => {
@@ -662,4 +819,25 @@ impl ApplicationHandler for Shell<'_> {
             window.request_redraw();
         }
     }
+}
+
+/// Locate a dedicated server binary beside or above the cstrike/valve dir.
+fn find_dedicated_server(game_dir: &Path) -> Option<PathBuf> {
+    let names = ["hlds_run", "hlds_linux", "rehlds", "hlds.exe", "hlds"];
+    let mut dirs = vec![game_dir.to_path_buf()];
+    if let Some(parent) = game_dir.parent() {
+        dirs.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            dirs.push(grand.to_path_buf());
+        }
+    }
+    for dir in dirs {
+        for name in names {
+            let path = dir.join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
 }

@@ -21,9 +21,10 @@ use crate::light_styles::LightStyles;
 use crate::lightmaps::LightmapAtlas;
 use crate::live::{Input as LiveInput, Live, button, player_is_playable};
 use crate::live_hud::{PlayerStatus, RadarBlip, say_command, say_team_command};
-use protocol::state::Fields;
 use crate::mesh::Mesh;
-use crate::player_move::{MoveInput, MoveVars, Player, Solids};
+use crate::player_move::{
+    MAX_PHYSENT_BRUSHES, MAX_PHYSENT_PLAYERS, MoveInput, MoveVars, Player, Solids,
+};
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
 use crate::settings::{Client, Effect, mouse_key};
 use crate::sky::SkyBox;
@@ -34,6 +35,7 @@ use crate::textures::Image;
 use crate::weapons::{Shooter, WeaponInput, Weapons};
 use crate::world_light::WorldLight;
 use crate::world_trace::WorldTrace;
+use protocol::state::Fields;
 use studio::pose::AnimationState;
 
 /// Stock mouse yaw and pitch per count, multiplied by sensitivity.
@@ -177,6 +179,7 @@ fn chase_origin(
         origin: focus,
         pitch,
         yaw,
+        roll: 0.0,
     };
     // Trace backward from the focus along the view (same idea as V_GetChaseOrigin).
     let back = -look.forward();
@@ -240,7 +243,10 @@ fn look_at(from: Vec3, to: Vec3) -> Option<(f32, f32)> {
     } else {
         return None;
     };
-    let pitch = (-delta.z).atan2(flat.length()).to_degrees().clamp(-30.0, 60.0);
+    let pitch = (-delta.z)
+        .atan2(flat.length())
+        .to_degrees()
+        .clamp(-30.0, 60.0);
     Some((pitch, yaw))
 }
 
@@ -283,8 +289,7 @@ fn apply_spectator_camera(
     let reset = state.spec_key != key;
     state.spec_key = key;
 
-    let (feet, entity_angles) =
-        spectator_feet(demo, data, target, seconds, state.spec_focus);
+    let (feet, entity_angles) = spectator_feet(demo, data, target, seconds, state.spec_focus);
     state.spec_focus = Some(feet);
 
     let wanted_height = spectator_eye_height(target);
@@ -359,6 +364,7 @@ fn apply_spectator_camera(
             origin: focus,
             pitch,
             yaw,
+            roll: 0.0,
         };
         let desired = focus - look.forward() * dist;
         camera.origin = settle_spec_origin(state, desired, reset, SPEC_ORIGIN_RATE, dt);
@@ -408,6 +414,7 @@ fn apply_spectator_camera(
                 origin: map_focus,
                 pitch: camera.pitch,
                 yaw: camera.yaw,
+                roll: 0.0,
             };
             let desired = map_focus - look.forward() * 200.0;
             camera.origin = settle_spec_origin(state, desired, reset, SPEC_ORIGIN_RATE, dt);
@@ -509,6 +516,9 @@ pub struct ViewMotion {
     bob: f32,
     last_time: Option<f32>,
     last_forward: Option<Vec3>,
+    /// Brief downward dip after a landing (`player.landed` / ground contact).
+    land_dip: f32,
+    was_on_ground: bool,
 }
 
 impl ViewMotion {
@@ -522,6 +532,14 @@ impl ViewMotion {
         let difference = forward - *previous;
         *previous = (*previous + difference * (dt * 5.0 * difference.length().max(1.0)).min(1.0))
             .normalize_or_zero();
+        if player.landed > 0.0 || (!self.was_on_ground && player.on_ground) {
+            let impact = (player.landed / 200.0).clamp(0.35, 1.0);
+            self.land_dip = -6.0 * impact;
+        }
+        self.was_on_ground = player.on_ground;
+        if self.land_dip < 0.0 {
+            self.land_dip = (self.land_dip + dt * 28.0).min(0.0);
+        }
         if player.on_ground {
             // cl_bobcycle 0.8, cl_bobup 0.5, cl_bob 0.01
             self.cycle = (self.cycle + dt) % 0.8;
@@ -529,7 +547,7 @@ impl ViewMotion {
             self.bob = (player.velocity.truncate().length() * 0.01 * (0.3 + 0.7 * phase.sin()))
                 .clamp(-7.0, 4.0);
         }
-        forward * (0.4 * self.bob) + Vec3::Z * (self.bob - 1.0) - difference * 5.0
+        forward * (0.4 * self.bob) + Vec3::Z * (self.bob - 1.0 + self.land_dip) - difference * 5.0
     }
 }
 
@@ -542,6 +560,7 @@ pub struct MapState {
     pub sprites: SpriteScene,
     pub world_light: WorldLight,
     pub world_trace: WorldTrace,
+    pub pvs: crate::pvs::Pvs,
     pub effects: Effects,
     /// The local player's guns, when walking a map.
     pub weapons: Option<Weapons>,
@@ -571,6 +590,8 @@ pub struct LivePlayer {
     samples: usize,
     jump_held: bool,
     firing: bool,
+    /// Live `cl_dynamiccrosshair` gap (pixels), eases with fire / rest.
+    crosshair_gap: f32,
     last_sound_command: u32,
     /// Previous viewmodel sequence for a short blend into the new pose.
     view_blend: Option<ViewBlend>,
@@ -702,7 +723,9 @@ impl MapState {
             }
         }
         let punch = weapons.punch();
-        self.view_model = weapons.view_model(eyes, shooter.angles + punch, time, &self.studio);
+        let right_hand = self.settings.borrow().get("cl_righthand") != "0";
+        self.view_model =
+            weapons.view_model(eyes, shooter.angles + punch, time, &self.studio, right_hand);
         punch
     }
 
@@ -712,6 +735,8 @@ impl MapState {
         camera: &mut Camera,
         movement: MoveInput,
         buttons: u16,
+        impulse: u8,
+        fps: f32,
     ) -> Result<f32, Box<dyn Error>> {
         let Some(live) = &mut self.live else {
             return Ok(self.update(seconds, camera));
@@ -728,9 +753,22 @@ impl MapState {
                 forward,
                 side,
                 buttons,
+                impulse,
             },
         )?;
         self.live_player.firing = buttons & button::ATTACK != 0;
+        {
+            let gap = &mut self.live_player.crosshair_gap;
+            if *gap <= 0.0 {
+                *gap = 6.0;
+            }
+            // Per-tick ease: opens while holding fire, settles when idle.
+            if self.live_player.firing && self.live_player.playable {
+                *gap = (*gap + 0.55).min(14.0);
+            } else {
+                *gap = (*gap - 0.35).max(4.0);
+            }
+        }
         for (name, pitch, volume) in live.hud.take_sounds() {
             self.effects.play(
                 &name,
@@ -749,7 +787,11 @@ impl MapState {
         let (sequence, body, anim_time) = live.weapon_anim;
         let weapon_sequence = usize::from(sequence);
         let state = &mut self.live_player;
-        let solids = Self::movement_solids(&self.world_trace, &self.entities);
+        let solids = Self::movement_solids_with_players(
+            &self.world_trace,
+            &self.entities,
+            Self::solid_players(demo),
+        );
         let server = &demo.client().move_vars;
         let vars = MoveVars {
             gravity: server.gravity,
@@ -821,27 +863,39 @@ impl MapState {
             state.punch = Vec3::from_array(data.vec3("punchangle"));
             state.playable = player_is_playable(data);
             camera.origin = state.origin + state.eye_offset;
-            let target = spectator_target(demo, data, view_entity)
-                .and_then(|entity| {
-                    let index = u8::try_from(entity.number).ok()?;
-                    demo.client()
-                        .user_info
-                        .get(&index.checked_sub(1)?)
-                        .and_then(|info| info_value(info, "name"))
-                        .map(str::to_owned)
-                })
-                .unwrap_or_default();
+            let target_id = spectator_target(demo, data, view_entity)
+                .and_then(|entity| u8::try_from(entity.number).ok())
+                .unwrap_or(0);
+            let target = if target_id > 0 {
+                demo.client()
+                    .user_info
+                    .get(&target_id.saturating_sub(1))
+                    .and_then(|info| info_value(info, "name"))
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mode = data.i32("iuser1");
             live.hud.set_status(PlayerStatus {
                 health: state.health,
                 playable: state.playable,
-                spectator_mode: data.i32("iuser1"),
+                spectator_mode: mode,
                 spectator_target: target,
+                spectator_target_id: target_id,
                 fov: {
                     let fov = data.f32("fov");
                     if fov > 1.0 { fov } else { 90.0 }
                 },
                 health_flash_until: None,
             });
+            if state.playable || mode == 0 {
+                live.hud.spec_menu_open = false;
+            }
+            if !live.map_name.is_empty() {
+                live.hud.set_map_label(&live.map_name);
+                live.hud.load_overview(&live.files, &live.map_name);
+            }
         }
         let view_origin = [camera.origin.x, camera.origin.y, camera.origin.z];
         live.hud.resolve_damage(view_origin, camera.yaw);
@@ -850,16 +904,16 @@ impl MapState {
             let forward = Vec3::new(yaw.cos(), yaw.sin(), 0.0);
             let right = Vec3::new(-yaw.sin(), yaw.cos(), 0.0);
             let origin = Vec3::from_array(view_origin);
-            let local_id = demo.client().server.as_ref().map_or(1, |server| {
-                server.player_number.saturating_add(1)
-            });
+            let local_id = demo
+                .client()
+                .server
+                .as_ref()
+                .map_or(1, |server| server.player_number.saturating_add(1));
             live.hud.set_local_location(local_id);
             let local_team = live.hud.team_of(local_id).map(str::to_owned);
             let mut blips = Vec::new();
             for entity in demo.client().entities() {
-                if entity.number == 0
-                    || entity.number > 32
-                    || entity.number == u16::from(local_id)
+                if entity.number == 0 || entity.number > 32 || entity.number == u16::from(local_id)
                 {
                     continue;
                 }
@@ -907,8 +961,52 @@ impl MapState {
                     hostage: true,
                 });
             }
+            live.hud.radar_enabled = self.settings.borrow().get("hud_radar") != "0";
+            live.hud.radar_solid = self.settings.borrow().get("cl_radartype") != "0";
             live.hud.set_radar(blips);
+            live.hud.set_overview_focus(None);
+        } else if !state.playable && live.hud.status.spectator_mode != 0 {
+            // Overview blips: living players + bomb / hostages.
+            let target = live.hud.status.spectator_target_id;
+            let mut blips = Vec::new();
+            let mut focus = None;
+            for entity in demo.client().entities() {
+                if entity.number == 0 || entity.number > 32 {
+                    continue;
+                }
+                let id = entity.number as u8;
+                if live.hud.team_of(id).is_none() {
+                    continue;
+                }
+                let kind = if live
+                    .hud
+                    .team_of(id)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("CT"))
+                {
+                    1
+                } else {
+                    0
+                };
+                blips.push((entity.origin[0], entity.origin[1], kind, id == target));
+                if live.hud.carries_bomb(id) {
+                    blips.push((entity.origin[0], entity.origin[1], 2, false));
+                }
+                if id == target {
+                    focus = Some((entity.origin[0], entity.origin[1], entity.angles[1]));
+                }
+            }
+            let (bomb, hostages) = live.hud.objective_origins();
+            if let Some(pos) = bomb {
+                blips.push((pos[0], pos[1], 2, false));
+            }
+            for pos in hostages {
+                blips.push((pos[0], pos[1], 3, false));
+            }
+            live.hud.set_overview_blips(blips);
+            live.hud.set_overview_focus(focus);
         }
+        let mode = self.settings.borrow().number("net_graph").clamp(0.0, 3.0) as u8;
+        live.sync_net_graph(mode, fps);
         let mut model_offset = Vec3::ZERO;
         if state.playable {
             if let Some(mut predicted) = state.authoritative.clone() {
@@ -943,6 +1041,7 @@ impl MapState {
             anim_time,
             seconds,
         );
+        let right_hand = self.settings.borrow().get("cl_righthand") != "0";
         self.view_model = model.filter(|_| state.playable).map(|model| ModelEntity {
             model,
             origin: camera.origin + model_offset,
@@ -963,6 +1062,7 @@ impl MapState {
             transition,
             number: None,
             view_model: true,
+            mirror_view: right_hand,
             render: Default::default(),
         });
         Ok(self.update(seconds, camera))
@@ -973,23 +1073,30 @@ impl MapState {
             .live
             .as_ref()
             .map(|live| live.hud.shake_offset())
-            .unwrap_or(([0.0; 3], [0.0; 2]));
+            .unwrap_or(([0.0; 3], [0.0; 3]));
         Camera {
-            origin: camera.origin
-                + Vec3::new(shake_origin[0], shake_origin[1], shake_origin[2]),
+            origin: camera.origin + Vec3::new(shake_origin[0], shake_origin[1], shake_origin[2]),
             pitch: camera.pitch + self.live_player.punch.x + shake_angles[0],
             yaw: camera.yaw + self.live_player.punch.y + shake_angles[1],
+            roll: camera.roll + shake_angles[2],
         }
     }
 
     /// The crosshair and the classic CS 1.6 play HUD.
     fn hud(&self, size: [f32; 2]) -> Vec<HudRect> {
         let settings = self.settings.borrow();
-        let style = (settings.number("crosshair_size"), settings.color());
+        let style = (settings.crosshair_scale(), settings.color());
         if let Some(live) = &self.live {
             let mut rects = if self.live_player.playable && !live.hud.hide_crosshair() {
-                // Slightly open the crosshair while firing, like cl_dynamiccrosshair.
-                let gap = if self.live_player.firing { 10.0 } else { 6.0 };
+                let gap = if settings.get("cl_dynamiccrosshair") == "1" {
+                    if self.live_player.crosshair_gap > 0.0 {
+                        self.live_player.crosshair_gap
+                    } else {
+                        6.0
+                    }
+                } else {
+                    6.0
+                };
                 crosshair(size, gap, style)
             } else {
                 Vec::new()
@@ -1032,9 +1139,9 @@ impl MapState {
             brushes: entities
                 .list
                 .iter()
-                // Traces do not turn models, so turned ones are left out.
-                .filter(|entity| entity.solid && !entity.hidden && entity.angles == Vec3::ZERO)
-                .map(|entity| (entity.model, entity.collision_origin))
+                .filter(|entity| entity.solid && !entity.hidden)
+                .map(|entity| (entity.model, entity.collision_origin, entity.angles))
+                .take(MAX_PHYSENT_BRUSHES)
                 .collect(),
             ladders: entities
                 .list
@@ -1058,14 +1165,55 @@ impl MapState {
                 .list
                 .iter()
                 .filter(|entity| {
-                    entity.solid
-                        && !entity.hidden
-                        && entity.angles == Vec3::ZERO
-                        && entity.push_velocity != Vec3::ZERO
+                    entity.solid && !entity.hidden && entity.push_velocity != Vec3::ZERO
                 })
-                .map(|entity| (entity.model, entity.collision_origin, entity.push_velocity))
+                .map(|entity| {
+                    (
+                        entity.model,
+                        entity.collision_origin,
+                        entity.angles,
+                        entity.push_velocity,
+                    )
+                })
                 .collect(),
+            players: Vec::new(),
         }
+    }
+
+    /// Like `movement_solids`, plus other players as AABB physents
+    /// (`CL_SetSolidPlayers`).
+    pub fn movement_solids_with_players<'a>(
+        world: &'a WorldTrace,
+        entities: &BrushEntities,
+        mut players: Vec<(Vec3, bool)>,
+    ) -> Solids<'a> {
+        let mut solids = Self::movement_solids(world, entities);
+        if players.len() > MAX_PHYSENT_PLAYERS {
+            let drop = players.len() - MAX_PHYSENT_PLAYERS;
+            players.drain(0..drop);
+        }
+        solids.players = players;
+        solids
+    }
+
+    /// Other clients as physents for prediction (`CL_SetSolidPlayers`).
+    fn solid_players(demo: &DemoPlayer) -> Vec<(Vec3, bool)> {
+        let local = demo
+            .client()
+            .server
+            .as_ref()
+            .map(|server| u16::from(server.player_number) + 1);
+        demo.client()
+            .entities()
+            .filter(|entity| {
+                entity.number >= 1
+                    && entity.number <= 32
+                    && Some(entity.number) != local
+                    && entity.solid != 0
+                    && entity.model_index != 0
+            })
+            .map(|entity| (Vec3::from_array(entity.origin), entity.use_hull == 1))
+            .collect()
     }
 
     /// Moves time on to `seconds` since the map started. A demo playing
@@ -1111,6 +1259,7 @@ impl MapState {
                     transition: None,
                     number: None,
                     view_model: false,
+                    mirror_view: false,
                     render: Default::default(),
                 });
             }
@@ -1131,6 +1280,13 @@ impl MapState {
             self.light_styles.set(usize::from(style), &pattern);
         }
         let time = demo.client_time(seconds);
+        if let Some(live) = &self.live {
+            let kind = live.hud.weather();
+            if kind != 0 {
+                self.effects.weather(camera.origin, kind, time);
+            }
+        }
+        let min_models = self.settings.borrow().get("cl_minmodels") != "0";
         demo.place_entities(
             time,
             &self.world_trace,
@@ -1138,6 +1294,7 @@ impl MapState {
             &mut self.entities,
             &mut self.studio,
             &mut self.sprites,
+            min_models,
         );
         if let Some(view) = demo.camera(seconds) {
             *camera = view;
@@ -1147,24 +1304,61 @@ impl MapState {
 
     /// Draws the map as `camera` sees it at `seconds` since the map started.
     pub fn render(&mut self, renderer: &mut Renderer, camera: &Camera, seconds: f32) {
-        let (base_fov, wide, volume, vsync) = {
+        let (base_fov, wide, volume, vsync, logofile, logocolor) = {
             let settings = self.settings.borrow();
             (
                 settings.number("fov"),
                 settings.get("cl_widescreen_fov") == "1",
                 settings.number("volume"),
                 settings.vsync(),
+                settings.get("cl_logofile").to_owned(),
+                settings.get("cl_logocolor").to_owned(),
             )
         };
+        if let Some(live) = &self.live {
+            self.effects
+                .decals
+                .ensure_spray(&live.files, &mut self.sprites, &logofile, &logocolor);
+            for (&player, wad) in &live.peer_sprays {
+                self.effects
+                    .decals
+                    .set_peer_spray(player, wad, &mut self.sprites);
+            }
+            // Xash `CL_UpdateFlashlight` for the local EF_DIMLIGHT beam.
+            if live.hud.flashlight_on() {
+                self.effects.dlights.update_flashlight(
+                    crate::dlights::LOCAL_FLASHLIGHT_KEY,
+                    camera.origin,
+                    camera.forward(),
+                    seconds,
+                    &self.world_trace,
+                );
+            }
+        }
         let server_fov = self
             .demo
             .as_ref()
             .and_then(|demo| demo.client().client_data())
             .map(|data| data.f32("fov"))
             .filter(|&fov| fov > 1.0 && fov < 150.0);
-        let fov = server_fov.unwrap_or(base_fov);
-        let aspect = renderer.aspect();
-        let fov = if wide && server_fov.is_none() {
+        let scoped = self
+            .weapons
+            .as_ref()
+            .is_some_and(crate::weapons::Weapons::scoped);
+        let fov = if scoped {
+            40.0
+        } else {
+            server_fov.unwrap_or(base_fov)
+        };
+        let aspect = {
+            let settings = self.settings.borrow();
+            match settings.get("vid_aspect") {
+                "4:3" => 4.0 / 3.0,
+                "16:9" => 16.0 / 9.0,
+                _ => renderer.aspect(),
+            }
+        };
+        let fov = if wide && server_fov.is_none() && !scoped {
             (2.0 * ((fov.to_radians() * 0.5).tan() * aspect * 0.75).atan()).to_degrees()
         } else {
             fov
@@ -1172,6 +1366,19 @@ impl MapState {
         renderer.set_vsync(vsync);
         if let Some(sound) = &self.effects.sound {
             sound.set_volume(volume);
+            let settings = self.settings.borrow();
+            let voice_scale = settings.number("voice_scale") * settings.number("voice_volume");
+            sound.set_voice_scale(voice_scale);
+            sound.set_suit_volume(settings.number("suitvolume"));
+            sound.set_music_volume(settings.number("mp3volume"));
+            sound.set_high_quality(settings.get("hisound") != "0");
+            drop(settings);
+            if let Some(live) = &mut self.live {
+                sound.set_room_type(live.room_type);
+                for (player, samples, rate) in live.pending_voice.drain(..) {
+                    sound.play_voice_pcm(usize::from(player), &samples, rate);
+                }
+            }
         }
         let eye = camera.origin;
         let forward = camera.forward();
@@ -1184,12 +1391,27 @@ impl MapState {
             view_projection: camera.view_projection(aspect, fov),
         };
 
-        let visible = self.entities.visible(seconds, eye, forward);
-        let light_styles = self.light_styles.values(seconds);
-        let lights = self
-            .effects
-            .dlights
-            .active(seconds);
+        self.pvs.mark(eye);
+        let mut visible = self.entities.visible(seconds, eye, forward);
+        visible.retain(|slot| {
+            let entity = &self.entities.list[slot.entity];
+            let (mins, maxs) = entity.world_aabb();
+            self.pvs.box_visible(mins, maxs)
+        });
+        let mut light_styles = self.light_styles.values(seconds);
+        // Night vision: raise light-style multipliers (approx. brighter ambient).
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.hud.nightvision())
+        {
+            for value in &mut light_styles {
+                *value = (*value).saturating_add(180).min(550);
+            }
+        }
+        let lights = self.effects.dlights.active(seconds);
+        let world_lights = self.effects.dlights.active_dynamic(seconds);
+        let pvs = &self.pvs;
         let (studio, attachments) = self.studio.draws(
             seconds,
             &self.world_light,
@@ -1197,6 +1419,12 @@ impl MapState {
             eye,
             forward,
             &lights,
+            |origin| {
+                pvs.point_visible(origin) || {
+                    let pad = Vec3::splat(32.0);
+                    pvs.box_visible(origin - pad, origin + pad)
+                }
+            },
         );
         self.effects
             .studio_events(&self.studio, &attachments, seconds, &mut self.sprites);
@@ -1236,16 +1464,29 @@ impl MapState {
                 bsp::contents::LAVA => [0.88, 0.24, 0.04, 0.35],
                 _ => [0.36, 0.25, 0.12, 0.28],
             };
-            hud.insert(
-                0,
-                HudRect {
-                    min: [0.0, 0.0],
-                    max: size,
-                    color,
-                },
-            );
+            hud.insert(0, HudRect::solid([0.0, 0.0], size, color));
         }
 
+        let hud_atlas = self.live.as_ref().and_then(|live| live.hud.sprite_atlas());
+        let overview_atlas = self
+            .live
+            .as_ref()
+            .and_then(|live| live.hud.overview_atlas());
+        let fog = self
+            .live
+            .as_ref()
+            .and_then(|live| live.hud.world_fog())
+            .or_else(|| {
+                self.solids().liquid(eye).map(|liquid| {
+                    let color = match liquid {
+                        bsp::contents::SLIME => [0.16, 0.32, 0.04],
+                        bsp::contents::LAVA => [0.88, 0.24, 0.04],
+                        _ => [0.12, 0.22, 0.28],
+                    };
+                    (color, 2.5)
+                })
+            })
+            .unwrap_or(([0.0; 3], 0.0));
         renderer.render(&FrameInput {
             view_projection: view.view_projection,
             eye,
@@ -1259,6 +1500,11 @@ impl MapState {
             translucent: &translucent,
             particles: &particles,
             hud: &hud,
+            hud_atlas,
+            overview_atlas,
+            dlights: &world_lights,
+            fog,
+            pvs: &self.pvs,
         });
     }
 }
@@ -1329,7 +1575,7 @@ pub fn check(
                     buttons |= button;
                 }
             }
-            let draw_time = map.update_live(time, &mut camera, movement, buttons)?;
+            let draw_time = map.update_live(time, &mut camera, movement, buttons, 0, 0.0)?;
             if walking.is_none() && map.live_player.playable {
                 initial = map.live_player.origin;
                 walking = Some(time);
@@ -1448,6 +1694,8 @@ pub struct App {
     start_seconds: f32,
     fps_window_start: Instant,
     fps_frames: u32,
+    /// Smoothed FPS for `net_graph` / title.
+    fps_display: f32,
     /// The player walking the map; none while a demo plays.
     player: Option<Player>,
     /// Flies through walls instead of walking.
@@ -1457,6 +1705,8 @@ pub struct App {
     step_time: f32,
     /// A weapon slot picked since the last frame.
     selected: Option<usize>,
+    /// Pending `usercmd_t.impulse` for the next live move.
+    pending_impulse: u8,
     session_failed: bool,
 }
 
@@ -1483,6 +1733,7 @@ impl App {
             renderer: None,
             held_keys: HashMap::new(),
             command: None,
+            pending_impulse: 0,
             mouse_captured: false,
             mouse_uses_raw: true,
             previous_motion: [0.0; 2],
@@ -1492,6 +1743,7 @@ impl App {
             start_seconds,
             fps_window_start: now,
             fps_frames: 0,
+            fps_display: 0.0,
             player,
             noclip: false,
             move_vars: MoveVars::default(),
@@ -1522,14 +1774,40 @@ impl App {
         crate::menu::Session { active: true }
     }
 
-    pub fn player_roster(&self) -> Vec<(String, String, i16, i16)> {
+    /// Score slot, name, team, K/D, and whether that player is muted locally.
+    pub fn player_roster(&self) -> Vec<(u8, String, String, i16, i16, bool)> {
         let Some(live) = &self.map.live else {
             return Vec::new();
         };
         let Some(demo) = &self.map.demo else {
             return Vec::new();
         };
-        live.hud.roster(demo.client())
+        live.hud
+            .roster(demo.client())
+            .into_iter()
+            .map(|(id, name, team, frags, deaths)| {
+                let muted = id
+                    .checked_sub(1)
+                    .is_some_and(|slot| live.voice.is_muted(slot));
+                (id, name, team, frags, deaths, muted)
+            })
+            .collect()
+    }
+
+    pub fn toggle_voice_mute(&mut self, score_id: u8) {
+        let Some(live) = &mut self.map.live else {
+            return;
+        };
+        let Some(slot) = score_id.checked_sub(1) else {
+            return;
+        };
+        live.voice.toggle_muted(slot);
+    }
+
+    pub fn play_mic_test(&self) {
+        if let Some(sound) = &self.map.effects.sound {
+            sound.play_mic_test();
+        }
     }
 
     pub fn session_failed(&self) -> bool {
@@ -1543,6 +1821,37 @@ impl App {
             .as_ref()
             .filter(|live| live.needs_reconnect())
             .map(Live::address)
+    }
+
+    pub fn start_demo_record(&mut self, path: &str, game: &str) -> Result<(), Box<dyn Error>> {
+        let live = self
+            .map
+            .live
+            .as_mut()
+            .ok_or("record: join a server first")?;
+        let map_name = live
+            .map()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("map");
+        live.recorder = Some(crate::demo_record::DemoRecorder::start(
+            std::path::Path::new(path),
+            map_name,
+            game,
+            48,
+        )?);
+        Ok(())
+    }
+
+    pub fn stop_demo_record(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(live) = self.map.live.as_mut() else {
+            return Ok(false);
+        };
+        let Some(recorder) = live.recorder.take() else {
+            return Ok(false);
+        };
+        recorder.finish()?;
+        Ok(true)
     }
 
     pub fn live_address(&self) -> Option<std::net::SocketAddr> {
@@ -1728,6 +2037,7 @@ impl App {
     fn use_weapon(&mut self, time: f32, frame_time: f32) -> Vec3 {
         let fire = self.held("+attack");
         let reload = self.held("+reload");
+        let secondary = self.held("+attack2");
         let Some(player) = &mut self.player else {
             return Vec3::ZERO;
         };
@@ -1742,6 +2052,7 @@ impl App {
         let input = WeaponInput {
             fire,
             reload,
+            secondary,
             select: self.selected.take(),
         };
         let punch = self
@@ -1795,6 +2106,7 @@ impl App {
         }
 
         let fps = self.fps_frames as f32 / elapsed.as_secs_f32();
+        self.fps_display = fps;
         let frame_ms = 1000.0 / fps;
         if let Some(window) = &self.window {
             window.set_title(&format!("{} - {fps:.0} fps, {frame_ms:.2} ms", self.title));
@@ -1812,6 +2124,10 @@ impl App {
         self.map.live.as_mut()?.hud.take_motd()
     }
 
+    pub fn live_hud_mut(&mut self) -> Option<&mut crate::live_hud::LiveHud> {
+        self.map.live.as_mut().map(|live| &mut live.hud)
+    }
+
     pub fn forward_command(&mut self, command: &str) -> Result<bool, Box<dyn Error>> {
         if let Some(live) = &mut self.map.live {
             live.command(command)?;
@@ -1823,10 +2139,17 @@ impl App {
 
     fn bound_input(&mut self, key: String, down: bool, repeat: bool) {
         if !down {
+            let was_voice = self
+                .held_keys
+                .get(&key)
+                .is_some_and(|action| action == "+voicerecord");
             self.held_keys.remove(&key);
             let scores = self.held("+showscores");
             if let Some(live) = &mut self.map.live {
                 live.hud.scoreboard = scores;
+                if was_voice {
+                    live.voice.set_transmit(false);
+                }
             }
             return;
         }
@@ -1839,11 +2162,25 @@ impl App {
         match action.as_str() {
             "+forward" | "+back" | "+moveleft" | "+moveright" | "+jump" | "+duck" | "+walk"
             | "+attack" | "+attack2" | "+reload" | "+use" | "+showscores" | "+mlook" | "+left"
-            | "+right" | "+lookup" | "+lookdown" => {
+            | "+right" | "+lookup" | "+lookdown" | "+voicerecord" => {
+                // CS: duck while observing toggles the spectator options panel.
+                if action == "+duck"
+                    && let Some(live) = self.map.live.as_mut()
+                    && !live.hud.status.playable
+                    && live.hud.status.spectator_mode != 0
+                {
+                    live.hud.spec_menu_open = !live.hud.spec_menu_open;
+                    return;
+                }
                 if action == "+showscores"
                     && let Some(live) = &mut self.map.live
                 {
                     live.hud.scoreboard = true;
+                }
+                if action == "+voicerecord"
+                    && let Some(live) = &mut self.map.live
+                {
+                    live.voice.set_transmit(true);
                 }
                 self.held_keys.insert(key, action);
             }
@@ -1857,11 +2194,20 @@ impl App {
                 }
             }
             "noclip" if self.map.live.is_none() => self.toggle_noclip(),
-            action @ ("slot1" | "slot2" | "slot3" | "slot4" | "slot5") => {
+            action @ ("slot1" | "slot2" | "slot3" | "slot4" | "slot5" | "slot6") => {
                 let slot = action.as_bytes()[4] - b'1';
                 let digit = slot + 1;
                 if let Some(live) = &mut self.map.live {
-                    if live.hud.menu_accepts(digit) {
+                    // Spectator options: keys 1–6 map to OBS modes (locked…map chase).
+                    if live.hud.spec_menu_open
+                        && !live.hud.status.playable
+                        && live.hud.status.spectator_mode != 0
+                        && digit >= 1
+                        && digit <= 6
+                    {
+                        let _ = live.command(&format!("specmode {digit}"));
+                        live.hud.spec_menu_open = false;
+                    } else if live.hud.menu_accepts(digit) {
                         if let Err(error) = live.menuselect(digit) {
                             self.map
                                 .settings
@@ -1876,7 +2222,7 @@ impl App {
                             .borrow_mut()
                             .print(&format!("Weapon selection: {error}"));
                     }
-                } else if slot < 3 {
+                } else if (slot as usize) < crate::weapons::Weapons::count() {
                     self.selected = Some(usize::from(slot));
                 }
             }
@@ -1894,17 +2240,16 @@ impl App {
             "invnext" | "invprev" => {
                 let next = action == "invnext";
                 if let Some(live) = &mut self.map.live {
-                    if let Err(error) = live.cycle_weapon(
-                        self.map.demo.as_ref().expect("LAN scene source"),
-                        next,
-                    ) {
+                    if let Err(error) =
+                        live.cycle_weapon(self.map.demo.as_ref().expect("LAN scene source"), next)
+                    {
                         self.map
                             .settings
                             .borrow_mut()
                             .print(&format!("Weapon cycle: {error}"));
                     }
                 } else if self.map.weapons.is_some() {
-                    let count = 3;
+                    let count = crate::weapons::Weapons::count();
                     let current = self.selected.unwrap_or(0);
                     self.selected = Some(if next {
                         (current + 1) % count
@@ -1922,6 +2267,15 @@ impl App {
                 }
             }
             "toggleconsole" | "togglemenu" => {}
+            // Stock binds for client commands that are not implemented yet:
+            // they must not be forwarded to the server.
+            "+commandmenu" | "+moveup" | "+movedown" | "+strafe" | "+klook" | "snapshot"
+            | "quit" | "showbriefing" | "slot7" | "slot8" | "slot9" | "slot10" => {}
+            command if command.starts_with("impulse ") => {
+                if let Ok(value) = command["impulse ".len()..].trim().parse::<u8>() {
+                    self.pending_impulse = value;
+                }
+            }
             command => self.command = self.map.settings.borrow_mut().user_command(command),
         }
     }
@@ -1945,18 +2299,13 @@ impl App {
                 KeyCode::Enter | KeyCode::NumpadEnter => {
                     let team = live.hud.chat_team;
                     live.hud.chat_team = false;
-                    let command = live
-                        .hud
-                        .chat
-                        .take()
-                        .as_deref()
-                        .and_then(|text| {
-                            if team {
-                                say_team_command(text)
-                            } else {
-                                say_command(text)
-                            }
-                        });
+                    let command = live.hud.chat.take().as_deref().and_then(|text| {
+                        if team {
+                            say_team_command(text)
+                        } else {
+                            say_command(text)
+                        }
+                    });
                     if let Some(command) = command
                         && let Err(error) = live.command(&command)
                     {
@@ -1986,6 +2335,15 @@ impl App {
             if code == KeyCode::Escape && live.hud.menu().is_some() {
                 let _ = live.menuselect(0);
                 live.hud.clear_menu();
+                return;
+            }
+            // Spectator Options: O toggles the overview inset (PiP).
+            if code == KeyCode::KeyO
+                && live.hud.spec_menu_open
+                && !live.hud.status.playable
+                && live.hud.status.spectator_mode != 0
+            {
+                live.hud.spec_pip = !live.hud.spec_pip;
                 return;
             }
             let digit = match code {
@@ -2102,7 +2460,15 @@ impl ApplicationHandler for App {
                     let time = (now - self.map_start).as_secs_f32();
                     let input = self.movement_input();
                     let buttons = self.live_buttons();
-                    match self.map.update_live(time, &mut self.camera, input, buttons) {
+                    let impulse = std::mem::take(&mut self.pending_impulse);
+                    match self.map.update_live(
+                        time,
+                        &mut self.camera,
+                        input,
+                        buttons,
+                        impulse,
+                        self.fps_display,
+                    ) {
                         Ok(time) => {
                             let view = self.map.live_view(&self.camera);
                             if let Some(renderer) = &mut self.renderer {
@@ -2133,6 +2499,7 @@ impl ApplicationHandler for App {
                         origin: self.camera.origin,
                         pitch: self.camera.pitch + punch.x,
                         yaw: self.camera.yaw + punch.y,
+                        roll: self.camera.roll,
                     };
                     self.map.render(renderer, &view, seconds);
                 }

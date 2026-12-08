@@ -2,7 +2,7 @@ use glam::camera::rh::{proj, view};
 use glam::{Mat4, Vec3};
 
 const NEAR: f32 = 4.0;
-const FAR: f32 = 16384.0;
+const FAR: f32 = 32768.0;
 const PITCH_LIMIT: f32 = 89.0;
 
 /// A free-flying camera in GoldSrc world space: X forward at yaw 0, Y left,
@@ -12,6 +12,8 @@ pub struct Camera {
     pub origin: Vec3,
     pub pitch: f32,
     pub yaw: f32,
+    /// Degrees about the view forward; used for screen shake roll.
+    pub roll: f32,
 }
 
 impl Camera {
@@ -40,7 +42,12 @@ impl Camera {
         let vertical = 2.0 * (half_horizontal.tan() / aspect).atan();
 
         let projection = proj::directx::perspective(vertical, aspect, NEAR, FAR);
-        let view = view::look_to_mat4(self.origin, self.forward(), Vec3::Z);
+        let forward = self.forward();
+        let right = self.right();
+        let up = right.cross(forward);
+        let (sr, cr) = self.roll.to_radians().sin_cos();
+        let rolled_up = (up * cr + right * sr).normalize_or_zero();
+        let view = view::look_to_mat4(self.origin, forward, rolled_up);
 
         projection * view
     }
@@ -55,6 +62,7 @@ mod tests {
             origin: Vec3::ZERO,
             pitch,
             yaw,
+            roll: 0.0,
         }
     }
 

@@ -14,13 +14,20 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 pub enum Paint {
     Fill(Rect, Color),
     Text(Rect, String, Color, Align, Role),
+    /// Text with every glyph selected: (bounds, value, text color, plate color).
+    /// Text with the byte range highlighted by the last color.
+    Selected(Rect, String, Color, Color, std::ops::Range<usize>),
 }
 
 #[derive(Clone, Copy)]
 pub enum Role {
     Normal,
+    /// List rows and column headers.
+    Small,
     Title,
     Console,
+    /// Frame caption buttons (Marlett "r" close, etc.).
+    Symbol,
 }
 
 #[derive(Default)]
@@ -55,8 +62,10 @@ impl Theme {
     pub fn font(&self, role: Role, height: u32) -> (&'static str, u16) {
         let (name, fallback) = match role {
             Role::Normal => ("Default", 16),
+            Role::Small => ("DefaultSmall", 13),
             Role::Title => ("DefaultLarge", 18),
             Role::Console => ("ConsoleText", 13),
+            Role::Symbol => ("Marlett", 14),
         };
         (
             name,
@@ -183,17 +192,9 @@ impl<'a> Widgets<'a> {
         }
     }
 
-    fn bevel(&mut self, bounds: Rect, name: &str, down: bool) {
-        let light = self
-            .theme
-            .colors(&["Border.Bright", "BorderBright"], [136, 145, 128, 255]);
-        let dark = self
-            .theme
-            .colors(&["Border.Dark", "BorderDark"], [40, 46, 34, 255]);
-        let (top, bottom) = if down { (dark, light) } else { (light, dark) };
-        for (side, color) in [top, top, bottom, bottom].into_iter().enumerate() {
-            self.edge(bounds, side, 0.0, 0.0, 0.0, color);
-        }
+    pub fn bevel(&mut self, bounds: Rect, name: &str, down: bool) {
+        // Prefer scheme border lines alone — a prior generic pass doubled edges
+        // (thick "on top" look vs retail 1px Raised/DepressedBorder).
         let mut border = name;
         for _ in 0..16 {
             match self.theme.0.borders.get(border) {
@@ -209,6 +210,16 @@ impl<'a> Widgets<'a> {
                 }
                 None => break,
             }
+        }
+        let light = self
+            .theme
+            .colors(&["Border.Bright", "BorderBright"], [136, 145, 128, 255]);
+        let dark = self
+            .theme
+            .colors(&["Border.Dark", "BorderDark"], [40, 46, 34, 255]);
+        let (top, bottom) = if down { (dark, light) } else { (light, dark) };
+        for (side, color) in [top, top, bottom, bottom].into_iter().enumerate() {
+            self.edge(bounds, side, 0.0, 0.0, 0.0, color);
         }
     }
 
@@ -226,6 +237,30 @@ impl<'a> Widgets<'a> {
 
     pub fn label(&mut self, bounds: Rect, text: &str, role: Role) {
         self.text(bounds, text, role, Align::Left);
+    }
+
+    /// Label with an explicit scheme color (field captions, bright associates, etc.).
+    pub fn caption(&mut self, bounds: Rect, text: &str, color: Color) {
+        self.paints.push(Paint::Text(
+            bounds,
+            text.into(),
+            color,
+            Align::Left,
+            Role::Normal,
+        ));
+    }
+
+    /// Classic VGUI Divider: 2px groove (dark over bright).
+    pub fn divider(&mut self, r: Rect) {
+        let dark = self
+            .theme
+            .colors(&["Border.Dark", "BorderDark"], [40, 46, 34, 255]);
+        let light = self
+            .theme
+            .colors(&["Border.Bright", "BorderBright"], [136, 145, 128, 255]);
+        let h = r.h.max(2.0);
+        self.fill(rect(r.x, r.y, r.w, 1.0), dark);
+        self.fill(rect(r.x, r.y + (h - 1.0).max(1.0), r.w, 1.0), light);
     }
 
     fn text(&mut self, bounds: Rect, text: &str, role: Role, align: Align) {
@@ -249,7 +284,8 @@ impl<'a> Widgets<'a> {
                 [216, 222, 211, 255],
             ),
         };
-        self.paints.push(Paint::Text(bounds, text.into(), color, align, role));
+        self.paints
+            .push(Paint::Text(bounds, text.into(), color, align, role));
     }
 
     pub fn frame(
@@ -259,11 +295,25 @@ impl<'a> Widgets<'a> {
         controls: (usize, Option<usize>, Option<usize>),
         focus: f32,
     ) -> Rect {
+        self.frame_ex(r, title, controls, focus, false).0
+    }
+
+    /// Like [`frame`], optionally reserving a 16×16 title-bar icon slot (Create Server).
+    pub fn frame_ex(
+        &mut self,
+        r: Rect,
+        title: &str,
+        controls: (usize, Option<usize>, Option<usize>),
+        focus: f32,
+        title_icon: bool,
+    ) -> (Rect, Option<Rect>) {
         let (drag, close, resize) = controls;
         self.fill(
             r,
-            self.theme
-                .colors(&["Frame.BgColor", "ControlBG", "BgColor"], [76, 88, 68, 255]),
+            self.theme.colors(
+                &["Frame.BgColor", "ControlBG", "BgColor"],
+                [76, 88, 68, 255],
+            ),
         );
         self.bevel(r, "frameborder", false);
         // Valve Frame caption: inset 5, height 28; ClassicPlus title bar bg is Blank.
@@ -291,42 +341,115 @@ impl<'a> Widgets<'a> {
         });
         self.fill(bar, title_bg);
         self.hit(drag, bar, false, "");
-        let title_x = self.theme.metric("Frame.TitleTextInsetX", 16.0, 6.0, 32.0);
+        // Frame system button is ~16px; title sits ~6px after the icon (not inset+icon).
+        let icon = title_icon.then(|| {
+            let size = 16.0_f32.min(bar.h.max(1.0));
+            rect(
+                bar.x + 2.0,
+                bar.y + ((bar.h - size) * 0.5).floor(),
+                size,
+                size,
+            )
+        });
+        let title_x = match icon {
+            Some(slot) => (slot.x - bar.x) + slot.w + 5.0,
+            None => self.theme.metric("Frame.TitleTextInsetX", 16.0, 6.0, 32.0),
+        };
         let close_pad = if close.is_some() { 28.0 } else { 0.0 };
-        self.text(
-            rect(bar.x + title_x, bar.y, bar.w - title_x - close_pad, bar.h),
-            title,
-            Role::Title,
-            Align::Left,
-        );
-        // Retail CS Options has no title close; Console/Servers keep the classic ×.
+        // Align title top with icon top (retail caption), not vertically centered in bar.
+        let title_r = if let Some(slot) = icon {
+            rect(bar.x + title_x, slot.y + 2.0, bar.w - title_x - close_pad, slot.h)
+        } else {
+            rect(bar.x + title_x, bar.y, bar.w - title_x - close_pad, bar.h)
+        };
+        self.text(title_r, title, Role::Title, Align::Left);
+        // Frame.cpp: close is 18×18 at (wide-25, 8). Marlett "r" → 1px X glyph.
         if let Some(close) = close {
             let close_btn = rect(r.x + r.w - 25.0, r.y + 8.0, 18.0, 18.0);
-            self.hit(close, close_btn, true, "Close");
-            self.text(close_btn, "×", Role::Title, Align::Center);
-        }
-        if let Some(resize) = resize {
-            let grip = rect(r.x + r.w - 12.0, r.y + r.h - 12.0, 11.0, 11.0);
-            self.hit(resize, grip, false, "");
-            for i in [3.0, 6.0, 9.0] {
+            let bg = self.theme.colors(
+                &["FrameTitleButton.BgColor", "Button.BgColor", "ControlBG"],
+                [76, 88, 68, 255],
+            );
+            // Blank title-button bg → same olive as the frame, still beveled.
+            if bg[3] > 0 {
+                self.fill(close_btn, bg);
+            } else {
                 self.fill(
-                    rect(grip.x + i, grip.y + 9.0, 1.0, 1.0),
-                    [155, 163, 140, 255],
+                    close_btn,
+                    self.theme
+                        .colors(&["Frame.BgColor", "ControlBG"], [76, 88, 68, 255]),
                 );
             }
+            // ClassicPlus TitleButtonBorder is empty — use RaisedBorder like idle FrameButton.
+            let down = self.input.pressed == Some(close) && self.input.hover == Some(close);
+            let border = if down {
+                "buttondepressedborder"
+            } else {
+                "buttonborder"
+            };
+            self.bevel(close_btn, border, down);
+            self.hit(close, close_btn, true, "Close");
+            let fg = self.theme.colors(
+                &[
+                    "FrameTitleButton.FgColor",
+                    "TitleButtonFgColor",
+                    "DullWhite",
+                ],
+                [182, 182, 182, 255],
+            );
+            // Marlett "r": bold 3×1 strokes.
+            // The glyph moves with the press, like a button caption.
+            let ox = close_btn.x + if down { 5.0 } else { 3.0 };
+            let oy = close_btn.y + 4.0;
+            for i in 0..10 {
+                let t = i as f32;
+                self.fill(rect(ox + t, oy + t, 3.0, 1.0), fg);
+                self.fill(rect(ox + 9.0 - t, oy + t, 3.0, 1.0), fg);
+            }
         }
-        let client_x = self.theme.metric("Frame.ClientInsetX", 8.0, 4.0, 16.0);
-        let client_y = self.theme.metric("Frame.ClientInsetY", 6.0, 4.0, 16.0);
-        rect(
-            r.x + client_x,
-            r.y + height + client_y,
-            r.w - client_x * 2.0,
-            r.h - height - client_y * 2.0,
+        if let Some(resize) = resize {
+            // Diagonal ridges, larger than the original's three dots so the
+            // corner reads as draggable; gold while hovered or dragged.
+            let grip = rect(r.x + r.w - 16.0, r.y + r.h - 16.0, 15.0, 15.0);
+            self.hit(resize, grip, false, "");
+            let hot = self.input.hover == Some(resize) || self.input.pressed == Some(resize);
+            let light = if hot {
+                [196, 181, 80, 255]
+            } else {
+                [216, 222, 211, 255]
+            };
+            let (right, bottom) = (r.x + r.w - 3.0, r.y + r.h - 3.0);
+            for length in [4_u8, 9, 14] {
+                for step in 0..length {
+                    let x = right - f32::from(length - 1 - step);
+                    let y = bottom - f32::from(step);
+                    self.fill(rect(x - 1.0, y, 2.0, 1.0), light);
+                    self.fill(rect(x - 2.0, y, 1.0, 1.0), [40, 46, 34, 255]);
+                }
+            }
+        }
+        // Frame::GetClientArea: y = ClientInsetY + fontTall + CAPTION_TITLE_BORDER(7) + 1.
+        // Create capture sits ~30px under the frame top (not TitleBarHeight+inset=33).
+        let (client_x, body_top, bottom_pad) = if title_icon {
+            (5.0, 30.0, 5.0)
+        } else {
+            let cx = self.theme.metric("Frame.ClientInsetX", 8.0, 4.0, 16.0);
+            let cy = self.theme.metric("Frame.ClientInsetY", 6.0, 4.0, 16.0);
+            (cx, height + cy, cy)
+        };
+        (
+            rect(
+                r.x + client_x,
+                r.y + body_top,
+                r.w - client_x * 2.0,
+                r.h - body_top - bottom_pad,
+            ),
+            icon,
         )
     }
 
     pub fn button(&mut self, id: usize, r: Rect, label: &str, selected: bool, tip: &'static str) {
-        self.button_enabled(id, r, label, selected, tip, true);
+        self.button_enabled(id, r, label, selected, tip, true, false);
     }
 
     pub fn button_enabled(
@@ -337,63 +460,46 @@ impl<'a> Widgets<'a> {
         selected: bool,
         tip: &'static str,
         enabled: bool,
+        is_default: bool,
     ) {
         if enabled {
             self.hit(id, r, true, tip);
         }
-        let down = enabled && (selected || self.input.pressed == Some(id));
+        // A held button pops back up while the pointer is dragged off it.
+        let held = self.input.pressed == Some(id) && self.input.hover == Some(id);
+        let down = enabled && (selected || held);
         let hover = enabled && self.input.hover == Some(id);
         let focused = enabled && self.input.focus == Some(id);
-        let default_bg = self.theme.colors(
+        let face = self.theme.colors(
             &["Button.BgColor", "ButtonBgColor", "ControlBG"],
             [76, 88, 68, 255],
         );
-        let bg = if down {
-            self.theme.colors(
-                &["Button.DepressedBgColor", "ButtonDepressedBgColor"],
-                default_bg,
-            )
-        } else if hover {
-            // ClassicPlus ArmedBg is Blank — NextClient lightens olive ~+18 on hover.
-            self.theme
-                .opaque(&["Button.ArmedBgColor", "ButtonArmedBgColor"], default_bg)
-                .unwrap_or_else(|| {
-                    std::array::from_fn(|i| {
-                        if i == 3 {
-                            default_bg[i]
-                        } else {
-                            default_bg[i].saturating_add(18)
-                        }
-                    })
-                })
-        } else {
-            default_bg
-        };
-        self.fill(r, bg);
-        if focused && r.w > 4.0 && r.h > 4.0 {
-            // ButtonKeyFocusBorder: outer Border.Selection (black), then raised.
-            let sel = self
+        self.fill(r, face);
+        if down {
+            self.bevel(r, "buttondepressedborder", true);
+        } else if enabled && (focused || is_default) && r.w > 4.0 && r.h > 4.0 {
+            // Focused or default button: black outline around the raised bevel.
+            let outline = self
                 .theme
                 .colors(&["Border.Selection", "BorderSelection"], [0, 0, 0, 255]);
-            self.fill(rect(r.x, r.y, r.w, 1.0), sel);
-            self.fill(rect(r.x, r.y + r.h - 1.0, r.w, 1.0), sel);
-            self.fill(rect(r.x, r.y, 1.0, r.h), sel);
-            self.fill(rect(r.x + r.w - 1.0, r.y, 1.0, r.h), sel);
-            self.bevel(
-                rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0),
-                "buttonborder",
-                down,
-            );
+            for side in 0..4 {
+                self.edge(r, side, 0.0, 0.0, 0.0, outline);
+            }
+            let inner = rect(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0);
+            self.bevel(inner, "buttonborder", false);
         } else {
-            self.bevel(
-                r,
-                if down {
-                    "buttondepressedborder"
-                } else {
-                    "buttonborder"
-                },
-                down,
+            self.bevel(r, "buttonborder", false);
+        }
+        // Depressed contents (caption and focus dots) move 2px right.
+        let shift = if down { 2.0 } else { 0.0 };
+        if focused && !label.is_empty() {
+            let dots = rect(
+                r.x + 3.0 + shift,
+                r.y + 3.0 + shift * 0.5,
+                r.w - 7.0,
+                r.h - 5.0,
             );
+            self.focus_dots(dots);
         }
         let color = if !enabled {
             self.theme.colors(
@@ -425,12 +531,27 @@ impl<'a> Widgets<'a> {
             )
         };
         self.paints.push(Paint::Text(
-            r,
+            rect(r.x + 6.0 + shift, r.y, (r.w - 8.0).max(0.0), r.h),
             label.into(),
             color,
-            Align::Center,
+            Align::Left,
             Role::Normal,
         ));
+    }
+
+    /// Dotted keyboard-focus rectangle: every other pixel along each side.
+    fn focus_dots(&mut self, r: Rect) {
+        let black = [0, 0, 0, 255];
+        for x in (0..r.w as usize).step_by(2) {
+            let x = r.x + x as f32;
+            self.fill(rect(x, r.y, 1.0, 1.0), black);
+            self.fill(rect(x, r.y + r.h - 1.0, 1.0, 1.0), black);
+        }
+        for y in (0..r.h as usize).step_by(2) {
+            let y = r.y + y as f32;
+            self.fill(rect(r.x, y, 1.0, 1.0), black);
+            self.fill(rect(r.x + r.w - 1.0, y, 1.0, 1.0), black);
+        }
     }
 
     pub fn inset(&mut self, r: Rect) {
@@ -480,6 +601,38 @@ impl<'a> Widgets<'a> {
         ));
     }
 
+    /// Servers filter checkbox: white tick in the box, gold caption when checked.
+    pub fn check_tick(&mut self, id: usize, r: Rect, label: &str, checked: bool) {
+        self.hit(id, r, true, "");
+        let mark = rect(r.x, r.y + ((r.h - 15.0) * 0.5).floor(), 15.0, 15.0);
+        for side in 0..4 {
+            self.edge(mark, side, 0.0, 0.0, 0.0, [110, 105, 85, 255]);
+        }
+        if checked {
+            let white = [255; 4];
+            for i in 0..3 {
+                let t = i as f32;
+                self.fill(rect(mark.x + 3.0 + t, mark.y + 6.0 + t, 2.0, 3.0), white);
+            }
+            for i in 0..5 {
+                let t = i as f32;
+                self.fill(rect(mark.x + 6.0 + t, mark.y + 7.0 - t, 2.0, 3.0), white);
+            }
+        }
+        let color = if checked {
+            [196, 181, 80, 255]
+        } else {
+            [216, 222, 211, 255]
+        };
+        self.paints.push(Paint::Text(
+            rect(r.x + 24.0, r.y, r.w - 24.0, r.h),
+            label.into(),
+            color,
+            Align::Left,
+            Role::Normal,
+        ));
+    }
+
     pub fn slider(&mut self, id: usize, r: Rect, fraction: f32, tip: &'static str) {
         self.hit(id, r, true, tip);
         self.inset(rect(r.x, r.y + r.h * 0.5 - 2.0, r.w, 4.0));
@@ -502,12 +655,201 @@ impl<'a> Widgets<'a> {
         }
     }
 
+    /// Retail VGUI ComboBox: sunken field + glyph arrow (no raised button plate).
     pub fn combo_box(&mut self, id: usize, r: Rect, value: &str, open: bool) {
-        self.button(id, r, "", open, "");
-        self.label(rect(r.x + 7.0, r.y, r.w - 30.0, r.h), value, Role::Normal);
-        let arrow = rect(r.x + r.w - 21.0, r.y + 2.0, 19.0, r.h - 4.0);
-        self.bevel(arrow, "buttonborder", open);
-        self.text(arrow, "▾", Role::Normal, Align::Center);
+        self.combo_box_enabled(id, r, value, open, true);
+    }
+
+    pub fn combo_box_enabled(&mut self, id: usize, r: Rect, value: &str, open: bool, enabled: bool) {
+        if enabled {
+            self.hit(id, r, true, "");
+        }
+        self.fill(
+            r,
+            self.theme.colors(
+                &["TextEntry.BgColor", "ListPanel.BgColor", "ControlDarkBG"],
+                [62, 70, 55, 255],
+            ),
+        );
+        self.bevel(r, "comboboxborder", true);
+        // The open menu takes the highlight from the field.
+        let armed = enabled && !open && self.input.focus == Some(id);
+        // Create Server / TextEntry selection: dull Orange plate, white text.
+        let arrow_w = 15.0_f32.min((r.w * 0.45).max(11.0));
+        let text_r = rect(r.x + 3.0, r.y + 1.0, (r.w - arrow_w - 5.0).max(0.0), r.h);
+        let (fg, plate) = if !enabled {
+            (
+                self.theme.colors(
+                    &["Label.DisabledFgColor", "DisabledText1", "DullWhite"],
+                    [117, 128, 111, 255],
+                ),
+                None,
+            )
+        } else if armed {
+            (
+                self.theme.colors(
+                    &["SectionedListPanel.SelectedTextColor", "White"],
+                    [255, 255, 255, 255],
+                ),
+                Some([149, 136, 49, 255]),
+            )
+        } else {
+            // Idle Create Server combo value is white/off-white (not gold — gold is Map label).
+            (
+                self.theme.colors(
+                    &["Label.TextColor", "ControlText", "OffWhite", "White"],
+                    [216, 222, 211, 255],
+                ),
+                None,
+            )
+        };
+        self.paints.push(match plate {
+            Some(plate) => {
+                Paint::Selected(text_r, value.into(), fg, plate, 0..value.len())
+            }
+            None => Paint::Text(text_r, value.into(), fg, Align::Left, Role::Normal),
+        });
+        let arrow_color = if !enabled {
+            self.theme.colors(
+                &["ComboBoxButton.DisabledArrowColor", "DisabledText1"],
+                [117, 128, 111, 255],
+            )
+        } else if self.input.hover == Some(id) {
+            self.theme.colors(
+                &["ComboBoxButton.ArmedArrowColor", "White"],
+                [255, 255, 255, 255],
+            )
+        } else {
+            self.theme.colors(
+                &["ComboBoxButton.ArrowColor", "DullWhite"],
+                [176, 174, 174, 255],
+            )
+        };
+        // Compact ▼ glyph on the field (retail ComboBoxButton has no raised plate).
+        let cx = r.x + r.w - arrow_w * 0.5 - 2.0;
+        let cy = r.y + r.h * 0.5;
+        for line in 0..4 {
+            let half = (3 - line) as f32;
+            self.fill(
+                rect(cx - half, cy - 2.0 + line as f32, 2.0 * half + 1.0, 1.0),
+                arrow_color,
+            );
+        }
+    }
+
+    /// Raised Menu panel used by ComboBox / context menus.
+    pub fn menu(&mut self, r: Rect) {
+        self.fill(
+            r,
+            self.theme.colors(
+                &["Menu.BgColor", "Frame.BgColor", "ControlBG"],
+                [76, 88, 68, 255],
+            ),
+        );
+        self.bevel(r, "menuborder", false);
+    }
+
+    /// Single Menu row. The owner decides which row is armed, so the plate
+    /// stays put until the pointer or keyboard moves it.
+    pub fn menu_item(&mut self, id: usize, r: Rect, label: &str, hot: bool) {
+        self.hit(id, r, true, "");
+        if hot {
+            self.fill(r, [149, 136, 49, 255]);
+        }
+        let color = if hot {
+            [255; 4]
+        } else {
+            [160, 170, 149, 255]
+        };
+        self.paints.push(Paint::Text(
+            rect(r.x + 5.0, r.y, (r.w - 7.0).max(0.0), r.h),
+            label.into(),
+            color,
+            Align::Left,
+            Role::Normal,
+        ));
+    }
+
+    /// Menu scroll bar: square arrow buttons, flat track and a plain nob.
+    /// A column menu row: tick while shown, dimmed when it cannot be hidden.
+    pub fn column_item(
+        &mut self,
+        id: usize,
+        r: Rect,
+        label: &str,
+        shown: bool,
+        enabled: bool,
+        hot: bool,
+    ) {
+        self.hit(id, r, enabled, "");
+        if hot {
+            self.fill(r, [149, 136, 49, 255]);
+        }
+        let color = if hot {
+            [255; 4]
+        } else if enabled {
+            [160, 170, 149, 255]
+        } else {
+            [40, 46, 34, 255]
+        };
+        if shown {
+            let y = r.y + ((r.h - 8.0) * 0.5).floor();
+            for (dx, dy) in [(0, 3), (1, 4), (2, 5), (3, 4), (4, 3), (5, 2), (6, 1)] {
+                self.fill(rect(r.x + 6.0 + dx as f32, y + dy as f32, 1.0, 2.0), color);
+            }
+        }
+        self.paints.push(Paint::Text(
+            rect(r.x + 18.0, r.y, r.w - 20.0, r.h),
+            label.into(),
+            color,
+            Align::Left,
+            Role::Normal,
+        ));
+    }
+
+    pub fn menu_scroll_bar(
+        &mut self,
+        ids: [usize; 3],
+        r: Rect,
+        offset: usize,
+        visible: usize,
+        total: usize,
+    ) {
+        let [id, up, down] = ids;
+        let face = self.theme.color("Frame.BgColor", [76, 88, 68, 255]);
+        let edge = 18.0_f32.min(r.h / 2.0);
+        let track = rect(r.x, r.y + edge, r.w, (r.h - edge * 2.0).max(0.0));
+        self.hit(id, track, true, "");
+        self.fill(track, [90, 106, 80, 255]);
+        let nob = (track.h * visible as f32 / total.max(1) as f32).clamp(23.0_f32.min(track.h), track.h);
+        let position = offset as f32 / total.saturating_sub(visible).max(1) as f32;
+        let nob = rect(
+            r.x,
+            (track.y + (track.h - nob) * position.clamp(0.0, 1.0)).round(),
+            r.w,
+            nob,
+        );
+        self.fill(nob, face);
+        self.bevel(nob, "buttonborder", false);
+        for (id, y, upward) in [(up, r.y, true), (down, r.y + r.h - edge, false)] {
+            let button = rect(r.x, y, r.w, edge);
+            self.hit(id, button, true, "");
+            self.fill(button, face);
+            let pressed = self.input.pressed == Some(id);
+            self.bevel(button, "buttonborder", pressed);
+            for line in 0..4 {
+                let half = if upward { line } else { 3 - line } as f32;
+                self.fill(
+                    rect(
+                        button.x + 8.0 - half,
+                        button.y + 6.0 + line as f32,
+                        2.0 * half + 2.0,
+                        1.0,
+                    ),
+                    [176, 174, 174, 255],
+                );
+            }
+        }
     }
 
     pub fn scroll_bar(
@@ -563,16 +905,140 @@ impl<'a> Widgets<'a> {
         labels: &[&str],
         selected: usize,
     ) -> Rect {
-        // Retail CS Options: flat tab strip, vertical dividers, gold underline on active.
-        let tab_h = 24.0;
-        let tab_w = 84.0;
-        let strip_bg = self.theme.colors(
-            &["PropertySheet.BgColor", "ControlDarkBG", "BgColor"],
-            [64, 74, 58, 255],
+        // Options-style: fixed tab cells + slightly darker strip.
+        self.property_sheet_ex(r, base, labels, selected, 84.0, true)
+    }
+
+    /// Create Server-style sheet: auto-fit tab widths, flat strip (= body).
+    pub fn property_sheet_sized(
+        &mut self,
+        r: Rect,
+        base: usize,
+        labels: &[&str],
+        selected: usize,
+        tab_w: f32,
+    ) -> Rect {
+        self.property_sheet_ex(r, base, labels, selected, tab_w, false)
+    }
+
+    /// Retail PropertyDialog sheet: TabBorder tabs + raised PropertySheet page.
+    ///
+    /// Matches `PropertySheet::PerformLayout` (tabheight=28): active tab at y+2
+    /// tall 27, inactive at y+4 tall 25, page starts at y+28.
+    pub fn property_sheet_classic(
+        &mut self,
+        r: Rect,
+        base: usize,
+        labels: &[&str],
+        selected: usize,
+    ) -> Rect {
+        self.property_sheet_tabs(r, base, labels, selected, &[])
+    }
+
+    /// [`Self::property_sheet_classic`] with measured tab widths.
+    pub fn property_sheet_tabs(
+        &mut self,
+        r: Rect,
+        base: usize,
+        labels: &[&str],
+        selected: usize,
+        widths: &[f32],
+    ) -> Rect {
+        let tab_h = 28.0;
+        let page_bg = self
+            .theme
+            .colors(&["Frame.BgColor", "ControlBG"], [76, 88, 68, 255]);
+        // PageTab draws on the sheet — same Frame.Bg for active and idle (not ControlDark).
+        let gold = self.theme.colors(
+            &["PropertySheet.SelectedTextColor", "BrightControlText"],
+            [196, 181, 80, 255],
         );
+        let idle = [255; 4];
+        // Retail sheet page sits ON the dialog (RaisedBorder), same Frame.Bg — not sunken.
+        // Overlap page 1px under tabs so TabActiveBorder opens into the sheet.
+        let page = rect(r.x, r.y + tab_h, r.w, (r.h - tab_h).max(0.0));
+        self.fill(page, page_bg);
+        self.bevel(page, "propertysheetborder", false);
+        let mut x = r.x;
+        let mut active_tab = None;
+        let tab_draw_h = tab_h - 1.0;
+        for (index, label) in labels.iter().enumerate() {
+            let active = index == selected;
+            // PageTab sizes to its text with a 64px minimum.
+            let width = widths.get(index).copied().unwrap_or_else(|| {
+                ((label.chars().count() as f32) * 8.0 + 17.0).clamp(64.0, 100.0)
+            });
+            let tab = if active {
+                rect(x, r.y + 2.0, width, tab_draw_h)
+            } else {
+                // Ends at the page top so its edge line stays visible below.
+                rect(x, r.y + 4.0, width, tab_h - 4.0)
+            };
+            x += width + 1.0;
+            self.hit(base + index, tab, true, "");
+            self.fill(tab, page_bg);
+            self.bevel(
+                tab,
+                if active {
+                    "tabactiveborder"
+                } else {
+                    "tabborder"
+                },
+                false,
+            );
+            self.paints.push(Paint::Text(
+                // Both tab states share one baseline.
+                rect(
+                    tab.x + 6.0,
+                    r.y + 6.0,
+                    (tab.w - 8.0).max(0.0),
+                    20.0,
+                ),
+                (*label).into(),
+                if active { gold } else { idle },
+                Align::Left,
+                Role::Normal,
+            ));
+            if active {
+                active_tab = Some(tab);
+            }
+        }
+        // Open the active tab into the page (cover page top edge under the tab).
+        if let Some(tab) = active_tab {
+            self.fill(
+                rect(tab.x + 1.0, page.y, (tab.w - 2.0).max(0.0), 3.0),
+                page_bg,
+            );
+        }
+        // .res xpos/ypos are relative to the page itself.
+        page
+    }
+
+    fn property_sheet_ex(
+        &mut self,
+        r: Rect,
+        base: usize,
+        labels: &[&str],
+        selected: usize,
+        tab_w: f32,
+        dark_strip: bool,
+    ) -> Rect {
+        // Gold active text + underline, vertical hairlines, sheet hairline below.
+        let tab_h = 24.0;
         let body_bg = self
             .theme
             .colors(&["Frame.BgColor", "ControlBG"], [76, 88, 68, 255]);
+        let strip_bg = if dark_strip {
+            self.theme.colors(
+                &["PropertySheet.BgColor", "ControlDarkBG", "BgColor"],
+                [64, 74, 58, 255],
+            )
+        } else {
+            // Create Server: tabs sit on Frame.Bg (no darker band).
+            self.theme
+                .opaque(&["PropertySheet.BgColor"], body_bg)
+                .unwrap_or(body_bg)
+        };
         let gold = self.theme.colors(
             &["PropertySheet.SelectedTextColor", "BrightControlText"],
             [196, 181, 80, 255],
@@ -581,18 +1047,25 @@ impl<'a> Widgets<'a> {
             &["PropertySheet.TextColor", "Label.TextColor", "OffWhite"],
             [216, 216, 216, 255],
         );
-        let divider = self.theme.colors(
-            &["Border.Dark", "BorderDark", "Black"],
-            [40, 46, 34, 255],
-        );
+        let divider = self
+            .theme
+            .colors(&["Border.Dark", "BorderDark", "Black"], [40, 46, 34, 255]);
         self.fill(rect(r.x, r.y, r.w, tab_h), strip_bg);
         let body = rect(r.x, r.y + tab_h, r.w, (r.h - tab_h).max(0.0));
         self.fill(body, body_bg);
         // Hairline under the strip (broken under the active underline).
         self.fill(rect(r.x, body.y - 1.0, r.w, 1.0), divider);
+        let mut x = r.x;
         for (index, label) in labels.iter().enumerate() {
             let active = index == selected;
-            let tab = rect(r.x + index as f32 * tab_w, r.y, tab_w, tab_h);
+            // Fit short labels (Server/Game) without the wide Options tab cells.
+            let width = if tab_w > 0.0 {
+                tab_w
+            } else {
+                ((label.chars().count() as f32) * 7.0 + 18.0).clamp(48.0, 120.0)
+            };
+            let tab = rect(x, r.y, width, tab_h);
+            x += width;
             self.hit(base + index, tab, true, "");
             if index + 1 < labels.len() {
                 self.fill(
@@ -602,24 +1075,21 @@ impl<'a> Widgets<'a> {
             }
             let color = if active { gold } else { idle };
             self.paints.push(Paint::Text(
-                rect(tab.x + 6.0, tab.y + 1.0, tab.w - 10.0, tab.h - 4.0),
+                rect(tab.x + 8.0, tab.y + 1.0, tab.w - 12.0, tab.h - 4.0),
                 (*label).into(),
                 color,
                 Align::Left,
                 Role::Normal,
             ));
             if active {
-                let underline_w = ((label.chars().count() as f32) * 7.2 + 2.0)
-                    .clamp(18.0, tab.w - 12.0);
+                let underline_w =
+                    ((label.chars().count() as f32) * 7.0 + 2.0).clamp(16.0, tab.w - 14.0);
                 self.fill(
-                    rect(tab.x + 6.0, tab.y + tab.h - 3.0, underline_w, 1.0),
+                    rect(tab.x + 8.0, tab.y + tab.h - 3.0, underline_w, 1.0),
                     gold,
                 );
                 // Cover the strip hairline under the active tab.
-                self.fill(
-                    rect(tab.x + 4.0, body.y - 1.0, tab.w - 8.0, 1.0),
-                    body_bg,
-                );
+                self.fill(rect(tab.x + 4.0, body.y - 1.0, tab.w - 8.0, 1.0), body_bg);
             }
         }
         body

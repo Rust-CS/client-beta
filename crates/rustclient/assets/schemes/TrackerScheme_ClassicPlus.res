@@ -294,6 +294,7 @@ Scheme
 				"name"		"Tahoma"
 				"tall"		"16"
 				"weight"	"500"
+				"antialias"	"1"
 			}
 		}
 		"DefaultBold"
@@ -303,6 +304,7 @@ Scheme
 				"name"		"Tahoma"
 				"tall"		"16"
 				"weight"	"1000"
+				"antialias"	"1"
 			}
 		}
 		"DefaultUnderline"
@@ -313,6 +315,7 @@ Scheme
 				"tall"		"16"
 				"weight"	"500"
 				"underline" "1"
+				"antialias"	"1"
 			}
 		}
 		"DefaultSmall"
@@ -322,6 +325,7 @@ Scheme
 				"name"		"Tahoma"
 				"tall"		"13"
 				"weight"	"0"
+				"antialias"	"1"
 			}
 		}
 		"TooltipFont"
@@ -331,6 +335,7 @@ Scheme
 				"name"		"Tahoma"
 				"tall"		"14"
 				"weight"	"0"
+				"antialias"	"1"
 			}
 		}
 		"DefaultSmallDropShadow"
@@ -341,6 +346,7 @@ Scheme
 				"tall"		"13"
 				"weight"	"0"
 				"dropshadow" "1"
+				"antialias"	"1"
 			}
 		}
 		"DefaultVerySmall"
@@ -351,6 +357,7 @@ Scheme
 
 				"tall"		"12"
 				"weight"	"0"
+				"antialias"	"1"
 			}
 		}
 
@@ -360,7 +367,8 @@ Scheme
 			{
 				"name"		"Tahoma"
 				"tall"		"18"
-				"weight"	"0"
+				"weight"	"500"
+				"antialias"	"1"
 			}
 		}
 		"UiBold"
@@ -370,6 +378,7 @@ Scheme
 				"name"		"Tahoma"
 				"tall"		"12"
 				"weight"	"1000"
+				"antialias"	"1"
 			}
 		}
 		"MenuLarge"

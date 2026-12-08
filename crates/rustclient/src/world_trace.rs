@@ -7,7 +7,7 @@
 use bsp::{
     Bsp, BspError, Child, ClipNode, LIGHTMAP_SCALE, LightmapExtents, Node, Outlines, Plane, TexInfo,
 };
-use glam::Vec3;
+use glam::{Mat4, Vec3, Vec4};
 
 /// How far a trace stops short of the plane it hits.
 const DIST_EPSILON: f32 = 0.03125;
@@ -216,6 +216,20 @@ impl WorldTrace {
         start: Vec3,
         end: Vec3,
     ) -> Trace {
+        self.trace_model_oriented(model, hull, origin, Vec3::ZERO, start, end)
+    }
+
+    /// Xash `PM_PlayerTraceExt` rotated-brush path: inverse-transform the
+    /// segment into model space, hull-check, then bring the normal back.
+    pub fn trace_model_oriented(
+        &self,
+        model: usize,
+        hull: Hull,
+        origin: Vec3,
+        angles: Vec3,
+        start: Vec3,
+        end: Vec3,
+    ) -> Trace {
         let Some(heads) = self.heads.get(model) else {
             return Trace {
                 all_solid: false,
@@ -223,7 +237,17 @@ impl WorldTrace {
             };
         };
         let head = heads[hull as usize];
-        let (local_start, local_end) = (start - origin, end - origin);
+        let (local_start, local_end, rotation) = if angles.abs().max_element() < 1e-4 {
+            (start - origin, end - origin, None)
+        } else {
+            let transform = entity_matrix(origin, angles);
+            let inverse = transform.inverse();
+            (
+                inverse.transform_point3(start),
+                inverse.transform_point3(end),
+                Some(Mat4::from_quat(transform.to_scale_rotation_translation().1)),
+            )
+        };
         let mut trace = Trace::open(end);
         self.hull_check(head, head, 0.0, 1.0, local_start, local_end, &mut trace);
         if trace.all_solid {
@@ -233,8 +257,25 @@ impl WorldTrace {
             trace.end = end;
         } else {
             trace.end = start.lerp(end, trace.fraction);
+            if let Some(rotation) = rotation {
+                trace.normal = rotation.transform_vector3(trace.normal).normalize_or_zero();
+            }
         }
         trace
+    }
+
+    /// Point-trace against an AABB expanded by a player hull (other players).
+    pub fn trace_box(&self, mins: Vec3, maxs: Vec3, hull: Hull, start: Vec3, end: Vec3) -> Trace {
+        let (expand_mins, expand_maxs) = match hull {
+            Hull::Point => (Vec3::ZERO, Vec3::ZERO),
+            Hull::Standing => (Vec3::new(-16.0, -16.0, -36.0), Vec3::new(16.0, 16.0, 36.0)),
+            Hull::Large => (Vec3::new(-32.0, -32.0, -32.0), Vec3::new(32.0, 32.0, 32.0)),
+            Hull::Ducked => (Vec3::new(-16.0, -16.0, -18.0), Vec3::new(16.0, 16.0, 18.0)),
+        };
+        // Expand the other box by our hull (Minkowski sum), then point-trace.
+        let mins = mins + expand_mins;
+        let maxs = maxs + expand_maxs;
+        clip_box(mins, maxs, start, end)
     }
 
     /// `PM_RecursiveHullCheck`: false once the trace has stopped.
@@ -393,6 +434,90 @@ fn face_contains(face: &TracedFace, point: Vec3) -> bool {
     let dt = t - face.extents.texture_mins[1];
     let extent = |axis: usize| (face.extents.size[axis] as i32 - 1) * LIGHTMAP_SCALE;
     ds >= 0 && dt >= 0 && ds <= extent(0) && dt <= extent(1)
+}
+
+/// Xash `Matrix4x4_CreateFromEntity` (same as `BrushEntity::transform`).
+fn entity_matrix(origin: Vec3, angles: Vec3) -> Mat4 {
+    let [pitch, yaw, roll] = angles.to_array().map(f32::to_radians);
+    let (sp, cp) = pitch.sin_cos();
+    let (sy, cy) = yaw.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+    Mat4::from_cols(
+        Vec4::new(cp * cy, cp * sy, -sp, 0.0),
+        Vec4::new(sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, sr * cp, 0.0),
+        Vec4::new(cr * sp * cy + sr * sy, cr * sp * sy - sr * cy, cr * cp, 0.0),
+        origin.extend(1.0),
+    )
+}
+
+/// Point-trace against an AABB with GoldSrc `DIST_EPSILON` on each face.
+fn clip_box(mins: Vec3, maxs: Vec3, start: Vec3, end: Vec3) -> Trace {
+    let mut enter = 0.0_f32;
+    let mut leave = 1.0_f32;
+    let mut normal = Vec3::ZERO;
+    let mut start_solid = true;
+    for axis in 0..3 {
+        let (s, e, min, max) = (start[axis], end[axis], mins[axis], maxs[axis]);
+        if s < min {
+            start_solid = false;
+            if e < min {
+                return Trace {
+                    all_solid: false,
+                    ..Trace::open(end)
+                };
+            }
+            let d = (min - s) / (e - s);
+            if d > enter {
+                enter = d;
+                normal = Vec3::ZERO;
+                normal[axis] = -1.0;
+            }
+        } else if s > max {
+            start_solid = false;
+            if e > max {
+                return Trace {
+                    all_solid: false,
+                    ..Trace::open(end)
+                };
+            }
+            let d = (max - s) / (e - s);
+            if d > enter {
+                enter = d;
+                normal = Vec3::ZERO;
+                normal[axis] = 1.0;
+            }
+        }
+        if e < min {
+            let d = (min - s) / (e - s);
+            leave = leave.min(d);
+        } else if e > max {
+            let d = (max - s) / (e - s);
+            leave = leave.min(d);
+        }
+    }
+    if start_solid {
+        return Trace {
+            fraction: 0.0,
+            end: start,
+            normal: Vec3::ZERO,
+            start_solid: true,
+            all_solid: true,
+        };
+    }
+    if enter > leave || enter >= 1.0 {
+        return Trace {
+            all_solid: false,
+            ..Trace::open(end)
+        };
+    }
+    let fraction = (enter - DIST_EPSILON / (end - start).length().max(1e-6)).max(0.0);
+    Trace {
+        fraction,
+        end: start.lerp(end, fraction),
+        normal,
+        start_solid: false,
+        all_solid: false,
+    }
 }
 
 #[cfg(test)]

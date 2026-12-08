@@ -24,6 +24,8 @@ const CHUNK: usize = 256;
 const NOMINAL_CLIP_DISTANCE: f32 = 1000.0;
 /// The engine's `volume`.
 const MASTER_VOLUME: f32 = 0.7;
+/// Cap on concurrent mix voices (≥2× stock); oldest are dropped on overflow.
+const MAX_VOICES: usize = 256;
 
 /// Channels of an entity; a new sound on one stops the old, except on
 /// `AUTO`.
@@ -57,12 +59,247 @@ struct Voice {
     attenuation: f32,
 }
 
-#[derive(Default)]
+/// One GoldSrc `room_type` preset row (delay/feedback only — feel parity).
+#[derive(Clone, Copy)]
+struct RoomPreset {
+    delay: f32,
+    feedback: f32,
+    wet: f32,
+}
+
+/// Subset of Xash `rgsxpre` — delay/feedback drive a stereo comb.
+const ROOM_PRESETS: [RoomPreset; 29] = [
+    RoomPreset {
+        delay: 0.0,
+        feedback: 0.0,
+        wet: 0.0,
+    },
+    RoomPreset {
+        delay: 0.065,
+        feedback: 0.1,
+        wet: 0.25,
+    },
+    RoomPreset {
+        delay: 0.02,
+        feedback: 0.75,
+        wet: 0.35,
+    },
+    RoomPreset {
+        delay: 0.03,
+        feedback: 0.78,
+        wet: 0.35,
+    },
+    RoomPreset {
+        delay: 0.06,
+        feedback: 0.77,
+        wet: 0.35,
+    },
+    RoomPreset {
+        delay: 0.008,
+        feedback: 0.96,
+        wet: 0.4,
+    },
+    RoomPreset {
+        delay: 0.01,
+        feedback: 0.98,
+        wet: 0.4,
+    },
+    RoomPreset {
+        delay: 0.015,
+        feedback: 0.995,
+        wet: 0.45,
+    },
+    RoomPreset {
+        delay: 0.02,
+        feedback: 0.5,
+        wet: 0.3,
+    },
+    RoomPreset {
+        delay: 0.025,
+        feedback: 0.55,
+        wet: 0.3,
+    },
+    RoomPreset {
+        delay: 0.03,
+        feedback: 0.6,
+        wet: 0.3,
+    },
+    RoomPreset {
+        delay: 0.02,
+        feedback: 0.4,
+        wet: 0.25,
+    },
+    RoomPreset {
+        delay: 0.025,
+        feedback: 0.45,
+        wet: 0.25,
+    },
+    RoomPreset {
+        delay: 0.03,
+        feedback: 0.5,
+        wet: 0.25,
+    },
+    RoomPreset {
+        delay: 0.04,
+        feedback: 0.5,
+        wet: 0.5,
+    }, // water
+    RoomPreset {
+        delay: 0.06,
+        feedback: 0.85,
+        wet: 0.55,
+    },
+    RoomPreset {
+        delay: 0.2,
+        feedback: 0.6,
+        wet: 0.55,
+    },
+    RoomPreset {
+        delay: 0.15,
+        feedback: 0.48,
+        wet: 0.35,
+    },
+    RoomPreset {
+        delay: 0.22,
+        feedback: 0.52,
+        wet: 0.35,
+    },
+    RoomPreset {
+        delay: 0.3,
+        feedback: 0.6,
+        wet: 0.4,
+    },
+    RoomPreset {
+        delay: 0.3,
+        feedback: 0.42,
+        wet: 0.2,
+    },
+    RoomPreset {
+        delay: 0.35,
+        feedback: 0.48,
+        wet: 0.2,
+    },
+    RoomPreset {
+        delay: 0.38,
+        feedback: 0.6,
+        wet: 0.25,
+    },
+    RoomPreset {
+        delay: 0.2,
+        feedback: 0.28,
+        wet: 0.4,
+    },
+    RoomPreset {
+        delay: 0.3,
+        feedback: 0.4,
+        wet: 0.45,
+    },
+    RoomPreset {
+        delay: 0.35,
+        feedback: 0.5,
+        wet: 0.5,
+    },
+    RoomPreset {
+        delay: 0.05,
+        feedback: 0.7,
+        wet: 0.45,
+    },
+    RoomPreset {
+        delay: 0.009,
+        feedback: 0.999,
+        wet: 0.5,
+    },
+    RoomPreset {
+        delay: 0.2,
+        feedback: 0.8,
+        wet: 0.55,
+    },
+];
+
+struct Dsp {
+    room: usize,
+    left: Vec<f32>,
+    right: Vec<f32>,
+    cursor: usize,
+}
+
+impl Default for Dsp {
+    fn default() -> Self {
+        Self {
+            room: 0,
+            left: vec![0.0; (OUTPUT_RATE as usize / 2).max(1)],
+            right: vec![0.0; (OUTPUT_RATE as usize / 2).max(1)],
+            cursor: 0,
+        }
+    }
+}
+
+impl Dsp {
+    fn set_room(&mut self, room: i16) {
+        self.room = room.clamp(0, ROOM_PRESETS.len() as i16 - 1) as usize;
+    }
+
+    fn process(&mut self, mix: &mut [f32]) {
+        let preset = ROOM_PRESETS[self.room];
+        if preset.wet <= 0.0 || preset.delay <= 0.0 {
+            return;
+        }
+        let delay = ((preset.delay * OUTPUT_RATE as f32) as usize)
+            .clamp(1, self.left.len().saturating_sub(1));
+        let feedback = preset.feedback.clamp(0.0, 0.98);
+        let wet = preset.wet.clamp(0.0, 0.8);
+        let len = self.left.len();
+        for frame in 0..mix.len() / 2 {
+            let read = (self.cursor + len - delay) % len;
+            let delayed_l = self.left[read];
+            let delayed_r = self.right[read];
+            let dry_l = mix[frame * 2];
+            let dry_r = mix[frame * 2 + 1];
+            self.left[self.cursor] = dry_l + delayed_l * feedback;
+            self.right[self.cursor] = dry_r + delayed_r * feedback;
+            mix[frame * 2] = dry_l + delayed_l * wet;
+            mix[frame * 2 + 1] = dry_r + delayed_r * wet;
+            self.cursor = (self.cursor + 1) % len;
+        }
+    }
+}
+
 struct Shared {
     voices: Vec<Voice>,
     listener: Vec3,
     right: Vec3,
     volume: Option<f32>,
+    voice_scale: f32,
+    suit_volume: f32,
+    music_volume: f32,
+    /// `hisound 0` applies a cheap low-pass for the Low quality option.
+    high_quality: bool,
+    dsp: Dsp,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            voices: Vec::new(),
+            listener: Vec3::ZERO,
+            right: Vec3::X,
+            volume: None,
+            voice_scale: 0.75,
+            suit_volume: 0.25,
+            music_volume: 0.5,
+            high_quality: true,
+            dsp: Dsp::default(),
+        }
+    }
+}
+
+impl Shared {
+    fn push_voice(&mut self, voice: Voice) {
+        if self.voices.len() >= MAX_VOICES {
+            self.voices.remove(0);
+        }
+        self.voices.push(voice);
+    }
 }
 
 pub struct Sound {
@@ -108,11 +345,98 @@ impl Sound {
         }
     }
 
+    /// GoldSrc `svc_roomtype` / Xash DSP preset index.
+    pub fn set_room_type(&self, room: i16) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.dsp.set_room(room);
+        }
+    }
+
+    pub fn set_voice_scale(&self, scale: f32) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.voice_scale = scale.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn set_high_quality(&self, high: bool) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.high_quality = high;
+        }
+    }
+
+    /// Short tone for the Options → Voice microphone test button.
+    pub fn play_mic_test(&self) {
+        let rate = OUTPUT_RATE;
+        let samples: Vec<f32> = (0..rate as usize / 4)
+            .map(|i| {
+                let t = i as f32 / rate as f32;
+                (t * 880.0 * std::f32::consts::TAU).sin() * (1.0 - t * 4.0).clamp(0.0, 1.0) * 0.35
+            })
+            .collect();
+        let clip = Arc::new(Clip { rate, samples });
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.push_voice(Voice {
+                clip,
+                position: 0.0,
+                step: 1.0,
+                entity: 0,
+                channel: -1,
+                origin: None,
+                volume: 1.0,
+                attenuation: 0.0,
+            });
+        }
+    }
+
+    pub fn set_suit_volume(&self, volume: f32) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.suit_volume = volume.clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn set_music_volume(&self, volume: f32) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.music_volume = volume.clamp(0.0, 1.0);
+        }
+    }
+
     pub fn set_listener(&self, origin: Vec3, right: Vec3) {
         if let Ok(mut shared) = self.shared.lock() {
             shared.listener = origin;
             shared.right = right;
         }
+    }
+
+    /// Mix a short mono PCM16LE voice burst (Speex decode output or raw).
+    pub fn play_voice_pcm(&self, player: usize, samples: &[i16], rate: u32) {
+        if samples.is_empty() {
+            return;
+        }
+        let Ok(mut shared) = self.shared.lock() else {
+            return;
+        };
+        let scale = shared.voice_scale;
+        if scale <= 0.0 {
+            return;
+        }
+        let clip = Arc::new(Clip {
+            rate: rate.max(1),
+            samples: samples.iter().map(|&s| s as f32 / 32768.0).collect(),
+        });
+        let step = f64::from(clip.rate) / f64::from(OUTPUT_RATE);
+        shared
+            .voices
+            .retain(|voice| voice.entity != player || voice.channel != -1);
+        shared.push_voice(Voice {
+            clip,
+            position: 0.0,
+            step,
+            entity: player,
+            channel: -1,
+            origin: None,
+            volume: scale,
+            attenuation: 0.0,
+        });
     }
 
     /// Plays `sound/<name>`. `pitch` is in percent, 100 for the
@@ -135,12 +459,13 @@ impl Sound {
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
+        let volume = volume * bus_scale(name, &shared);
         if channel != channel::AUTO {
             shared
                 .voices
                 .retain(|voice| voice.entity != entity || voice.channel != channel);
         }
-        shared.voices.push(Voice {
+        shared.push_voice(Voice {
             clip,
             position: 0.0,
             step,
@@ -264,6 +589,15 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
                 }
                 (voice.position as usize) < voice.clip.samples.len()
             });
+            shared.dsp.process(&mut mix);
+            if !shared.high_quality {
+                // Cheap low-pass for `hisound 0`: average neighbouring frames.
+                for frame in 1..CHUNK {
+                    let i = frame * 2;
+                    mix[i] = (mix[i] + mix[i - 2]) * 0.5;
+                    mix[i + 1] = (mix[i + 1] + mix[i - 1]) * 0.5;
+                }
+            }
         }
         for (sample, out) in mix.iter().zip(bytes.as_chunks_mut::<2>().0) {
             let value = (sample.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -272,6 +606,27 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
         if out.write_all(&bytes).is_err() {
             return;
         }
+    }
+}
+
+/// HEV / geiger use `suitvolume`; media-ish names use `mp3volume`.
+fn bus_scale(name: &str, shared: &Shared) -> f32 {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("fvox")
+        || lower.starts_with("scientist/")
+        || lower.contains("geiger")
+        || lower.starts_with("plats/") && lower.contains("talk")
+    {
+        shared.suit_volume
+    } else if lower.starts_with("music/")
+        || lower.starts_with("media/")
+        || lower.ends_with(".mp3")
+        || lower.contains("/half-life")
+        || lower.contains("gamestartup")
+    {
+        shared.music_volume
+    } else {
+        1.0
     }
 }
 

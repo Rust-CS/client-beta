@@ -8,6 +8,8 @@ use studio::pose::Gait;
 
 /// Slower than this, in units a second, a player stands still.
 const MIN_GAIT_SPEED: f32 = 5.0;
+/// At or above this speed (units/s), prefer a run gait over walk.
+const RUN_GAIT_SPEED: f32 = 135.0;
 /// Past this many degrees between body and legs, the legs turn round and
 /// walk backwards instead.
 const MAX_BODY_YAW: f32 = 120.0;
@@ -15,13 +17,28 @@ const MAX_BODY_YAW: f32 = 120.0;
 const PITCH_RANGE: i32 = 45;
 /// A player with no gait sequence has its bone controllers centred.
 const CENTRED_CONTROLLER: u8 = 127;
+/// How fast pitch blend catches up (1/s).
+const PITCH_BLEND_RATE: f32 = 10.0;
 
 /// What a player's animation keeps from one frame to the next.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PlayerAnimation {
     gait_yaw: f32,
     previous_origin: Vec3,
     gait_frame: f32,
+    /// Low-passed pitch blend (0..=255).
+    pitch_blend: f32,
+}
+
+impl Default for PlayerAnimation {
+    fn default() -> Self {
+        Self {
+            gait_yaw: 0.0,
+            previous_origin: Vec3::ZERO,
+            gait_frame: 0.0,
+            pitch_blend: 127.0,
+        }
+    }
 }
 
 /// How to draw a player this frame.
@@ -37,21 +54,26 @@ pub struct PlayerPose {
 impl PlayerAnimation {
     /// Advances the legs by `seconds` of client time for a player now at
     /// `origin` looking along `angles`, sent pitch included. `gait` is the
-    /// gait sequence, when the server sent one.
+    /// gait sequence, when the server sent one. When gait is missing,
+    /// `sequences` is searched for walk/run by speed.
     pub fn update(
         &mut self,
         origin: Vec3,
         angles: Vec3,
         controllers: [u8; 4],
         gait: Option<(usize, &Sequence)>,
+        sequences: &[Sequence],
         frame_rate: f32,
         seconds: f32,
     ) -> PlayerPose {
         let dt = seconds.clamp(0.0, 1.0);
         let mut movement = self.estimate_gait(origin, angles.y, dt);
+        let speed = if dt > 0.0 { movement.abs() / dt } else { 0.0 };
 
         let (yaw_blend, legs_yaw) = self.yaw_blend(angles.y, &mut movement);
-        let pitch_blend = pitch_blend(angles.x);
+        let pitch_blend = self.smooth_pitch_blend(angles.x, dt);
+
+        let gait = gait.or_else(|| pick_gait_by_speed(sequences, speed));
 
         let controllers = match gait {
             Some(_) => controllers,
@@ -145,6 +167,34 @@ impl PlayerAnimation {
             }
         }
     }
+
+    fn smooth_pitch_blend(&mut self, pitch: f32, dt: f32) -> u8 {
+        let target = f32::from(pitch_blend(pitch));
+        let t = (dt * PITCH_BLEND_RATE).clamp(0.0, 1.0);
+        self.pitch_blend += (target - self.pitch_blend) * t;
+        self.pitch_blend.round().clamp(0.0, 255.0) as u8
+    }
+}
+
+/// When the server leaves `gaitsequence` at 0, pick walk/run from speed.
+fn pick_gait_by_speed(sequences: &[Sequence], speed: f32) -> Option<(usize, &Sequence)> {
+    if speed < MIN_GAIT_SPEED || sequences.is_empty() {
+        return None;
+    }
+    let want_run = speed >= RUN_GAIT_SPEED;
+    let find = |needle: &str| {
+        sequences.iter().enumerate().find(|(_, seq)| {
+            let label = seq.label.to_ascii_lowercase();
+            label == needle || label.starts_with(needle)
+        })
+    };
+    if want_run {
+        find("run")
+            .or_else(|| find("walk"))
+            .or_else(|| sequences.get(4).map(|seq| (4, seq)))
+    } else {
+        find("walk").or_else(|| sequences.get(3).map(|seq| (3, seq)))
+    }
 }
 
 /// `StudioPlayerBlend`: the model's pitch, a third of the view's with the
@@ -191,7 +241,7 @@ mod tests {
     #[test]
     fn legs_follow_movement_and_the_body_turns_on_top() {
         let mut animation = PlayerAnimation::default();
-        animation.update(Vec3::ZERO, Vec3::ZERO, [0; 4], None, 1.0, 0.1);
+        animation.update(Vec3::ZERO, Vec3::ZERO, [0; 4], None, &[], 1.0, 0.1);
 
         // Moving along +Y while looking along +X: legs face +Y, the body
         // turns 90 degrees right of them.
@@ -200,6 +250,7 @@ mod tests {
             Vec3::ZERO,
             [0; 4],
             None,
+            &[],
             1.0,
             0.1,
         );
@@ -211,7 +262,7 @@ mod tests {
     #[test]
     fn walking_backwards_turns_the_legs_round() {
         let mut animation = PlayerAnimation::default();
-        animation.update(Vec3::ZERO, Vec3::ZERO, [0; 4], None, 1.0, 0.1);
+        animation.update(Vec3::ZERO, Vec3::ZERO, [0; 4], None, &[], 1.0, 0.1);
 
         // Moving along -X while looking along +X.
         let pose = animation.update(
@@ -219,6 +270,7 @@ mod tests {
             Vec3::ZERO,
             [0; 4],
             None,
+            &[],
             1.0,
             0.1,
         );
@@ -229,13 +281,14 @@ mod tests {
     #[test]
     fn standing_legs_turn_after_the_body() {
         let mut animation = PlayerAnimation::default();
-        animation.update(Vec3::ZERO, Vec3::ZERO, [0; 4], None, 1.0, 0.1);
+        animation.update(Vec3::ZERO, Vec3::ZERO, [0; 4], None, &[], 1.0, 0.1);
 
         let pose = animation.update(
             Vec3::ZERO,
             Vec3::new(0.0, 90.0, 0.0),
             [0; 4],
             None,
+            &[],
             1.0,
             0.1,
         );

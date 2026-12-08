@@ -23,6 +23,8 @@ const TRACER_COLORS: [[u8; 3]; 6] = [
 /// its motion.
 const TRACER_LENGTH: f32 = 0.8;
 const TRACER_WIDTH: f32 = 0.8;
+/// Cap on live particles (≥2× GoldSrc 4096); oldest are dropped on overflow.
+const MAX_PARTICLES: usize = 8192;
 /// Beyond this distance a bullet hit raises the fewest specks.
 const IMPACT_DISTANCE: f32 = 1000.0;
 /// The life of a speck of dust.
@@ -38,11 +40,20 @@ struct Particle {
     tracer: bool,
 }
 
-#[derive(Default)]
 pub struct Particles {
     particles: Vec<Particle>,
     random: FxRandom,
     stepped_at: Option<f32>,
+}
+
+impl Default for Particles {
+    fn default() -> Self {
+        Self {
+            particles: Vec::with_capacity(MAX_PARTICLES.min(1024)),
+            random: FxRandom::default(),
+            stepped_at: None,
+        }
+    }
 }
 
 impl Particles {
@@ -60,7 +71,7 @@ impl Particles {
                 self.random.float(-1.0, 1.0),
             ) * self.random.float(50.0, 100.0);
             let shade = (3 - color).clamp(0, 255) as usize;
-            self.particles.push(Particle {
+            self.push(Particle {
                 origin: point,
                 velocity,
                 color: palette[shade],
@@ -79,7 +90,7 @@ impl Particles {
                 self.random.float(low, high),
             );
             let life = self.random.float(0.1, 0.5);
-            self.particles.push(Particle {
+            self.push(Particle {
                 origin: point,
                 velocity,
                 color: TRACER_COLORS[5],
@@ -111,7 +122,7 @@ impl Particles {
                 self.random.float(low, high),
             );
             let life = self.random.float(0.1, 0.5);
-            self.particles.push(Particle {
+            self.push(Particle {
                 origin: point,
                 velocity: base + scatter,
                 color: TRACER_COLORS[color.min(TRACER_COLORS.len() - 1)],
@@ -129,14 +140,344 @@ impl Particles {
                 self.random.float(-0.3, 0.3),
                 self.random.float(-0.2, 0.4),
             );
-            self.particles.push(Particle {
+            let velocity = (direction + scatter) * self.random.float(speed * 0.25, speed);
+            let die = time + self.random.float(0.2, 0.65);
+            self.push(Particle {
                 origin: point,
-                velocity: (direction + scatter) * self.random.float(speed * 0.25, speed),
+                velocity,
                 color,
-                die: time + self.random.float(0.2, 0.65),
+                die,
                 tracer: false,
             });
         }
+    }
+
+    /// `R_TracerEffect`: a streak from `start` toward `end`.
+    pub fn tracer(&mut self, start: Vec3, end: Vec3, time: f32) {
+        let dir = end - start;
+        let len = dir.length();
+        if len < 1e-3 {
+            return;
+        }
+        let dir = dir / len;
+        let speed = 6000.0_f32.max(3.0);
+        let offset = self.random.float(-10.0, 9.0);
+        self.push(Particle {
+            origin: start + dir * offset,
+            velocity: dir * speed,
+            color: TRACER_COLORS[4],
+            die: time + (len / speed).max(0.05),
+            tracer: true,
+        });
+    }
+
+    /// `R_UserTracerParticle`: a streak with an explicit velocity and life.
+    pub fn user_tracer(
+        &mut self,
+        origin: Vec3,
+        velocity: Vec3,
+        life: f32,
+        color: usize,
+        time: f32,
+    ) {
+        self.push(Particle {
+            origin,
+            velocity,
+            color: TRACER_COLORS[color.min(TRACER_COLORS.len() - 1)],
+            die: time + life.max(0.05),
+            tracer: true,
+        });
+    }
+
+    /// `TE_GUNSHOT` / `R_RunParticleEffect`: a small puff of specks.
+    pub fn gunshot(&mut self, point: Vec3, palette: &Palette, time: f32) {
+        for _ in 0..20 {
+            let velocity = Vec3::new(
+                self.random.float(-1.0, 1.0),
+                self.random.float(-1.0, 1.0),
+                self.random.float(-1.0, 1.0),
+            ) * self.random.float(50.0, 100.0);
+            self.push(Particle {
+                origin: point,
+                velocity,
+                color: palette[0],
+                die: time + SPECK_LIFE,
+                tracer: false,
+            });
+        }
+        self.spark_streaks(point, 3, -100.0, 100.0, time);
+    }
+
+    /// `TE_SPARKS` / `R_SparkShower`: a burst of orange streaks.
+    pub fn sparks(&mut self, point: Vec3, time: f32) {
+        self.spark_streaks(point, 8, -300.0, 300.0, time);
+    }
+
+    /// CS `ReceiveW` precipitation around the view: `1` rain, `2` snow.
+    pub fn weather(&mut self, eye: Vec3, kind: u8, time: f32) {
+        match kind {
+            1 => {
+                // Fast thin streaks falling through a volume around the eye.
+                for _ in 0..14 {
+                    let origin = eye
+                        + Vec3::new(
+                            self.random.float(-420.0, 420.0),
+                            self.random.float(-420.0, 420.0),
+                            self.random.float(80.0, 280.0),
+                        );
+                    let velocity = Vec3::new(
+                        self.random.float(-40.0, 40.0),
+                        self.random.float(-40.0, 40.0),
+                        self.random.float(-900.0, -550.0),
+                    );
+                    let die = time + self.random.float(0.35, 0.7);
+                    self.push(Particle {
+                        origin,
+                        velocity,
+                        color: [170, 185, 210],
+                        die,
+                        tracer: true,
+                    });
+                }
+            }
+            2 => {
+                // Slow fat flakes drifting down.
+                for _ in 0..10 {
+                    let origin = eye
+                        + Vec3::new(
+                            self.random.float(-360.0, 360.0),
+                            self.random.float(-360.0, 360.0),
+                            self.random.float(60.0, 240.0),
+                        );
+                    let velocity = Vec3::new(
+                        self.random.float(-35.0, 35.0),
+                        self.random.float(-35.0, 35.0),
+                        self.random.float(-90.0, -35.0),
+                    );
+                    let shade = self.random.long(220, 255) as u8;
+                    let die = time + self.random.float(1.2, 2.4);
+                    self.push(Particle {
+                        origin,
+                        velocity,
+                        color: [shade, shade, 255],
+                        die,
+                        tracer: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `R_ParticleBurst`: colored specks flying out from `origin`.
+    pub fn particle_burst(
+        &mut self,
+        origin: Vec3,
+        size: f32,
+        color: usize,
+        life: f32,
+        palette: &Palette,
+        time: f32,
+    ) {
+        let life = life.max(0.1);
+        let shade = color.min(255);
+        for _ in 0..64 {
+            let dest = origin
+                + Vec3::new(
+                    self.random.float(-size, size),
+                    self.random.float(-size, size),
+                    self.random.float(-size, size),
+                );
+            let dir = dest - origin;
+            let dist = dir.length();
+            let velocity = if dist > 1e-3 {
+                dir * (1.0 / life)
+            } else {
+                Vec3::ZERO
+            };
+            let tint = (shade + self.random.long(0, 10) as usize).min(255);
+            let die = time + life + self.random.float(-0.5, 0.5);
+            self.push(Particle {
+                origin,
+                velocity,
+                color: palette[tint],
+                die,
+                tracer: false,
+            });
+        }
+    }
+
+    /// `R_LavaSplash`: a rising column of warm-colored specks.
+    pub fn lava_splash(&mut self, org: Vec3, palette: &Palette, time: f32) {
+        for i in (-8..8).step_by(2) {
+            for j in (-8..8).step_by(2) {
+                let dir = Vec3::new(
+                    j as f32 * 8.0 + self.random.float(0.0, 7.0),
+                    i as f32 * 8.0 + self.random.float(0.0, 7.0),
+                    256.0,
+                );
+                let origin = org + Vec3::new(dir.x, dir.y, self.random.float(0.0, 63.0));
+                let velocity = dir.normalize_or_zero() * self.random.float(50.0, 113.0);
+                let color = palette[self.random.long(224, 231) as usize];
+                let die = time + self.random.float(2.0, 2.62);
+                self.push(Particle {
+                    origin,
+                    velocity,
+                    color,
+                    die,
+                    tracer: false,
+                });
+            }
+        }
+    }
+
+    /// `R_TeleportSplash`: a cloud of light-colored specks around `org`.
+    pub fn teleport_splash(&mut self, org: Vec3, palette: &Palette, time: f32) {
+        for i in (-16..16).step_by(8) {
+            for j in (-16..16).step_by(8) {
+                for k in (-24..32).step_by(8) {
+                    let dir = Vec3::new(j as f32 * 8.0, i as f32 * 8.0, k as f32 * 8.0);
+                    let origin = org
+                        + Vec3::new(
+                            i as f32 + self.random.float(0.0, 3.0),
+                            j as f32 + self.random.float(0.0, 3.0),
+                            k as f32 + self.random.float(0.0, 3.0),
+                        );
+                    let velocity = dir.normalize_or_zero() * self.random.float(50.0, 113.0);
+                    let color = palette[self.random.long(7, 14) as usize];
+                    let die = time + self.random.float(0.2, 0.34);
+                    self.push(Particle {
+                        origin,
+                        velocity,
+                        color,
+                        die,
+                        tracer: false,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `R_BlobExplosion` / `TE_TAREXPLOSION`.
+    pub fn tar_explosion(&mut self, org: Vec3, palette: &Palette, time: f32) {
+        for i in 0..128 {
+            let color = if i & 1 == 0 {
+                self.random.long(66, 71)
+            } else {
+                self.random.long(150, 155)
+            } as usize;
+            let origin = org
+                + Vec3::new(
+                    self.random.float(-16.0, 16.0),
+                    self.random.float(-16.0, 16.0),
+                    self.random.float(-16.0, 16.0),
+                );
+            let velocity = Vec3::new(
+                self.random.float(-256.0, 256.0),
+                self.random.float(-256.0, 256.0),
+                self.random.float(-256.0, 256.0),
+            );
+            let die = time + self.random.float(1.0, 1.4);
+            self.push(Particle {
+                origin,
+                velocity,
+                color: palette[color],
+                die,
+                tracer: false,
+            });
+        }
+    }
+
+    /// `R_ParticleExplosion2` / `TE_EXPLOSION2`.
+    pub fn explosion2(
+        &mut self,
+        org: Vec3,
+        color_start: u8,
+        color_length: i32,
+        palette: &Palette,
+        time: f32,
+    ) {
+        let length = color_length.max(1) as usize;
+        for i in 0..128 {
+            let color = (usize::from(color_start) + i % length).min(255);
+            let origin = org
+                + Vec3::new(
+                    self.random.float(-16.0, 16.0),
+                    self.random.float(-16.0, 16.0),
+                    self.random.float(-16.0, 16.0),
+                );
+            let velocity = Vec3::new(
+                self.random.float(-256.0, 256.0),
+                self.random.float(-256.0, 256.0),
+                self.random.float(-256.0, 256.0),
+            );
+            self.push(Particle {
+                origin,
+                velocity,
+                color: palette[color],
+                die: time + 0.3,
+                tracer: false,
+            });
+        }
+    }
+
+    /// `R_Implosion`: tracers converging on `end`.
+    pub fn implosion(&mut self, end: Vec3, radius: f32, count: i32, life: f32, time: f32) {
+        let life = life.max(0.1);
+        let dist = radius / 100.0;
+        let factor = -1.0 / life;
+        for _ in 0..count.clamp(0, 128) {
+            let temp = Vec3::new(
+                dist * self.random.float(-100.0, 100.0),
+                dist * self.random.float(-100.0, 100.0),
+                dist * self.random.float(0.0, 100.0),
+            );
+            self.push(Particle {
+                origin: end + temp,
+                velocity: temp * factor,
+                color: TRACER_COLORS[4],
+                die: time + life,
+                tracer: true,
+            });
+        }
+    }
+
+    /// Best-effort `TE_MULTI_GUNSHOT`: one gunshot puff per pellet.
+    pub fn multi_gunshot(
+        &mut self,
+        origin: Vec3,
+        dir: Vec3,
+        noise: Vec3,
+        count: i32,
+        palette: &Palette,
+        time: f32,
+    ) {
+        let forward = dir.normalize_or_zero();
+        let right = if forward.cross(Vec3::Z).length_squared() > 1e-6 {
+            forward.cross(Vec3::Z).normalize()
+        } else {
+            forward.cross(Vec3::X).normalize_or_zero()
+        };
+        let up = right.cross(forward);
+        for _ in 0..count.clamp(0, 32) {
+            let (x, y) = loop {
+                let x = self.random.float(-0.5, 0.5) + self.random.float(-0.5, 0.5);
+                let y = self.random.float(-0.5, 0.5) + self.random.float(-0.5, 0.5);
+                if x * x + y * y <= 1.0 {
+                    break (x, y);
+                }
+            };
+            let shot = (forward + right * (noise.x * x) + up * (noise.y * y)).normalize_or_zero();
+            let point = origin + shot * self.random.float(32.0, 128.0);
+            self.gunshot(point, palette, time);
+        }
+    }
+
+    fn push(&mut self, particle: Particle) {
+        if self.particles.len() >= MAX_PARTICLES {
+            self.particles.remove(0);
+        }
+        self.particles.push(particle);
     }
 
     /// Moves everything on to `time`, falling with `gravity`.
@@ -375,5 +716,30 @@ mod tests {
         near.step(0.0, 800.0);
         near.step(0.6, 800.0);
         assert!(near.particles.is_empty());
+    }
+
+    #[test]
+    fn weather_spawns_rain_and_snow() {
+        let mut rain = Particles::default();
+        rain.weather(Vec3::new(0.0, 0.0, 64.0), 1, 0.0);
+        assert_eq!(rain.particles.len(), 14);
+        assert!(
+            rain.particles
+                .iter()
+                .all(|p| p.tracer && p.velocity.z < 0.0)
+        );
+
+        let mut snow = Particles::default();
+        snow.weather(Vec3::new(0.0, 0.0, 64.0), 2, 0.0);
+        assert_eq!(snow.particles.len(), 10);
+        assert!(
+            snow.particles
+                .iter()
+                .all(|p| !p.tracer && p.velocity.z < 0.0)
+        );
+
+        let mut clear = Particles::default();
+        clear.weather(Vec3::ZERO, 0, 0.0);
+        assert!(clear.particles.is_empty());
     }
 }

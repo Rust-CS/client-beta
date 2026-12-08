@@ -18,8 +18,9 @@ use crate::sprites::SpriteScene;
 use crate::studio_models::Attachments;
 use crate::studio_models::StudioScene;
 use crate::temp_entities::{Palette, read_palette};
-use crate::temp_models::TempModels;
+use crate::temp_models::{BOUNCE_SHELL, BOUNCE_SHOTSHELL, TempModels};
 use crate::weapon_events::{EventArgs, PlayerBox, ShellModel};
+use crate::weapons::LOCAL_PLAYER;
 use crate::world_trace::WorldTrace;
 
 /// `TE_EXPLFLAG_NODLIGHTS`.
@@ -46,6 +47,11 @@ pub struct Effects {
     /// Silent until a window opens one.
     pub sound: Option<Sound>,
     random: FxRandom,
+    /// Gameplay-opaque smoke clouds: (origin, radius, die_time).
+    smoke: Vec<(Vec3, f32, f32)>,
+    /// Entity numbers whose muzzle flashes are suppressed until this time
+    /// (silenced USP / M4A1). View models use `LOCAL_PLAYER`.
+    silenced_muzzle: Vec<(usize, f32)>,
 }
 
 /// The firing sounds of a gun's event script, one picked at random.
@@ -99,6 +105,10 @@ pub fn knife_slash_sounds() -> &'static [&'static str] {
 
 pub fn knife_deploy_sound() -> &'static str {
     "weapons/knife_deploy1.wav"
+}
+
+pub fn knife_stab_sound() -> &'static str {
+    "weapons/knife_stab.wav"
 }
 
 pub fn knife_hitwall_sound() -> &'static str {
@@ -203,7 +213,50 @@ impl Effects {
             wall_puffs,
             shells,
             random: FxRandom::default(),
+            smoke: Vec::new(),
+            silenced_muzzle: Vec::new(),
         }
+    }
+
+    /// Register a CS-style opaque smoke volume from `TE_SMOKE` / grenade FX.
+    pub fn note_smoke(&mut self, origin: Vec3, scale: f32, time: f32) {
+        let radius = (scale * 40.0).clamp(80.0, 220.0);
+        self.smoke.retain(|&(_, _, die)| die > time);
+        self.smoke.push((origin, radius, time + 18.0));
+    }
+
+    /// First point where the segment enters opaque smoke, if any.
+    pub fn smoke_hit(&self, start: Vec3, end: Vec3, time: f32) -> Option<Vec3> {
+        let delta = end - start;
+        let len = delta.length();
+        if len < 1e-3 {
+            return None;
+        }
+        let dir = delta / len;
+        let mut best = None;
+        let mut best_t = f32::INFINITY;
+        for &(origin, radius, die) in &self.smoke {
+            if die <= time {
+                continue;
+            }
+            // Ray–sphere entry.
+            let oc = start - origin;
+            let b = oc.dot(dir);
+            let c = oc.length_squared() - radius * radius;
+            let disc = b * b - c;
+            if disc < 0.0 {
+                continue;
+            }
+            let t = -b - disc.sqrt();
+            if t >= 0.0 && t < best_t && t <= len {
+                best_t = t;
+                best = Some(start + dir * t);
+            } else if c < 0.0 {
+                // Already inside.
+                return Some(start);
+            }
+        }
+        best
     }
 
     /// Plays the event script `script` at `time`; false when it is not a
@@ -219,12 +272,26 @@ impl Effects {
         time: f32,
         sprites: &SpriteScene,
     ) -> bool {
-        let Some(shot) =
+        let Some(mut shot) =
             crate::weapon_events::fire(script, args, local, world, players, &mut self.random)
         else {
             return false;
         };
-        let sounds = fire_sounds(script, args.bool_params[1]);
+        if let Some(first) = shot.impacts.first()
+            && let Some(hit) = self.smoke_hit(args.origin, first.point, time)
+        {
+            // Smoke occludes further impacts past the cloud surface.
+            shot.impacts.retain(|impact| {
+                (impact.point - args.origin).length_squared()
+                    <= (hit - args.origin).length_squared() + 1.0
+            });
+        }
+        let silenced = args.bool_params[1];
+        if silenced {
+            self.silenced_muzzle.retain(|&(_, until)| until > time);
+            self.silenced_muzzle.push((args.entity, time + 0.2));
+        }
+        let sounds = fire_sounds(script, silenced);
         if let Some(sound) = &mut self.sound
             && !sounds.is_empty()
         {
@@ -281,11 +348,75 @@ impl Effects {
                 .iter()
                 .position(|&model| model == shell.model);
             if let Some(model) = slot.and_then(|slot| self.shells[slot]) {
-                self.temp_models
-                    .shell(model, shell.origin, shell.velocity, shell.yaw, time);
+                if shell.model == ShellModel::Shotgun {
+                    self.temp_models.shotshell(
+                        model,
+                        shell.origin,
+                        shell.velocity,
+                        shell.yaw,
+                        time,
+                    );
+                } else {
+                    self.temp_models
+                        .shell(model, shell.origin, shell.velocity, shell.yaw, time);
+                }
             }
         }
         true
+    }
+
+    /// Particle / splash temp entities that are not sprites.
+    pub fn temp_particles(&mut self, te: &TempEntity, time: f32) {
+        let origin = Vec3::from_array(te.origin);
+        let end = Vec3::from_array(te.end);
+        match te.kind {
+            kind::TRACER => self.particles.tracer(origin, end, time),
+            kind::USER_TRACER => {
+                self.particles
+                    .user_tracer(origin, end, te.life, usize::from(te.color[0]), time)
+            }
+            kind::GUNSHOT => self.particles.gunshot(origin, &self.palette, time),
+            kind::SPARKS => self.particles.sparks(origin, time),
+            kind::PARTICLE_BURST => self.particles.particle_burst(
+                origin,
+                te.scale,
+                usize::from(te.color[0]),
+                te.life,
+                &self.palette,
+                time,
+            ),
+            kind::MULTI_GUNSHOT => self.particles.multi_gunshot(
+                origin,
+                end,
+                Vec3::from_array(te.angles),
+                te.count,
+                &self.palette,
+                time,
+            ),
+            kind::TAR_EXPLOSION => self.particles.tar_explosion(origin, &self.palette, time),
+            kind::TELEPORT => self.particles.teleport_splash(origin, &self.palette, time),
+            kind::LAVA_SPLASH => self.particles.lava_splash(origin, &self.palette, time),
+            kind::EXPLOSION_2 => {
+                self.particles
+                    .explosion2(origin, te.color[0], te.count, &self.palette, time);
+                self.dlights
+                    .alloc_dynamic(0, origin, 350.0, [255, 255, 200], time + 0.5, 300.0);
+            }
+            kind::IMPLOSION => self
+                .particles
+                .implosion(origin, te.scale, te.count, te.life, time),
+            kind::STREAK_SPLASH => self.particles.streak_splash(
+                origin,
+                end,
+                usize::from(te.color[0]),
+                te.count,
+                te.speed,
+                -te.random,
+                te.random,
+                time,
+            ),
+            _ => {}
+        }
     }
 
     pub fn blood(&mut self, te: &TempEntity, time: f32) {
@@ -346,25 +477,18 @@ impl Effects {
             }
             kind::EXPLOSION if te.flags & EXPLOSION_NO_DLIGHTS == 0 => {
                 let origin = Vec3::from_array(te.origin);
-                self.dlights.alloc_dynamic(
-                    0,
-                    origin,
-                    200.0,
-                    [250, 250, 150],
-                    time + 0.01,
-                    800.0,
-                );
-                self.dlights.alloc_dynamic(
-                    0,
-                    origin,
-                    150.0,
-                    [255, 190, 40],
-                    time + 1.0,
-                    200.0,
-                );
+                self.dlights
+                    .alloc_dynamic(0, origin, 200.0, [250, 250, 150], time + 0.01, 800.0);
+                self.dlights
+                    .alloc_dynamic(0, origin, 150.0, [255, 190, 40], time + 1.0, 200.0);
             }
             _ => {}
         }
+    }
+
+    /// CS `ReceiveW` rain/snow around the camera.
+    pub fn weather(&mut self, eye: Vec3, kind: u8, time: f32) {
+        self.particles.weather(eye, kind, time);
     }
 
     /// Moves everything on to `time` and puts it into the scenes' lists of
@@ -379,9 +503,47 @@ impl Effects {
     ) {
         self.impacts.place(time, sprites);
         self.particles.step(time, gravity);
-        self.temp_models.step(time, gravity, world);
-        self.temp_models.place(studio);
+        let mut bounces = Vec::new();
+        self.temp_models.step(time, gravity, world, &mut bounces);
+        for bounce in bounces {
+            self.play_shell_bounce(bounce.origin, bounce.bounce, bounce.speed);
+        }
+        self.temp_models.place(time, studio);
         self.dlights.decay(time);
+        self.silenced_muzzle.retain(|&(_, until)| until > time);
+    }
+
+    fn play_shell_bounce(&mut self, origin: Vec3, bounce: i32, speed: f32) {
+        let Some(sound) = &mut self.sound else {
+            return;
+        };
+        let names: &[&str] = match bounce {
+            BOUNCE_SHELL => &[
+                "player/pl_shell1.wav",
+                "player/pl_shell2.wav",
+                "player/pl_shell3.wav",
+            ],
+            BOUNCE_SHOTSHELL => &[
+                "weapons/sshell1.wav",
+                "weapons/sshell2.wav",
+                "weapons/sshell3.wav",
+            ],
+            _ => return,
+        };
+        let name = names[self.random.long(0, names.len() as i32 - 1) as usize];
+        let volume = match bounce {
+            BOUNCE_SHOTSHELL => 0.5 * (speed / 350.0).min(1.0),
+            _ => 0.8 * (speed / 350.0).min(1.0),
+        };
+        sound.play(
+            name,
+            0,
+            channel::AUTO,
+            Some(origin),
+            volume.max(0.1),
+            ATTENUATION_NORMAL,
+            100,
+        );
     }
 
     /// A footstep on the surface under `feet`: the material of the
@@ -517,8 +679,19 @@ impl Effects {
                 if let Some(slot) = MUZZLE_FLASH_EVENTS.iter().position(|&id| id == event.event)
                     && let Some(&point) = attached.points.get(slot)
                 {
-                    let kind = crate::c_parse::atoi(&event.options);
-                    self.muzzle_flash(point, kind, time, sprites);
+                    let owner = if entity.view_model {
+                        LOCAL_PLAYER
+                    } else {
+                        entity.number.unwrap_or(0)
+                    };
+                    let silenced = self
+                        .silenced_muzzle
+                        .iter()
+                        .any(|&(entity, until)| entity == owner && until > time);
+                    if !silenced {
+                        let kind = crate::c_parse::atoi(&event.options);
+                        self.muzzle_flash(point, kind, time, sprites);
+                    }
                 } else if event.event == SOUND_EVENT
                     && let Some(sound) = &mut self.sound
                 {

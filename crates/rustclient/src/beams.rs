@@ -25,10 +25,12 @@ const FOREVER: u32 = 0x8000_0000;
 
 /// Points of the noise table, less one.
 const NOISE_DIVISIONS: usize = 64;
-const MAX_SEGMENTS: usize = 64;
+const MAX_SEGMENTS: usize = 128;
 /// Circle beams are not capped by the engine; this only guards the
 /// vertex count.
-const MAX_CIRCLE_SEGMENTS: usize = 512;
+const MAX_CIRCLE_SEGMENTS: usize = 1024;
+/// Active beams list cap (≥2× GoldSrc 64); oldest are dropped on overflow.
+const MAX_BEAMS: usize = 128;
 /// A trail gets a new point once its entity is this far from the last.
 const TRAIL_SPACING: f32 = 32.0;
 /// Beams shorter than this are not drawn.
@@ -138,6 +140,9 @@ impl Beams {
         };
         let forever = te.life == 0.0 && shape != Shape::Follow;
 
+        if self.list.len() >= MAX_BEAMS {
+            self.list.remove(0);
+        }
         self.list.push(Beam {
             shape,
             flags: flags | if forever { FOREVER } else { 0 },
@@ -560,9 +565,10 @@ impl Beam {
                     let noise_index = ((index * noise_step) >> 16).min(NOISE_DIVISIONS);
                     let noise = self.noise[noise_index];
                     point += view.up * (noise * scale);
-                    point += view.right * (noise * scale * (fraction * std::f32::consts::PI * 3.0
-                        + self.freq)
-                        .cos());
+                    point += view.right
+                        * (noise
+                            * scale
+                            * (fraction * std::f32::consts::PI * 3.0 + self.freq).cos());
                 }
                 point
             })
@@ -640,20 +646,18 @@ impl Beam {
             return;
         }
         let y_axis = Vec3::new(x_axis.y, -x_axis.x, 0.0).normalize_or_zero() * radius;
-        let noise_step = (((NOISE_DIVISIONS - 1) as f32 * div * 65536.0) as usize).saturating_mul(8);
+        let noise_step =
+            (((NOISE_DIVISIONS - 1) as f32 * div * 65536.0) as usize).saturating_mul(8);
 
         let points: Vec<Vec3> = (0..=segments)
             .map(|index| {
                 let fraction = index as f32 * div;
                 let (x, y) = (fraction * TAU).sin_cos();
                 let mut point = x_axis * x + y_axis * y + center;
-                let noise =
-                    self.noise[((index * noise_step) >> 16) & (NOISE_DIVISIONS - 1)];
+                let noise = self.noise[((index * noise_step) >> 16) & (NOISE_DIVISIONS - 1)];
                 point += view.up * (noise * scale);
                 point += view.right
-                    * (noise
-                        * scale
-                        * (fraction * std::f32::consts::PI * 24.0 + self.freq).cos());
+                    * (noise * scale * (fraction * std::f32::consts::PI * 24.0 + self.freq).cos());
                 point
             })
             .collect();
@@ -814,6 +818,9 @@ mod tests {
         assert_eq!(beams.list[0].shape, Shape::Torus);
         assert_eq!(beams.list[1].shape, Shape::Disk);
         assert_eq!(beams.list[2].shape, Shape::Ring);
-        assert_eq!(beams.list[2].flags & (START_ENTITY | END_ENTITY), START_ENTITY | END_ENTITY);
+        assert_eq!(
+            beams.list[2].flags & (START_ENTITY | END_ENTITY),
+            START_ENTITY | END_ENTITY
+        );
     }
 }

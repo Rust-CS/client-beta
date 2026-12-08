@@ -26,7 +26,7 @@ pub const CVARS: &[(&str, &str)] = &[
     ("hisound", "1"),
     ("vid_renderer", "wgpu"),
     ("vid_resolution", "auto"),
-    ("vid_aspect", "auto"),
+    ("vid_aspect", "4:3"),
     ("vid_windowed", "1"),
     ("brightness", "0"),
     ("gamma", "2.5"),
@@ -39,61 +39,104 @@ pub const CVARS: &[(&str, &str)] = &[
     ("voice_boost", "0"),
     ("ui_color_scheme", "Classic"),
     ("ui_server_tab", "Internet"),
-    ("ui_disable_auto_browser", "0"),
+    ("ui_server_columns", ""),
+    ("ui_disable_auto_browser", "1"),
     ("hud_radar", "1"),
+    ("cl_radartype", "0"),
+    ("net_graph", "0"),
     ("cl_dynamiccrosshair", "1"),
     ("cl_minmodels", "0"),
     ("cl_autowepswitch", "1"),
+    ("cl_righthand", "1"),
+    ("cl_crosshair_translucent", "0"),
+    ("cl_corpsestay", "600"),
+    ("mp_decals", "300"),
+    ("max_shells", "120"),
+    ("max_smokepuffs", "120"),
+    ("cl_smoke_quality", "0"),
+    ("cl_buymenu", "0"),
+    ("cl_centername", "1"),
+    ("cl_autohelp", "0"),
+    ("cl_endgamescreenshot", "0"),
+    ("cl_observercrosshair", "1"),
+    ("cl_hdmodels", "1"),
+    ("cl_allowdownload", "0"),
     ("volume", "0.7"),
     ("fov", "90"),
     ("name", "RustPlayer"),
     ("rate", "25000"),
     ("vsync", "1"),
-    ("crosshair_size", "1"),
+    ("crosshair_size", "small"),
     ("crosshair_color", "50 250 50"),
 ];
 
+/// Stock CS 1.6 keys (gfx/shell/kb_def.lst), under this client's command names.
 pub const BINDS: &[(&str, &str, &str)] = &[
+    ("ArrowUp", "+forward", "Move forward"),
     ("KeyW", "+forward", "Move forward"),
+    ("ArrowDown", "+back", "Move backward"),
     ("KeyS", "+back", "Move backward"),
+    ("ArrowLeft", "+left", "Turn left"),
+    ("ArrowRight", "+right", "Turn right"),
     ("KeyA", "+moveleft", "Move left"),
     ("KeyD", "+moveright", "Move right"),
-    ("Space", "+jump", "Jump"),
-    ("ControlLeft", "+duck", "Duck"),
-    ("ControlRight", "+duck", "Duck"),
-    ("ShiftLeft", "+walk", "Walk"),
-    ("ShiftRight", "+walk", "Walk"),
-    ("Mouse1", "+attack", "Fire"),
-    ("Mouse2", "+attack2", "Secondary fire"),
-    ("KeyR", "+reload", "Reload"),
-    ("KeyE", "+use", "Use"),
+    ("KeyH", "+commandmenu", "Command menu"),
+    ("KeyK", "+voicerecord", "Voice transmit"),
     ("KeyB", "buy", "Buy menu"),
+    ("Comma", "primammo", "Buy primary ammo"),
+    ("Period", "secammo", "Buy secondary ammo"),
+    ("KeyO", "buyequip", "Buy equipment"),
+    ("F1", "autobuy", "Auto-buy"),
+    ("F2", "rebuy", "Re-buy"),
     ("KeyM", "chooseteam", "Choose team"),
-    ("KeyT", "messagemode", "Chat"),
-    ("KeyY", "messagemode2", "Team chat"),
     ("KeyZ", "radio1", "Radio commands"),
     ("KeyX", "radio2", "Group radio"),
     ("KeyC", "radio3", "Radio responses"),
+    ("KeyG", "drop", "Drop weapon"),
+    ("KeyN", "nightvision", "Night vision"),
+    ("Space", "+jump", "Jump"),
+    ("ControlLeft", "+duck", "Duck"),
     ("Tab", "+showscores", "Scoreboard"),
+    ("KeyI", "showbriefing", "Mission briefing"),
+    ("KeyE", "+use", "Use"),
+    ("Quote", "+moveup", "Swim up"),
+    ("Slash", "+movedown", "Swim down"),
+    ("PageUp", "+lookup", "Look up"),
+    ("PageDown", "+lookdown", "Look down"),
+    ("End", "force_centerview", "Look straight ahead"),
+    ("AltLeft", "+strafe", "Strafe modifier"),
+    ("Insert", "+klook", "Keyboard look"),
+    ("Semicolon", "+mlook", "Mouse look"),
+    ("KeyR", "+reload", "Reload"),
+    ("ShiftLeft", "+walk", "Walk"),
+    ("Mouse1", "+attack", "Fire"),
+    ("Enter", "+attack", "Fire"),
+    ("Mouse2", "+attack2", "Secondary fire"),
+    ("Backslash", "+attack2", "Secondary fire"),
+    ("KeyF", "impulse 100", "Flashlight"),
+    ("KeyT", "impulse 201", "Spray logo"),
     ("Digit1", "slot1", "Primary weapon"),
     ("Digit2", "slot2", "Secondary weapon"),
     ("Digit3", "slot3", "Knife"),
     ("Digit4", "slot4", "Grenades"),
     ("Digit5", "slot5", "Bomb"),
-    ("KeyQ", "lastinv", "Last weapon"),
-    ("KeyF", "impulse 100", "Flashlight"),
-    ("KeyN", "nightvision", "Night vision"),
-    ("KeyG", "drop", "Drop weapon"),
-    ("KeyV", "noclip", "Toggle noclip"),
-    ("Mouse3", "impulse 201", "Spray logo"),
+    ("Digit6", "slot6", "Slot 6"),
+    ("Digit7", "slot7", "Slot 7"),
+    ("Digit8", "slot8", "Slot 8"),
+    ("Digit9", "slot9", "Slot 9"),
+    ("Digit0", "slot10", "Slot 10"),
     ("WheelUp", "invprev", "Previous weapon"),
+    ("BracketLeft", "invprev", "Previous weapon"),
     ("WheelDown", "invnext", "Next weapon"),
-    ("F2", "m4a1", "Buy M4A1"),
-    ("F3", "ak47", "Buy AK-47"),
-    ("F4", "primammo", "Buy primary ammo"),
-    ("F5", "secammo", "Buy secondary ammo"),
-    ("Backquote", "toggleconsole", "Toggle console"),
+    ("BracketRight", "invnext", "Next weapon"),
+    ("KeyQ", "lastinv", "Last weapon"),
+    ("F5", "snapshot", "Screenshot"),
+    ("F10", "quit", "Quit"),
     ("Escape", "togglemenu", "Toggle menu"),
+    ("Backquote", "toggleconsole", "Toggle console"),
+    ("KeyY", "messagemode", "Chat"),
+    ("KeyU", "messagemode2", "Team chat"),
+    ("KeyV", "lookat", "Look at"),
 ];
 
 const COMMANDS: &[&str] = &[
@@ -115,10 +158,14 @@ const COMMANDS: &[&str] = &[
 pub enum Effect {
     Forward(String),
     Connect(SocketAddr),
+    /// Spawn an external ReHLDS/HLDS process for `map`, then connect locally.
+    CreateServer(String),
     Reconnect,
     Disconnect,
     ToggleConsole,
     ToggleMenu,
+    /// Toggle local mute for a 0-based voice/player slot.
+    ToggleMute(u8),
 }
 
 pub struct Settings {
@@ -126,6 +173,8 @@ pub struct Settings {
     values: BTreeMap<&'static str, String>,
     binds: Vec<(String, String)>,
     pub favourites: BTreeSet<SocketAddr>,
+    /// Master servers as `host:port`; empty means the built-in list.
+    pub masters: Vec<String>,
     pub log: VecDeque<String>,
     pub log_revision: u64,
     pub no_vsync: bool,
@@ -144,6 +193,7 @@ impl Default for Settings {
                 .map(|&(key, cmd, _)| (key.to_ascii_lowercase(), cmd.into()))
                 .collect(),
             favourites: BTreeSet::new(),
+            masters: Vec::new(),
             log: VecDeque::new(),
             log_revision: 0,
             no_vsync: false,
@@ -183,7 +233,12 @@ impl Settings {
     }
 
     pub fn color(&self) -> [f32; 4] {
-        let mut result = [1.0, 1.0, 1.0, 0.9];
+        let alpha = if self.get("cl_crosshair_translucent") == "1" {
+            0.55
+        } else {
+            0.9
+        };
+        let mut result = [1.0, 1.0, 1.0, alpha];
         for (target, input) in result
             .iter_mut()
             .zip(self.get("crosshair_color").split_whitespace())
@@ -192,6 +247,16 @@ impl Settings {
             *target = input.parse::<f32>().unwrap_or(255.0) / 255.0;
         }
         result
+    }
+
+    pub fn crosshair_scale(&self) -> f32 {
+        match self.get("crosshair_size") {
+            "auto" | "0" | "0.0" => 1.0,
+            "small" | "1" | "1.0" => 1.0,
+            "medium" | "2" | "2.0" => 2.0,
+            "large" | "3" | "3.0" => 3.0,
+            other => other.parse::<f32>().unwrap_or(1.0).clamp(0.5, 3.0),
+        }
     }
 
     pub fn set(&mut self, name: &str, value: &str) -> Result<(), &'static str> {
@@ -221,8 +286,19 @@ impl Settings {
                     .ok_or("Enter three RGB values from 0 to 255.")?;
                 format!("{r} {g} {b}")
             }
+            "crosshair_size" => {
+                let v = value.trim().to_ascii_lowercase();
+                match v.as_str() {
+                    "auto" | "small" | "medium" | "large" => v,
+                    "0" | "0.0" => "auto".into(),
+                    "1" | "1.0" => "small".into(),
+                    "2" | "2.0" => "medium".into(),
+                    "3" | "3.0" => "large".into(),
+                    _ => return Err("Enter auto, small, medium, or large."),
+                }
+            }
             "_pw" | "cl_logofile" | "cl_logocolor" | "vid_renderer" | "vid_resolution"
-            | "vid_aspect" | "ui_color_scheme" | "ui_server_tab" => {
+            | "vid_aspect" | "ui_color_scheme" | "ui_server_tab" | "ui_server_columns" => {
                 if value.len() > 128 || value.chars().any(char::is_control) {
                     return Err("Enter at most 128 bytes without control characters.");
                 }
@@ -245,11 +321,23 @@ impl Settings {
             | "voice_boost"
             | "ui_disable_auto_browser"
             | "hud_radar"
+            | "cl_radartype"
             | "cl_dynamiccrosshair"
             | "cl_minmodels"
-            | "cl_autowepswitch" => match value {
+            | "cl_autowepswitch"
+            | "cl_righthand"
+            | "cl_crosshair_translucent"
+            | "cl_centername"
+            | "cl_autohelp"
+            | "cl_endgamescreenshot"
+            | "cl_observercrosshair"
+            | "cl_hdmodels"
+            | "cl_allowdownload"
+            | "cl_buymenu"
+            | "cl_smoke_quality" => match value {
                 "1" | "true" | "on" => "1".into(),
                 "0" | "false" | "off" => "0".into(),
+                "2" if name == "cl_smoke_quality" => "2".into(),
                 _ => return Err("Enter 0 or 1."),
             },
             "rate" => value
@@ -259,14 +347,17 @@ impl Settings {
                 .to_string(),
             _ => {
                 let (min, max) = match name {
-                    "sensitivity" => (0.1, 20.0),
+                    "sensitivity" => (0.2, 20.0),
                     "volume" | "mp3volume" | "suitvolume" | "voice_scale" | "voice_volume" => {
                         (0.0, 1.0)
                     }
                     "brightness" => (0.0, 2.0),
                     "gamma" => (1.0, 3.0),
                     "fov" => (60.0, 120.0),
-                    _ => (0.5, 3.0),
+                    "net_graph" => (0.0, 3.0),
+                    "cl_corpsestay" => (0.0, 600.0),
+                    "mp_decals" | "max_shells" | "max_smokepuffs" => (0.0, 4096.0),
+                    _ => (0.0, 3.0),
                 };
                 let n = value
                     .parse::<f32>()
@@ -298,21 +389,42 @@ impl Settings {
                     key,
                     "name"
                         | "rate"
+                        | "_pw"
                         | "volume"
+                        | "mp3volume"
+                        | "suitvolume"
+                        | "hisound"
                         | "sensitivity"
                         | "fov"
                         | "vsync"
                         | "crosshair_color"
                         | "crosshair_size"
+                        | "cl_crosshair_translucent"
                         | "m_reverse"
                         | "mlook"
                         | "m_rawinput"
                         | "m_filter"
                         | "vid_resolution"
                         | "vid_windowed"
+                        | "vid_aspect"
                         | "cl_dynamiccrosshair"
+                        | "cl_minmodels"
+                        | "cl_autowepswitch"
+                        | "cl_righthand"
                         | "ui_server_tab"
+                        | "ui_server_columns"
+                        | "ui_color_scheme"
+                        | "ui_disable_auto_browser"
                         | "cl_widescreen_fov"
+                        | "voice_enable"
+                        | "voice_scale"
+                        | "voice_volume"
+                        | "voice_boost"
+                        | "hud_radar"
+                        | "cl_radartype"
+                        | "net_graph"
+                        | "cl_logofile"
+                        | "cl_logocolor"
                 ) {
                     self.print(&format!("{key} saved (no runtime effect)"));
                 }
@@ -329,10 +441,20 @@ impl Settings {
     }
 
     pub fn binding(&self, key: &str) -> Option<&str> {
-        self.binds
-            .iter()
-            .find(|(bound, _)| bound.eq_ignore_ascii_case(key))
-            .map(|(_, command)| command.as_str())
+        let find = |key: &str| {
+            self.binds
+                .iter()
+                .find(|(bound, _)| bound.eq_ignore_ascii_case(key))
+                .map(|(_, command)| command.as_str())
+        };
+        // As in the engine, one SHIFT/CTRL/ALT bind covers both sides unless
+        // the right key has a bind of its own.
+        find(key).or_else(|| match key.to_ascii_lowercase().as_str() {
+            "shiftright" => find("shiftleft"),
+            "controlright" => find("controlleft"),
+            "altright" => find("altleft"),
+            _ => None,
+        })
     }
 
     pub fn keys_for<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a str> {
@@ -545,6 +667,9 @@ impl Settings {
                         self.favourites.insert(addr);
                     })
                     .map_err(|error| error.to_string())
+            } else if let Some(address) = line.strip_prefix("master ") {
+                self.masters.push(address.trim().to_owned());
+                Ok(())
             } else if self.values.contains_key(command.as_str())
                 || matches!(command.as_str(), "bind" | "unbind" | "unbindall")
             {
@@ -590,6 +715,9 @@ impl Settings {
             writeln!(file, "unbindall")?;
             for (key, cmd) in &self.binds {
                 writeln!(file, "bind {} {}", quote(key), quote(cmd))?;
+            }
+            for master in &self.masters {
+                writeln!(file, "master {master}")?;
             }
             for addr in &self.favourites {
                 writeln!(file, "favourite {addr}")?;
@@ -646,6 +774,19 @@ fn bind_key(key: &str) -> String {
     match key.as_str() {
         "`" | "~" => "backquote".into(),
         "ctrl" => "controlleft".into(),
+        "alt" => "altleft".into(),
+        "pgup" => "pageup".into(),
+        "pgdn" => "pagedown".into(),
+        "ins" => "insert".into(),
+        "del" => "delete".into(),
+        "'" => "quote".into(),
+        "/" => "slash".into(),
+        ";" => "semicolon".into(),
+        "," => "comma".into(),
+        "." => "period".into(),
+        "[" => "bracketleft".into(),
+        "]" => "bracketright".into(),
+        "\\" => "backslash".into(),
         "shift" => "shiftleft".into(),
         "esc" => "escape".into(),
         "uparrow" => "arrowup".into(),
@@ -703,8 +844,14 @@ mod tests {
 
     #[test]
     fn config_round_trips_unbound_keys_and_quoted_commands() {
-        let dir =
-            std::env::temp_dir().join(format!("rustclient-config-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "rustclient-config-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let path = dir.join("config.cfg");
         let mut original = Settings {
             path: Some(path.clone()),

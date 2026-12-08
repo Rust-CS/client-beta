@@ -5,8 +5,8 @@
 // result up in the light gamma table and keep its top 8 bits.
 
 struct Bake {
-    // 64 style values in 256ths, four to an element.
-    values: array<vec4<u32>, 16>,
+    // STYLE_COUNT style values in 256ths, four to an element.
+    values: array<vec4<u32>, 32>,
     // x: the light gamma scale.
     scale: vec4<u32>,
     // The 1024-entry light gamma table, four to an element.

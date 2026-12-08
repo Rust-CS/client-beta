@@ -42,6 +42,8 @@ pub struct Input {
     pub forward: f32,
     pub side: f32,
     pub buttons: u16,
+    /// One-shot `usercmd_t.impulse` (flashlight 100, spray 201, …).
+    pub impulse: u8,
 }
 
 pub mod button {
@@ -90,7 +92,7 @@ struct WeaponSlot {
 
 pub struct Live {
     settings: SettingsClient,
-    userinfo: [String; 2],
+    userinfo: [String; 3],
     address: SocketAddr,
     socket: UdpSocket,
     channel: Channel,
@@ -102,7 +104,7 @@ pub struct Live {
     sent_at: Option<Instant>,
     pub files: GameFiles,
     map: Option<PathBuf>,
-    map_name: String,
+    pub map_name: String,
     download_total: usize,
     download_queue: std::collections::VecDeque<String>,
     download_progress: Instant,
@@ -131,6 +133,36 @@ pub struct Live {
     pub weapon_anim: (u8, u8, f32),
     /// Set when the server sends a mid-session `ServerInfo` (map change).
     needs_reconnect: bool,
+    /// Local spray WAD ready for `upload "!MD5…"`.
+    spray: Option<crate::spray::SprayPackage>,
+    /// Peer customizations waiting for a `!MD5…` file transfer: (player, md5).
+    pending_custom: Vec<(u8, [u8; 16])>,
+    /// Received peer spray WADs keyed by player slot (0-based).
+    pub peer_sprays: BTreeMap<u8, Vec<u8>>,
+    pub voice: crate::voice::VoiceChat,
+    /// Latest `svc_roomtype` for the audio DSP.
+    pub room_type: i16,
+    /// Decoded PCM bursts waiting for the mixer (`player`, samples, rate).
+    pub pending_voice: Vec<(u8, Vec<i16>, u32)>,
+    /// Optional live demo recorder (`record` console command).
+    pub recorder: Option<crate::demo_record::DemoRecorder>,
+    /// Rolling net_graph samples: (incoming bytes, latency ms estimate).
+    pub net_samples: std::collections::VecDeque<(u16, u16)>,
+    pub last_latency_ms: u16,
+    /// Last outbound packet size (bytes).
+    pub last_out_bytes: u16,
+    /// Rolling byte totals for k/s (reset each second).
+    net_byte_window_start: Instant,
+    net_in_window: u32,
+    net_out_window: u32,
+    pub net_in_kbs: f32,
+    pub net_out_kbs: f32,
+    /// Updates received in the current second (cl_updaterate feel).
+    net_updates_window: u32,
+    pub net_updaterate: f32,
+    /// Frames where outgoing backlog was seen (choke feel).
+    net_choke_hits: u32,
+    net_choke_samples: u32,
 }
 
 impl Live {
@@ -185,7 +217,83 @@ impl Live {
             bought_ak: false,
             weapon_anim: (0, 0, 0.0),
             needs_reconnect: false,
+            spray: None,
+            pending_custom: Vec::new(),
+            peer_sprays: BTreeMap::new(),
+            voice: crate::voice::VoiceChat::default(),
+            room_type: 0,
+            pending_voice: Vec::new(),
+            recorder: None,
+            net_samples: std::collections::VecDeque::with_capacity(128),
+            last_latency_ms: 0,
+            last_out_bytes: 0,
+            net_byte_window_start: Instant::now(),
+            net_in_window: 0,
+            net_out_window: 0,
+            net_in_kbs: 0.0,
+            net_out_kbs: 0.0,
+            net_updates_window: 0,
+            net_updaterate: 0.0,
+            net_choke_hits: 0,
+            net_choke_samples: 0,
         })
+    }
+
+    /// Packet loss percent from netchan sequence gaps.
+    pub fn net_loss_pct(&self) -> f32 {
+        let (ok, drop) = self.channel.incoming_stats();
+        let total = ok.saturating_add(drop);
+        if total == 0 {
+            0.0
+        } else {
+            drop as f32 * 100.0 / total as f32
+        }
+    }
+
+    /// Outgoing backlog fraction as a choke stand-in.
+    pub fn net_choke_pct(&self) -> f32 {
+        if self.net_choke_samples == 0 {
+            0.0
+        } else {
+            self.net_choke_hits as f32 * 100.0 / self.net_choke_samples as f32
+        }
+    }
+
+    /// Push live net_graph numbers into the HUD for this frame.
+    pub fn sync_net_graph(&mut self, mode: u8, fps: f32) {
+        let loss = self.net_loss_pct();
+        let choke = self.net_choke_pct();
+        let last_in = self.net_samples.back().map(|(b, _)| *b).unwrap_or(0);
+        self.hud.net_graph_mode = mode;
+        self.hud.net_graph = self.net_samples.iter().copied().collect();
+        self.hud.net_latency_ms = self.last_latency_ms;
+        self.hud.net_fps = fps;
+        self.hud.net_in_bytes = last_in;
+        self.hud.net_out_bytes = self.last_out_bytes;
+        self.hud.net_in_kbs = self.net_in_kbs;
+        self.hud.net_out_kbs = self.net_out_kbs;
+        self.hud.net_updaterate = self.net_updaterate;
+        self.hud.net_loss = loss;
+        self.hud.net_choke = choke;
+    }
+
+    fn tick_net_rates(&mut self, inbound: u16, outbound: u16) {
+        self.net_in_window = self.net_in_window.saturating_add(u32::from(inbound));
+        self.net_out_window = self.net_out_window.saturating_add(u32::from(outbound));
+        if inbound > 0 {
+            self.net_updates_window = self.net_updates_window.saturating_add(1);
+        }
+        let elapsed = self.net_byte_window_start.elapsed();
+        if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f32().max(0.001);
+            self.net_in_kbs = self.net_in_window as f32 / 1024.0 / secs;
+            self.net_out_kbs = self.net_out_window as f32 / 1024.0 / secs;
+            self.net_updaterate = self.net_updates_window as f32 / secs;
+            self.net_in_window = 0;
+            self.net_out_window = 0;
+            self.net_updates_window = 0;
+            self.net_byte_window_start = Instant::now();
+        }
     }
 
     pub fn address(&self) -> SocketAddr {
@@ -286,11 +394,7 @@ impl Live {
     }
 
     /// Cycle owned weapons (`invnext` / `invprev`).
-    pub fn cycle_weapon(
-        &mut self,
-        player: &DemoPlayer,
-        next: bool,
-    ) -> Result<(), Box<dyn Error>> {
+    pub fn cycle_weapon(&mut self, player: &DemoPlayer, next: bool) -> Result<(), Box<dyn Error>> {
         let owned = player
             .client()
             .client_data()
@@ -370,8 +474,7 @@ impl Live {
         {
             let ammo_type = (ammo1 != 0xFF).then_some(ammo1);
             let weapon_name = String::from_utf8_lossy(name).into_owned();
-            self.hud
-                .set_weapon_meta(id, &weapon_name, ammo_type);
+            self.hud.set_weapon_meta(id, &weapon_name, ammo_type);
             self.weapons.insert(
                 id,
                 WeaponSlot {
@@ -410,7 +513,8 @@ impl Live {
     ) -> Result<(), Box<dyn Error>> {
         if self.stage == Stage::Joined {
             let values = self.userinfo_values();
-            for (index, (key, value)) in ["name", "rate"].into_iter().zip(values).enumerate() {
+            for (index, (key, value)) in ["name", "rate", "_pw"].into_iter().zip(values).enumerate()
+            {
                 if self.userinfo[index] != value {
                     self.command(&format!("setinfo \"{key}\" \"{value}\""))?;
                     self.userinfo[index] = value;
@@ -432,6 +536,33 @@ impl Live {
                     {
                         self.received_at = now;
                         let serial = self.data_serial;
+                        let latency = now
+                            .saturating_duration_since(self.sent_at.unwrap_or(now))
+                            .as_millis()
+                            .min(999) as u16;
+                        self.last_latency_ms = latency;
+                        let inbound = (received.message.len()
+                            + received.assembled.as_ref().map_or(0, Vec::len))
+                            as u16;
+                        if self.net_samples.len() == 128 {
+                            self.net_samples.pop_front();
+                        }
+                        self.net_samples.push_back((inbound, latency));
+                        self.tick_net_rates(inbound, 0);
+                        if let Some(recorder) = &mut self.recorder {
+                            let origin = player
+                                .client()
+                                .client_data()
+                                .map(|data| data.vec3("origin"))
+                                .unwrap_or([0.0; 3]);
+                            let angles = [input.angles.x, input.angles.y, input.angles.z];
+                            let _ = recorder.write_message(
+                                origin,
+                                angles,
+                                received.sequence,
+                                &received.message,
+                            );
+                        }
                         self.message(player, &received.message, received.sequence, seconds)?;
                         if let Some(message) = received.assembled {
                             self.message(player, &message, received.sequence, seconds)?;
@@ -439,17 +570,21 @@ impl Live {
                         if received.file_fragment && self.stage == Stage::Downloading {
                             self.download_progress = now;
                         }
-                        if let Some(file) = received.download
-                            && self.stage == Stage::Downloading
-                            && self
-                                .download_queue
-                                .front()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(&file.name))
-                        {
-                            let name = self.download_queue.pop_front().expect("matched download");
-                            self.files.save_download(&name, &file.bytes)?;
-                            println!("LAN downloaded {name} ({} bytes)", file.bytes.len());
-                            self.next_download(player)?;
+                        if let Some(file) = received.download {
+                            if self.stage == Stage::Downloading
+                                && self
+                                    .download_queue
+                                    .front()
+                                    .is_some_and(|name| name.eq_ignore_ascii_case(&file.name))
+                            {
+                                let name =
+                                    self.download_queue.pop_front().expect("matched download");
+                                self.files.save_download(&name, &file.bytes)?;
+                                println!("LAN downloaded {name} ({} bytes)", file.bytes.len());
+                                self.next_download(player)?;
+                            } else if file.name.starts_with("!MD5") {
+                                self.take_customization_download(&file.name, file.bytes);
+                            }
                         }
                         if serial != self.data_serial
                             && let Some(data) = player.client().client_data()
@@ -518,8 +653,21 @@ impl Live {
             }
             self.commands
                 .push_back((self.channel.outgoing_sequence(), input, msec));
+            self.append_voice_transmit(&mut movement);
         }
-        self.socket.send(&self.channel.encode(&movement))?;
+        self.net_choke_samples = self.net_choke_samples.saturating_add(1);
+        if self.channel.outgoing_backlog() {
+            self.net_choke_hits = self.net_choke_hits.saturating_add(1);
+        }
+        // Soft decay so choke doesn't stick forever after a burst.
+        if self.net_choke_samples >= 200 {
+            self.net_choke_hits /= 2;
+            self.net_choke_samples /= 2;
+        }
+        let packet = self.channel.encode(&movement);
+        self.last_out_bytes = packet.len().min(u16::MAX as usize) as u16;
+        self.tick_net_rates(0, self.last_out_bytes);
+        self.socket.send(&packet)?;
         self.sent_at = Some(now);
         Ok(())
     }
@@ -534,9 +682,14 @@ impl Live {
                     challenge.auth, challenge.secure
                 );
                 self.userinfo = self.userinfo_values();
-                let [name, rate] = &self.userinfo;
+                let [name, rate, pw] = &self.userinfo;
+                let pw_field = if pw.is_empty() {
+                    String::new()
+                } else {
+                    format!("\\_pw\\{pw}")
+                };
                 self.handshake = format!(
-                    "connect 48 {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{USERINFO}\"\n",
+                    "connect 48 {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{pw_field}{USERINFO}\"\n",
                     challenge.number
                 )
                 .into_bytes();
@@ -611,9 +764,9 @@ impl Live {
                         || name.contains('/')
                         || name.contains('\\')
                         || name.contains("..")
-                        || !name.bytes().all(|byte| {
-                            byte.is_ascii_alphanumeric() || b"_-.%$".contains(&byte)
-                        })
+                        || !name
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.%$".contains(&byte))
                     {
                         return Err(format!("invalid LAN map name {name:?}").into());
                     }
@@ -669,9 +822,51 @@ impl Live {
                     println!("LAN sign-on {number} received, sent sendents");
                 }
                 Event::StuffText(text) => {
+                    for line in text.lines() {
+                        if let Some(name) = parse_upload_command(line) {
+                            self.begin_upload(&name)?;
+                        }
+                    }
                     let commands = self.settings.borrow_mut().server_text(&text);
                     for command in commands {
                         self.command(&command)?;
+                    }
+                }
+                Event::RoomType(room) => self.room_type = room,
+                Event::VoiceInit { codec, quality } => {
+                    self.voice.init(codec, quality);
+                }
+                Event::VoiceData { player, data } => {
+                    let voice_on = self.settings.borrow().get("voice_enable") != "0";
+                    if voice_on && !self.voice.is_muted(player) {
+                        self.voice.mark_talking(player);
+                        // Scoreboard / BotVoice use 1-based slots; svc_voicedata is 0-based.
+                        self.hud.mark_talking(player.saturating_add(1));
+                        if let Some((samples, rate)) = self.voice.decode_pcm(&data) {
+                            self.pending_voice.push((player, samples, rate));
+                        }
+                    }
+                }
+                Event::Customization {
+                    player, kind, md5, ..
+                } => {
+                    // t_decal = 3. Peer logos arrive here after our upload.
+                    if kind == 3
+                        && let Some(md5) = md5
+                    {
+                        if self.spray.as_ref().is_some_and(|s| s.md5 == md5) {
+                            // Our own logo echoed back — already local.
+                        } else if let Some(bytes) = self
+                            .peer_sprays
+                            .values()
+                            .find(|wad| md5::compute(wad).0 == md5)
+                            .cloned()
+                        {
+                            self.peer_sprays.insert(player, bytes);
+                        } else {
+                            self.pending_custom.retain(|(p, _)| *p != player);
+                            self.pending_custom.push((player, md5));
+                        }
                     }
                 }
                 Event::CvarQuery { request, name } => self.cvar(request, &name)?,
@@ -733,6 +928,21 @@ impl Live {
                         self.hud
                             .set_weapon_meta(*id, &weapon.name, weapon.ammo_type);
                     }
+                    if name == "WeapPickup"
+                        && self.settings.borrow().get("cl_autowepswitch") != "0"
+                        && let Some(&id) = data.first()
+                        && let Some(weapon) = self.weapons.get(&id)
+                    {
+                        let name = weapon.name.clone();
+                        let current = player
+                            .client()
+                            .client_data()
+                            .map_or(0, |data| data.i32("m_iId") as u8);
+                        if id != current {
+                            self.last_weapon = Some(current);
+                            let _ = self.command(&name);
+                        }
+                    }
                     if self.check_buy {
                         self.money = self.hud.money().max(0) as u32;
                         self.buy_zone = self.hud.buy_zone();
@@ -749,14 +959,12 @@ impl Live {
                             );
                         }
                         if name == "TextMsg" && self.purchase_sent {
-                            if let Some(text) = data.get(1..).and_then(|rest| {
-                                rest.split(|&byte| byte == 0).next()
-                            }) && text.starts_with(b"#")
+                            if let Some(text) = data
+                                .get(1..)
+                                .and_then(|rest| rest.split(|&byte| byte == 0).next())
+                                && text.starts_with(b"#")
                             {
-                                println!(
-                                    "LAN server message: {}",
-                                    String::from_utf8_lossy(text)
-                                );
+                                println!("LAN server message: {}", String::from_utf8_lossy(text));
                             }
                         }
                     }
@@ -904,7 +1112,16 @@ impl Live {
             return Err("local BSP checksum differs from the server map".into());
         }
         Munge::Channel.encode(&mut crc, (!count as u32) & 255);
-        self.channel.queue(&[5, 0, 0])?;
+        let (logo, color) = {
+            let settings = self.settings.borrow();
+            (
+                settings.get("cl_logofile").to_owned(),
+                settings.get("cl_logocolor").to_owned(),
+            )
+        };
+        self.spray = crate::spray::package(&self.files, &logo, &color);
+        let resources = crate::spray::resource_list(&self.files, &logo, &color);
+        self.channel.queue(&resources)?;
         if !player.client().consistency.is_empty() {
             let response = consistency_response(player.client(), &self.files, count)?;
             self.channel.queue(&response)?;
@@ -922,9 +1139,69 @@ impl Live {
         Ok(())
     }
 
-    fn userinfo_values(&self) -> [String; 2] {
+    /// `CL_BeginUpload_f`: push the local spray onto the file fragment stream.
+    fn begin_upload(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
+        let Some(spray) = &self.spray else {
+            return Ok(());
+        };
+        if !name.eq_ignore_ascii_case(&spray.upload_name()) {
+            println!("LAN ignoring upload request for {name}");
+            return Ok(());
+        }
+        self.channel.queue_file(&spray.upload_name(), &spray.wad)?;
+        println!(
+            "LAN uploading spray {} ({} bytes)",
+            spray.upload_name(),
+            spray.wad.len()
+        );
+        Ok(())
+    }
+
+    fn take_customization_download(&mut self, name: &str, bytes: Vec<u8>) {
+        let Some(hex) = name.strip_prefix("!MD5").filter(|h| h.len() == 32) else {
+            return;
+        };
+        let mut md5 = [0u8; 16];
+        for (i, slot) in md5.iter_mut().enumerate() {
+            let Ok(value) = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) else {
+                return;
+            };
+            *slot = value;
+        }
+        if md5::compute(&bytes).0 != md5 {
+            println!("LAN rejected spray download with MD5 mismatch");
+            return;
+        }
+        if let Some(index) = self
+            .pending_custom
+            .iter()
+            .position(|(_, hash)| *hash == md5)
+        {
+            let (player, _) = self.pending_custom.remove(index);
+            self.peer_sprays.insert(player, bytes);
+            println!("LAN received peer spray for player {player}");
+        }
+    }
+
+    fn userinfo_values(&self) -> [String; 3] {
         let settings = self.settings.borrow();
-        ["name", "rate"].map(|key| settings.get(key).to_owned())
+        ["name", "rate", "_pw"].map(|key| settings.get(key).to_owned())
+    }
+
+    /// Best-effort `clc_voicedata` while push-to-talk is held (silence stub;
+    /// Speex encode still needs a native codec).
+    fn append_voice_transmit(&self, datagram: &mut Vec<u8>) {
+        if !self.voice.transmitting() {
+            return;
+        }
+        if self.settings.borrow().get("voice_enable") == "0" {
+            return;
+        }
+        // GoldSrc: clc_voicedata (8), i16 size, payload — carried in the move datagram.
+        let payload = [0u8; 8];
+        datagram.push(8);
+        datagram.extend((payload.len() as i16).to_le_bytes());
+        datagram.extend(payload);
     }
 
     fn cvar(&mut self, request: Option<i32>, name: &str) -> Result<(), Box<dyn Error>> {
@@ -969,6 +1246,9 @@ impl Live {
         current.set("sidemove", Value::Float(input.side));
         current.set("viewangles[0]", Value::Float(input.angles.x));
         current.set("viewangles[1]", Value::Float(input.angles.y));
+        if input.impulse != 0 {
+            current.set("impulse", Value::Integer(i64::from(input.impulse)));
+        }
 
         let mut writer = BitWriter::default();
         writer.bits(0, 8);
@@ -1044,13 +1324,9 @@ fn fastdl_encode_path(path: &str) -> String {
             let mut out = String::with_capacity(part.len());
             for byte in part.bytes() {
                 match byte {
-                    b'A'..=b'Z'
-                    | b'a'..=b'z'
-                    | b'0'..=b'9'
-                    | b'-'
-                    | b'_'
-                    | b'.'
-                    | b'~' => out.push(byte as char),
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        out.push(byte as char)
+                    }
                     _ => out.push_str(&format!("%{byte:02X}")),
                 }
             }
@@ -1062,9 +1338,8 @@ fn fastdl_encode_path(path: &str) -> String {
 
 /// Tries plain and `.bz2` FastDL URLs for a resource name.
 fn fastdl_fetch(base: &str, name: &str) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-    let relative = GameFiles::local_resource_path(name).unwrap_or_else(|| {
-        name.replace('\\', "/").trim_start_matches('/').to_string()
-    });
+    let relative = GameFiles::local_resource_path(name)
+        .unwrap_or_else(|| name.replace('\\', "/").trim_start_matches('/').to_string());
     let mut candidates = vec![relative.clone()];
     let original = name.replace('\\', "/");
     if !original.eq_ignore_ascii_case(&relative) && !original.contains("..") {
@@ -1112,6 +1387,18 @@ fn fastdl_fetch(base: &str, name: &str) -> Result<Option<Vec<u8>>, Box<dyn Error
         println!("LAN FastDL miss {relative}");
     }
     Ok(None)
+}
+
+/// `upload "!MD5…"` from `svc_stufftext` (`SV_CheckFile`).
+fn parse_upload_command(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("upload")?;
+    let rest = rest.trim_start();
+    let name = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next()?
+    } else {
+        rest.split_whitespace().next()?
+    };
+    (name.len() == 36 && name.starts_with("!MD5")).then(|| name.to_owned())
 }
 
 /// Reply using the installed game files and local model geometry.
@@ -1235,6 +1522,7 @@ mod tests {
             forward: 400.0,
             buttons: button::ATTACK,
             side: 0.0,
+            impulse: 0,
         };
         let mut buf = [0; 2048];
         let mut server_channel = Channel::default();
@@ -1355,9 +1643,6 @@ mod tests {
 
     #[test]
     fn fastdl_encodes_dollar_map_names() {
-        assert_eq!(
-            fastdl_encode_path("maps/$2000$.bsp"),
-            "maps/%242000%24.bsp"
-        );
+        assert_eq!(fastdl_encode_path("maps/$2000$.bsp"), "maps/%242000%24.bsp");
     }
 }
