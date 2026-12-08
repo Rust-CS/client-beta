@@ -2270,7 +2270,7 @@ impl App {
             // Stock binds for client commands that are not implemented yet:
             // they must not be forwarded to the server.
             "+commandmenu" | "+moveup" | "+movedown" | "+strafe" | "+klook" | "snapshot"
-            | "quit" | "showbriefing" | "slot7" | "slot8" | "slot9" | "slot10" => {}
+            | "quit" | "quit prompt" | "sizeup" | "sizedown" | "showbriefing" | "slot7" | "slot8" | "slot9" | "slot10" => {}
             command if command.starts_with("impulse ") => {
                 if let Ok(value) = command["impulse ".len()..].trim().parse::<u8>() {
                     self.pending_impulse = value;

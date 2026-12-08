@@ -71,7 +71,8 @@ pub const CVARS: &[(&str, &str)] = &[
     ("crosshair_color", "50 250 50"),
 ];
 
-/// Stock CS 1.6 keys (gfx/shell/kb_def.lst), under this client's command names.
+/// Stock CS 1.6 keys (a fresh Steam config.cfg, plus kb_def.lst's backslash),
+/// under this client's command names.
 pub const BINDS: &[(&str, &str, &str)] = &[
     ("ArrowUp", "+forward", "Move forward"),
     ("KeyW", "+forward", "Move forward"),
@@ -132,12 +133,14 @@ pub const BINDS: &[(&str, &str, &str)] = &[
     ("BracketRight", "invnext", "Next weapon"),
     ("KeyQ", "lastinv", "Last weapon"),
     ("F5", "snapshot", "Screenshot"),
-    ("F10", "quit", "Quit"),
+    ("F10", "quit prompt", "Quit"),
+    ("Equal", "sizeup", "Increase screen size"),
+    ("Minus", "sizedown", "Decrease screen size"),
+    ("Pause", "pause", "Pause"),
     ("Escape", "togglemenu", "Toggle menu"),
     ("Backquote", "toggleconsole", "Toggle console"),
     ("KeyY", "messagemode", "Chat"),
     ("KeyU", "messagemode2", "Team chat"),
-    ("KeyV", "lookat", "Look at"),
 ];
 
 const COMMANDS: &[&str] = &[

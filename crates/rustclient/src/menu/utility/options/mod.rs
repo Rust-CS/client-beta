@@ -748,17 +748,25 @@ pub(super) fn keyboard(
                 },
             );
             ui.bevel(plate, "buttonborder", active);
-            caption(
-                ui,
-                rect(plate.x + 6.0, y, width - 6.0, row),
-                &text,
+            // One pixel down: the line box sits high over capitals.
+            ui.paints.push(WidgetPaint::Text(
+                rect(plate.x, plate.y + 1.0, plate.w, plate.h),
+                text,
                 if active { [24, 28, 20, 255] } else { WHITE },
-            );
+                Align::Center,
+                Role::Normal,
+            ));
             chips.push((line, chord.to_owned()));
             x += width + 4.0;
         }
         if selected && x + 20.0 <= end {
-            ui.button(ADD_KEY, rect(x, y + 2.0, 20.0, row - 4.0), "+", false, "");
+            let plate = rect(x, y + 2.0, 20.0, row - 4.0);
+            ui.hit(ADD_KEY, plate, true, "");
+            ui.fill(plate, [76, 88, 68, 255]);
+            ui.bevel(plate, "buttonborder", ui.input.pressed == Some(ADD_KEY));
+            // Drawn as bars: a font's "+" does not sit in the middle of the line.
+            ui.fill(rect(plate.x + 6.0, plate.y + 8.0, 8.0, 2.0), WHITE);
+            ui.fill(rect(plate.x + 9.0, plate.y + 5.0, 2.0, 8.0), WHITE);
         }
     }
     if count == 0 {

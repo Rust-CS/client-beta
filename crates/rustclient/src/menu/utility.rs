@@ -15,7 +15,7 @@ use super::*;
 use crate::{
     gui_renderer::Edit,
     server_browser::Browser,
-    settings::{BINDS, Client, Effect, Settings, parse_address},
+    settings::{BINDS, Client, Effect, Settings},
 };
 
 const SCHEME_HEIGHT: u32 = 480;
@@ -109,6 +109,8 @@ mod game_info;
 use game_info::GameInfo;
 mod masters;
 use masters::Masters;
+mod add_server;
+use add_server::{AddServer, Intent};
 mod options;
 use options::*;
 
@@ -493,7 +495,7 @@ pub struct Utility {
     /// Mic test is unavailable until capture exists (see voice.rs).
     mic_testing: bool,
 
-    editing_favourite: bool,
+    add_server: Option<AddServer>,
     combo: bool,
     /// Map type-ahead on Create Server, and when its last key arrived.
     typed: String,
@@ -590,7 +592,7 @@ impl Utility {
             keyboard_defaults_grab: None,
             video_modes: default_video_modes(),
             mic_testing: false,
-            editing_favourite: false,
+            add_server: None,
             combo: false,
             typed: String::new(),
             typed_at: Instant::now(),
@@ -727,6 +729,7 @@ impl Utility {
                 self.refresh();
             }
             Kind::Loading => self.input.focus = Some(CANCEL),
+            Kind::Quit => self.input.focus = Some(OK),
             // Retail Activate focuses MapList (tabPosition 1) — orange selection plate.
             Kind::Create => self.input.focus = Some(MAP),
             _ => {}
@@ -740,7 +743,7 @@ impl Utility {
         self.binding = None;
         self.selected_chord = None;
         self.bind_note = None;
-        self.editing_favourite = false;
+        self.add_server = None;
         self.combo = false;
         self.option_combo = None;
         self.armed_option = None;
@@ -1118,30 +1121,8 @@ impl Utility {
         if matches!(self.kind, Some(Kind::Options)) && self.advanced.is_some() {
             return self.advanced_action(id);
         }
-        if self.editing_favourite {
-            match id {
-                OK => match parse_address(self.field.text()) {
-                    Ok(address) => {
-                        {
-                            let mut client = self.client.borrow_mut();
-                            client.favourites.insert(address);
-                            client.persist();
-                        }
-                        self.selected = Some(address);
-                        self.remember_server(address);
-                        self.editing_favourite = false;
-                        self.page = 1;
-                        self.refresh();
-                    }
-                    Err(error) => self.error = Some(error.into()),
-                },
-                CLOSE | CANCEL => {
-                    self.editing_favourite = false;
-                    self.error = None;
-                }
-                _ => {}
-            }
-            return None;
+        if self.add_server.is_some() {
+            return self.add_server_action(id);
         }
         if matches!(id, SCROLL_UP | SCROLL_DOWN) {
             self.adjust(
@@ -1374,7 +1355,7 @@ impl Utility {
                     }
                 }
                 ADD => {
-                    self.editing_favourite = true;
+                    self.add_server = Some(AddServer::default());
                     self.filter_combo = 0;
                     self.replace("");
                     self.error = None;
@@ -1440,6 +1421,117 @@ impl Utility {
             | Kind::Players => {}
         }
         None
+    }
+
+    fn add_server_action(&mut self, id: usize) -> Option<Action> {
+        if let SERVER_MENU..=SERVER_MENU_LAST = id {
+            return self.add_server_menu(id - SERVER_MENU);
+        }
+        let state = self.add_server.as_mut()?;
+        let [_, up, down] = add_server::SCROLL_IDS;
+        match id {
+            // Enter after a search adds the picked server, not a guessed port.
+            OK if state.found(self.field.text()) => {
+                return self.add_server_action(add_server::ADD_SELECTED);
+            }
+            add_server::ADD | OK => {
+                if let Some(address) = state.submit(Intent::Add, self.field.text()) {
+                    self.add_favourite(address);
+                }
+            }
+            add_server::FIND => {
+                state.submit(Intent::Find, self.field.text());
+            }
+            add_server::ADD_SELECTED => {
+                // The window stays open so that more can be added.
+                if let Some(address) = state.selected {
+                    state.changed = true;
+                    let mut client = self.client.borrow_mut();
+                    client.favourites.insert(address);
+                    client.persist();
+                }
+            }
+            id if id >= add_server::ROWS => {
+                let Some(&address) = state.rows.get(id - add_server::ROWS) else {
+                    return None;
+                };
+                state.selected = Some(address);
+                let now = Instant::now();
+                if self.last_click.is_some_and(|(last, at)| {
+                    last == address && now.duration_since(at).as_millis() < 400
+                }) {
+                    self.last_click = None;
+                    return self.add_server_action(add_server::ADD_SELECTED);
+                } else {
+                    self.last_click = Some((address, now));
+                }
+            }
+            id if id == up => state.scroll = state.scroll.saturating_sub(1),
+            id if id == down => state.scroll += 1,
+            add_server::CLOSE | CLOSE | CANCEL => {
+                let added = state.selected.filter(|_| state.changed);
+                self.close_add_server();
+                if let Some(address) = added {
+                    self.show_favourite(address);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// The right-click menu over a search result.
+    fn add_server_menu(&mut self, item: usize) -> Option<Action> {
+        let (_, address) = self.server_menu.take()?;
+        let state = self.add_server.as_mut()?;
+        // Joining and Game Info start from what the search already knows.
+        if let Some(server) = state.server(address) {
+            self.browser.servers.insert(address, server);
+        }
+        match item {
+            0 => return self.join(address),
+            1 => self.show_info(address),
+            2 => {
+                if let Err(error) = state.refresh_server(address) {
+                    self.error = Some(error.to_string());
+                }
+            }
+            _ => {
+                state.changed = true;
+                let mut client = self.client.borrow_mut();
+                if !client.favourites.remove(&address) {
+                    client.favourites.insert(address);
+                }
+                client.persist();
+            }
+        }
+        None
+    }
+
+    fn close_add_server(&mut self) {
+        self.add_server = None;
+        if self.filters.open {
+            self.replace(&self.filters.map.clone());
+        }
+        self.input.focus = None;
+    }
+
+    /// Switches to Favorites with the server selected.
+    fn show_favourite(&mut self, address: SocketAddr) {
+        self.selected = Some(address);
+        self.page = SERVER_PAGE_FAVORITES;
+        self.refresh();
+    }
+
+    fn add_favourite(&mut self, address: SocketAddr) {
+        {
+            let mut client = self.client.borrow_mut();
+            client.favourites.insert(address);
+            client.persist();
+        }
+        self.remember_server(address);
+        self.close_add_server();
+        self.show_favourite(address);
     }
 
     fn masters_action(&mut self, id: usize) {
@@ -1703,6 +1795,11 @@ impl Utility {
                 self.input.motion(self.point, &self.targets);
                 self.arm_map(self.input.hover);
                 self.frame.motion(self.point);
+                if let Some(state) = &mut self.add_server
+                    && let Some((from, offset)) = state.grab
+                {
+                    state.offset = std::array::from_fn(|i| offset[i] + self.point[i] - from[i]);
+                }
                 if let Some(info) = &mut self.game_info
                     && let Some((from, offset)) = info.grab
                 {
@@ -1758,6 +1855,12 @@ impl Utility {
                     -amount
                 };
                 self.server_menu = None;
+                if let Some(state) = &mut self.add_server
+                    && self.game_info.is_none()
+                {
+                    state.scroll = state.scroll.saturating_add_signed(amount.round() as isize);
+                    return None;
+                }
                 if let Some(state) = &mut self.masters {
                     state.scroll = state.scroll.saturating_add_signed(amount.round() as isize);
                     return None;
@@ -1808,13 +1911,15 @@ impl Utility {
                 if *button == MouseButton::Right
                     && down
                     && matches!(self.kind, Some(Kind::Servers))
-                    && !self.editing_favourite
                     && self.game_info.is_none()
                     && self.masters.is_none()
                 {
                     let [x, y] = self.point;
                     let header = self.header;
-                    let inside = x >= header.x
+                    // The Add Server results have rows but no column menu.
+                    let adding = self.add_server.as_ref();
+                    let inside = adding.is_none()
+                        && x >= header.x
                         && x < header.x + header.w
                         && y >= header.y
                         && y < header.y + header.h;
@@ -1825,11 +1930,17 @@ impl Utility {
                         .input
                         .hover
                         .filter(|_| !inside)
-                        .and_then(|id| id.checked_sub(ROWS))
-                        .and_then(|index| self.rows.get(index).copied())
+                        .and_then(|id| match adding {
+                            Some(state) => state.rows.get(id.checked_sub(add_server::ROWS)?),
+                            None => self.rows.get(id.checked_sub(ROWS)?),
+                        })
+                        .copied()
                         .map(|address| (self.point, address));
                     if let Some((_, address)) = self.server_menu {
-                        self.selected = Some(address);
+                        match &mut self.add_server {
+                            Some(state) => state.selected = Some(address),
+                            None => self.selected = Some(address),
+                        }
                     }
                 }
                 if *button != MouseButton::Left {
@@ -1936,8 +2047,12 @@ impl Utility {
                         return None;
                     }
                 }
+                if let Some(state) = &mut self.add_server {
+                    state.grab = (down && self.input.hover == Some(add_server::DRAG))
+                        .then_some((self.point, state.offset));
+                }
                 if down
-                    && self.masters.is_some()
+                    && (self.masters.is_some() || self.add_server.is_some())
                     && self.input.hover != Some(FIELD)
                 {
                     // Nothing underneath may start a drag or switch tabs.
@@ -2138,7 +2253,7 @@ impl Utility {
                     } else {
                         OK
                     });
-                let entry = self.editing_favourite || self.masters.is_some();
+                let entry = self.add_server.is_some() || self.masters.is_some();
                 return self.action(if entry && id == FIELD {
                     OK
                 } else {
@@ -2179,7 +2294,7 @@ impl Utility {
                     self.arm_map(self.input.focus);
                     if let Some(index) = self.input.focus.and_then(|id| id.checked_sub(ROWS))
                         && matches!(self.kind, Some(Kind::Servers))
-                        && !self.editing_favourite
+                        && self.add_server.is_none()
                     {
                         self.selected = self.rows.get(index).copied();
                     }
@@ -2389,8 +2504,10 @@ impl Utility {
         let (name, size) = self.theme.font(role, SCHEME_HEIGHT);
         // Create Server / Servers match GameUI's FreeType metrics: a 15px em,
         // 12px in list rows and column headers.
-        if matches!(self.kind, Some(Kind::Create | Kind::Servers | Kind::Options))
-            && matches!(role, Role::Normal | Role::Small | Role::Title)
+        if matches!(
+            self.kind,
+            Some(Kind::Create | Kind::Servers | Kind::Options | Kind::Quit)
+        ) && matches!(role, Role::Normal | Role::Small | Role::Title)
         {
             let em = if matches!(role, Role::Small) { 12 } else { 15 };
             return self.fonts.interface(em, 400).map(|face| Face { em: true, ..face });
@@ -2450,11 +2567,12 @@ impl Utility {
                 );
                 [frame.w.max(400.0), frame.h.max(120.0)]
             }
-            Kind::Quit => [320.0, 125.0],
+            // Retail QueryBox.
+            Kind::Quit => [355.0, 116.0],
             Kind::About => [340.0, 135.0],
             Kind::Players => [460.0, 300.0],
         };
-        let modal = self.editing_favourite || self.binding.is_some();
+        let modal = self.binding.is_some();
         let options_overlay = self.advanced.is_some() || self.keyboard_defaults;
         let minimum = match kind {
             Kind::Console => [340.0, 190.0],
@@ -2484,6 +2602,9 @@ impl Utility {
         let console_row = f32::from(self.theme.font(Role::Console, SCHEME_HEIGHT).1) + 3.0;
         if !self.input.pressed.is_some_and(|id| id >= ROWS) {
             self.browser.poll();
+            if let Some(address) = self.add_server.as_mut().and_then(AddServer::poll) {
+                self.add_favourite(address);
+            }
         }
         let mut widgets = Widgets::new(&self.theme, &self.input, screen);
         let title = match kind {
@@ -2492,7 +2613,7 @@ impl Utility {
             Kind::Servers => "Servers",
             Kind::Create => "Create Server",
             Kind::Loading => "Loading…",
-            Kind::Quit => "Quit Game",
+            Kind::Quit => "Quit game",
             Kind::About => "About RustClient",
             Kind::Players => "Current Players",
         };
@@ -2504,6 +2625,7 @@ impl Utility {
             || options_overlay
             || self.game_info.is_some()
             || self.masters.is_some()
+            || self.add_server.is_some()
         {
             0.0
         } else {
@@ -2515,9 +2637,10 @@ impl Utility {
             widgets.frame_ex(
                 bounds,
                 title,
-                (DRAG, Some(CLOSE), resize),
+                // The retail question box has no close button.
+                (DRAG, (!matches!(kind, Kind::Quit)).then_some(CLOSE), resize),
                 focus,
-                matches!(kind, Kind::Create | Kind::Servers),
+                matches!(kind, Kind::Create | Kind::Servers | Kind::Quit),
             )
         };
         let client = self.client.borrow();
@@ -2754,7 +2877,7 @@ impl Utility {
                             self.scroll = 0;
                         }
                         let search = at(17.0, 66.0, bounds.w - 32.0);
-                        if self.option_field == SEARCH && !self.keyboard_defaults {
+                        if self.option_field == SEARCH && !self.keyboard_defaults && self.binding.is_none() {
                             field = Some(search);
                         } else {
                             widgets.inset(search);
@@ -3145,48 +3268,30 @@ impl Utility {
                 }
                 if self.keyboard_defaults {
                     let r = rect(
-                        (bounds.x + (bounds.w - 360.0) * 0.5 + self.keyboard_defaults_offset[0]).floor(),
-                        (bounds.y + (bounds.h - 140.0) * 0.5 + self.keyboard_defaults_offset[1]).floor(),
-                        360.0,
-                        140.0,
+                        (bounds.x + (bounds.w - 400.0) * 0.5 + self.keyboard_defaults_offset[0]).floor(),
+                        (bounds.y + (bounds.h - 116.0) * 0.5 + self.keyboard_defaults_offset[1]).floor(),
+                        400.0,
+                        116.0,
                     );
                     widgets.hit(KB_DEFAULTS_BODY, r, false, "");
                     let (_, icon) = widgets.frame_ex(
                         r,
                         "Keyboard settings",
-                        (KB_DEFAULTS_DRAG, Some(KB_DEFAULTS_CLOSE), None),
+                        (KB_DEFAULTS_DRAG, None, None),
                         1.0,
                         true,
                     );
                     info_icon = icon;
-                    options::caption(
+                    question(
                         widgets,
-                        rect(r.x + 20.0, r.y + 48.0, r.w - 40.0, 40.0),
-                        "Reset all actions to use their default keys?",
-                        GRAY,
-                    );
-                    widgets.button_enabled(
-                        KB_DEFAULTS_OK,
-                        rect(r.x + r.w - 168.0, r.y + r.h - 36.0, 72.0, 24.0),
-                        "OK",
-                        false,
-                        "",
-                        true,
-                        true,
-                    );
-                    widgets.button_enabled(
-                        KB_DEFAULTS_CANCEL,
-                        rect(r.x + r.w - 88.0, r.y + r.h - 36.0, 72.0, 24.0),
-                        "Cancel",
-                        false,
-                        "",
-                        true,
-                        false,
+                        r,
+                        &[("Reset all actions to use their default keys?", WHITE_TEXT)],
+                        &[(KB_DEFAULTS_OK, "OK", 66.0), (KB_DEFAULTS_CANCEL, "Cancel", 66.0)],
                     );
                 }
             }
             Kind::Servers => {
-                if self.filters.open && !self.editing_favourite && self.masters.is_none() {
+                if self.filters.open && self.add_server.is_none() && self.masters.is_none() {
                     self.filters.map = self.field.text().to_owned();
                 }
                 if let Some(error) = self.browser.last_error.take() {
@@ -3255,7 +3360,12 @@ impl Utility {
                     total,
                     &self.browser,
                     self.selected,
-                    self.game_info.is_none() && self.masters.is_none(),
+                    self.game_info.is_none() && self.masters.is_none() && self.add_server.is_none(),
+                    ListView {
+                        row_ids: ROWS,
+                        interactive: true,
+                        marked: None,
+                    },
                 );
                 let refreshing = self.browser.refreshing();
                 let muted = [160, 170, 149, 255];
@@ -3484,8 +3594,30 @@ impl Utility {
                         );
                     }
                 }
-                if let Some(([x, y], _)) = self.server_menu {
-                    let favourite = if self.page == SERVER_PAGE_FAVORITES {
+                if let Some(state) = &mut self.add_server {
+                    if self.filters.open {
+                        filter_map_stand_in(&mut widgets, bounds, &self.filters.map);
+                    }
+                    let (r, icon) =
+                        state.paint(&mut widgets, bounds, self.field.text(), &settings.favourites);
+                    info_icon = icon;
+                    widgets.fill(r, [62, 70, 55, 255]);
+                    widgets.bevel(r, "textentryborder", true);
+                    if self.game_info.is_none() && self.server_menu.is_none() {
+                        field = Some(r);
+                        widgets.hit(FIELD, r, true, "");
+                    } else {
+                        // Typed text is drawn last; keep it under what is on top.
+                        let value = rect(r.x + 5.0, r.y, r.w - 10.0, r.h);
+                        widgets.caption(value, self.field.text(), [216, 222, 211, 255]);
+                    }
+                }
+                if let Some(([x, y], address)) = self.server_menu {
+                    let removes = match self.add_server {
+                        Some(_) => settings.favourites.contains(&address),
+                        None => self.page == SERVER_PAGE_FAVORITES,
+                    };
+                    let favourite = if removes {
                         "Remove server from favorites"
                     } else {
                         "Add server to favorites"
@@ -3496,7 +3628,7 @@ impl Utility {
                         "Refresh server",
                         favourite,
                     ];
-                    let w = if self.page == SERVER_PAGE_FAVORITES {
+                    let w = if removes {
                         224.0
                     } else {
                         186.0
@@ -3531,11 +3663,7 @@ impl Utility {
                 if let Some(state) = &mut self.masters {
                     // The one text entry moves to this window; keep the Map box drawn.
                     if self.filters.open {
-                        let map = rect(bounds.x + 68.0, bounds.y + bounds.h - 132.0, 164.0, 24.0);
-                        widgets.fill(map, [62, 70, 55, 255]);
-                        widgets.bevel(map, "textentryborder", true);
-                        let value = rect(map.x + 5.0, map.y, map.w - 10.0, map.h);
-                        widgets.caption(value, &self.filters.map, [216, 222, 211, 255]);
+                        filter_map_stand_in(&mut widgets, bounds, &self.filters.map);
                     }
                     let (r, icon) = state.paint(&mut widgets, bounds, &master_list(settings));
                     field = Some(r);
@@ -3775,34 +3903,30 @@ impl Utility {
                     None,
                 );
             }
-            Kind::Quit => {
-                widgets.message_box(body, "Are you sure you want to quit?", OK, CANCEL, "Quit")
-            }
+            Kind::Quit => question(
+                &mut widgets,
+                bounds,
+                &[("Do you wish to stop playing now?", WHITE_TEXT)],
+                &[(OK, "Quit game", 95.0), (CANCEL, "Cancel", 66.0)],
+            ),
         }
         drop(client);
         if modal {
             widgets.targets.clear();
             widgets.tip = None;
-            widgets.fill(screen, [0, 0, 0, 85]);
+            let height = 134.0;
             let window = rect(
-                (screen.w - 360.0) * 0.5,
-                (screen.h - 156.0) * 0.5,
-                360.0,
-                156.0,
+                ((screen.w - 400.0) * 0.5).floor(),
+                ((screen.h - height) * 0.5).floor(),
+                400.0,
+                height,
             );
-            let title = if self.editing_favourite {
-                "Add Server"
-            } else {
-                "Set key"
-            };
-            let area = widgets.frame(window, title, (DRAG, Some(CLOSE), None), fade);
-            widgets
-                .targets
-                .retain(|target| !matches!(target.id, DRAG | RESIZE));
-            if self.editing_favourite {
-                widgets.message_box(area, "IP address and optional port", OK, CANCEL, "Add");
-                field = Some(rect(area.x + 4.0, area.y + 38.0, area.w - 8.0, 25.0));
-            } else {
+            // The page's images stay under the question.
+            overlay_from.get_or_insert(widgets.paints.len());
+            widgets.fill(screen, [0, 0, 0, 85]);
+            {
+                let (_, icon) = widgets.frame_ex(window, "Set key", (DRAG, None, None), fade, true);
+                info_icon = icon;
                 let (action, keys) = self.binding.as_ref().map_or_else(Default::default, |capture| {
                     let action = self
                         .key_rows
@@ -3811,23 +3935,22 @@ impl Utility {
                         .map_or_else(|| capture.command.clone(), |(_, label)| label.clone());
                     (action, capture.keys.join("+"))
                 });
-                let lines = [
-                    format!("Press a key or combination for {action}."),
-                    if keys.is_empty() {
-                        "Release to confirm, Esc to cancel.".into()
-                    } else {
-                        binds::label(&keys)
-                    },
-                ];
-                for (i, line) in lines.iter().enumerate() {
-                    widgets.label(
-                        rect(area.x + 4.0, area.y + 4.0 + i as f32 * 24.0, area.w - 8.0, 22.0),
-                        line,
-                        Role::Normal,
-                    );
-                }
-                footer(&mut widgets, area, &[(CANCEL, "Cancel", true)], None);
+                let ask = format!("Press a key or combination for {action}.");
+                let (hint, color) = if keys.is_empty() {
+                    ("Release to confirm, Esc to cancel.".into(), [160, 170, 149, 255])
+                } else {
+                    (binds::label(&keys), CREATE_GOLD)
+                };
+                question(
+                    &mut widgets,
+                    window,
+                    &[(&ask, WHITE_TEXT), (&hint, color)],
+                    &[(CANCEL, "Cancel", 66.0)],
+                );
             }
+            widgets
+                .targets
+                .retain(|target| !matches!(target.id, DRAG | RESIZE));
         }
         if let Some(field) = field {
             widgets.text_entry(
@@ -3887,11 +4010,9 @@ impl Utility {
         }
         if let Some(error) = &self.error {
             let location = field
-                .filter(|_| self.editing_favourite || matches!(kind, Kind::Options))
+                .filter(|_| matches!(kind, Kind::Options))
                 .map_or(body.y + body.h - 28.0, |r| r.y + r.h + 1.0);
-            let (x, w) = if self.editing_favourite {
-                (screen.w * 0.5 - 164.0, 328.0)
-            } else if let Some(field) = field.filter(|_| matches!(kind, Kind::Options)) {
+            let (x, w) = if let Some(field) = field.filter(|_| matches!(kind, Kind::Options)) {
                 (field.x, body.x + body.w - field.x)
             } else {
                 (body.x + 4.0, body.w - 90.0)
@@ -4047,6 +4168,50 @@ impl Utility {
             }
         }
     }
+}
+
+const WHITE_TEXT: [u8; 4] = [216, 222, 211, 255];
+
+/// Retail question box body: centred lines over a centred row of buttons, the
+/// first button being the default.
+fn question(
+    widgets: &mut Widgets<'_>,
+    window: Rect,
+    lines: &[(&str, [u8; 4])],
+    buttons: &[(usize, &str, f32)],
+) {
+    for (i, &(line, color)) in lines.iter().enumerate() {
+        widgets.paints.push(WidgetPaint::Text(
+            rect(window.x + 8.0, window.y + 42.0 + i as f32 * 20.0, window.w - 16.0, 22.0),
+            line.into(),
+            color,
+            Align::Center,
+            Role::Normal,
+        ));
+    }
+    let gap = 18.0;
+    let total: f32 = buttons.iter().map(|&(_, _, width)| width + gap).sum::<f32>() - gap;
+    let mut x = (window.x + (window.w - total) * 0.5).floor();
+    for (i, &(id, label, width)) in buttons.iter().enumerate() {
+        widgets.button_enabled(
+            id,
+            rect(x, window.y + window.h - 46.0, width, 26.0),
+            label,
+            false,
+            "",
+            true,
+            i == 0,
+        );
+        x += width + gap;
+    }
+}
+
+/// The one text entry is in a sub-window; keep the filter's Map box drawn.
+fn filter_map_stand_in(widgets: &mut Widgets<'_>, dialog: Rect, map: &str) {
+    let r = rect(dialog.x + 68.0, dialog.y + dialog.h - 132.0, 164.0, 24.0);
+    widgets.fill(r, [62, 70, 55, 255]);
+    widgets.bevel(r, "textentryborder", true);
+    widgets.caption(rect(r.x + 5.0, r.y, r.w - 10.0, r.h), map, [216, 222, 211, 255]);
 }
 
 fn footer(
@@ -4225,6 +4390,16 @@ fn paint_icon(ui: &mut Widgets<'_>, x: f32, y: f32, rows: &[&str]) {
     }
 }
 
+/// What differs between the browser's list and the Add Server results.
+#[derive(Clone, Copy)]
+struct ListView<'a> {
+    row_ids: usize,
+    /// Headers sort and their edges resize.
+    interactive: bool,
+    /// Names of these servers are starred.
+    marked: Option<&'a std::collections::BTreeSet<SocketAddr>>,
+}
+
 /// Column header cells and the visible rows of the server list.
 fn server_list(
     ui: &mut Widgets<'_>,
@@ -4235,6 +4410,7 @@ fn server_list(
     browser: &Browser,
     selected: Option<SocketAddr>,
     active: bool,
+    view: ListView<'_>,
 ) {
     ui.list_panel(area);
     let header = rect(area.x + 1.0, area.y + 1.0, area.w - 19.0, 18.0);
@@ -4264,7 +4440,9 @@ fn server_list(
             continue;
         }
         let cell = rect(x, header.y, width, header.h);
-        ui.hit(HEADERS + index, cell, true, "");
+        if view.interactive {
+            ui.hit(HEADERS + index, cell, true, "");
+        }
         // Pressed like any button: sunken bevel, contents 2px to the right.
         let held = ui.input.pressed == Some(HEADERS + index)
             && ui.input.hover == Some(HEADERS + index);
@@ -4297,7 +4475,7 @@ fn server_list(
         paint_icon(ui, columns[2] + 4.0 + shift[2], header.y + 5.0, SHIELD_ICON);
     }
     // After the cells, so an edge wins over the column it borders.
-    for column in (0..SERVER_COLUMNS).filter(|&column| layout.resizable(column)) {
+    for column in (0..SERVER_COLUMNS).filter(|&c| view.interactive && layout.resizable(c)) {
         let edge = columns[column] + widths[column];
         let grip = rect(edge - 4.0, header.y, 8.0, header.h);
         ui.hit(GRIPS + column, grip, true, "");
@@ -4305,7 +4483,7 @@ fn server_list(
     for (index, address) in rows.iter().enumerate() {
         let y = area.y + 21.0 + index as f32 * SERVER_ROW;
         let bounds = rect(area.x + 4.0, y + 1.0, header.w - 4.0, SERVER_ROW - 1.0);
-        ui.hit(ROWS + index, bounds, true, "");
+        ui.hit(view.row_ids + index, bounds, true, "");
         let chosen = selected == Some(*address);
         if chosen {
             // Retail dims the selection while another window has the focus.
@@ -4349,7 +4527,9 @@ fn server_list(
             paint_icon(ui, columns[2] + 4.0, y + 5.0, SHIELD_ICON);
         }
         cell(ui, 3, format!("{} / {}", info.players, info.capacity));
-        cell(ui, 4, info.name.clone());
+        let star = view.marked.is_some_and(|marked| marked.contains(address));
+        let star = if star { "* " } else { "" };
+        cell(ui, 4, format!("{star}{}", info.name));
         cell(ui, 5, info.game.clone());
         cell(ui, 6, info.map.clone());
         cell(ui, 7, ping.to_string());
@@ -4568,6 +4748,37 @@ mod tests {
     }
 
     #[test]
+    fn found_servers_are_listed_once_and_added_once() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
+        let mut ui = Utility::new(&files, Client::default());
+        ui.client.borrow_mut().set("ui_server_tab", "Favorites").unwrap();
+        ui.open(Kind::Servers);
+        click(&mut ui, TABS + SERVER_PAGE_FAVORITES);
+        click(&mut ui, ADD);
+        ui.replace("127.0.0.1");
+        click(&mut ui, add_server::FIND);
+        click(&mut ui, add_server::FIND);
+        let address: SocketAddr = "127.0.0.1:27016".parse().unwrap();
+        let state = ui.add_server.as_mut().unwrap();
+        state.insert(address, "one");
+        state.insert(address, "one");
+        click(&mut ui, add_server::ROWS);
+        assert_eq!(ui.add_server.as_ref().unwrap().rows.len(), 1);
+        ui.server_menu = Some(([300.0, 300.0], address));
+        click(&mut ui, SERVER_MENU + 1);
+        assert!(ui.game_info.is_some() && ui.add_server.is_some());
+        click(&mut ui, game_info::CLOSE);
+        click(&mut ui, add_server::ADD_SELECTED);
+        assert!(ui.add_server.is_some(), "stays open for more");
+        assert_eq!(ui.client.borrow().favourites.len(), 1);
+        click(&mut ui, add_server::CLOSE);
+        assert!(ui.add_server.is_none());
+        assert_eq!(ui.page, SERVER_PAGE_FAVORITES);
+        ui.close();
+    }
+
+    #[test]
     fn master_servers_can_be_added_and_removed() {
         let files =
             GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
@@ -4595,7 +4806,7 @@ mod tests {
         let files =
             GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
         let mut ui = Utility::new(&files, Client::default());
-        ui.open(Kind::Quit);
+        ui.open(Kind::About);
         let size = [1280.0, 720.0];
         ui.paint(size, 1.0, &mut Vec::new());
         let close = ui
@@ -4695,7 +4906,8 @@ mod tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let favourite = socket.local_addr().unwrap();
         ui.replace(&favourite.to_string());
-        click(&mut ui, OK);
+        click(&mut ui, add_server::ADD);
+        assert!(ui.add_server.is_none());
         assert!(
             matches!(click(&mut ui, OK), Some(Action::Command(Effect::Connect(address))) if address == favourite)
         );
