@@ -10,7 +10,7 @@ mod parse;
 mod plural;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fmt, fs,
     path::{Path, PathBuf},
 };
@@ -77,7 +77,10 @@ impl LocaleInfo {
 #[derive(Clone, Debug)]
 enum Slot {
     Text(String),
-    Plural { rule: PluralRule, forms: PluralForms },
+    Plural {
+        rule: PluralRule,
+        forms: PluralForms,
+    },
 }
 
 /// Compiled O(1) lookup table for one resolved language (with English fallback
@@ -197,7 +200,7 @@ fn schema_is_plural(id: &str) -> Option<bool> {
 /// orphaned keys, kind mismatches, invalid templates, placeholder mismatches, and
 /// missing required plural categories are reported as issues.
 pub fn validate_locale_str(text: &str) -> Vec<ValidationIssue> {
-    let raw = match parse::parse_locale(text, schema_is_plural) {
+    let raw = match parse::parse_locale(text, schema_is_plural, None) {
         Ok(raw) => raw,
         Err(err) => return vec![ValidationIssue::ParseError(err.to_string())],
     };
@@ -217,22 +220,20 @@ fn validate_raw_locale(raw: &RawLocale) -> Vec<ValidationIssue> {
             key.placeholders().iter().map(|&s| s.to_owned()).collect();
 
         match (key.kind(), entry) {
-            (KeyKind::Text, RawEntry::Text(template)) => {
-                match extract_placeholders(template) {
-                    Ok(actual) if actual != expected_placeholders => {
-                        issues.push(ValidationIssue::PlaceholderMismatch {
-                            key: id.clone(),
-                            expected: expected_placeholders,
-                            actual,
-                        });
-                    }
-                    Err(error) => issues.push(ValidationIssue::InvalidTemplate {
+            (KeyKind::Text, RawEntry::Text(template)) => match extract_placeholders(template) {
+                Ok(actual) if actual != expected_placeholders => {
+                    issues.push(ValidationIssue::PlaceholderMismatch {
                         key: id.clone(),
-                        error,
-                    }),
-                    Ok(_) => {}
+                        expected: expected_placeholders,
+                        actual,
+                    });
                 }
-            }
+                Err(error) => issues.push(ValidationIssue::InvalidTemplate {
+                    key: id.clone(),
+                    error,
+                }),
+                Ok(_) => {}
+            },
             (KeyKind::Plural, RawEntry::Plural(forms)) => {
                 for &cat in required_forms {
                     if forms.get(cat).is_none() {
@@ -242,32 +243,21 @@ fn validate_raw_locale(raw: &RawLocale) -> Vec<ValidationIssue> {
                         });
                     }
                 }
-                let mut union = BTreeSet::new();
-                let mut had_template_err = false;
                 for (cat, template) in forms.iter() {
+                    let form_id = format!("{id}.{}", cat.as_str());
                     match extract_placeholders(template) {
-                        Ok(found) => {
-                            for p in found {
-                                union.insert(p);
-                            }
-                        }
-                        Err(error) => {
-                            had_template_err = true;
-                            issues.push(ValidationIssue::InvalidTemplate {
-                                key: format!("{id}.{}", cat.as_str()),
-                                error,
+                        Ok(actual) if actual != expected_placeholders => {
+                            issues.push(ValidationIssue::PlaceholderMismatch {
+                                key: form_id,
+                                expected: expected_placeholders.clone(),
+                                actual,
                             });
                         }
-                    }
-                }
-                if !had_template_err {
-                    let actual: Vec<String> = union.into_iter().collect();
-                    if actual != expected_placeholders {
-                        issues.push(ValidationIssue::PlaceholderMismatch {
-                            key: id.clone(),
-                            expected: expected_placeholders,
-                            actual,
-                        });
+                        Err(error) => issues.push(ValidationIssue::InvalidTemplate {
+                            key: form_id,
+                            error,
+                        }),
+                        Ok(_) => {}
                     }
                 }
             }
@@ -305,6 +295,12 @@ pub struct I18n {
 }
 
 impl I18n {
+    /// Loads locales from the application's config directory (for example,
+    /// `~/.config/rustclient`), scanning its `locales` subdirectory.
+    pub fn load_from_config_dir(requested: &str, config_dir: Option<&Path>) -> Self {
+        Self::load(requested, config_dir.map(|dir| dir.join("locales")))
+    }
+
     /// Loads all built-in locales plus optional user overrides from `user_dir`,
     /// then selects `requested` (`"auto"` or a locale code like `"en"` / `"ru"`).
     pub fn load(requested: &str, user_dir: Option<PathBuf>) -> Self {
@@ -330,8 +326,12 @@ impl I18n {
         self.locales.clear();
 
         for &(code, text) in BUILTIN_LOCALES {
-            match parse::parse_locale(text, schema_is_plural) {
+            match parse::parse_locale(text, schema_is_plural, None) {
                 Ok(raw) => {
+                    assert_eq!(
+                        raw.meta.code, code,
+                        "built-in locale code must match filename"
+                    );
                     self.locales.insert(
                         code.to_owned(),
                         StoredLocale {
@@ -342,8 +342,9 @@ impl I18n {
                     );
                 }
                 Err(err) => {
-                    self.warnings
-                        .push(format!("i18n: built-in locale `{code}` failed to parse: {err}"));
+                    self.warnings.push(format!(
+                        "i18n: built-in locale `{code}` failed to parse: {err}"
+                    ));
                 }
             }
         }
@@ -391,7 +392,15 @@ impl I18n {
                     continue;
                 }
             };
-            let raw = match parse::parse_locale(&text, schema_is_plural) {
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                self.warnings
+                    .push(format!("i18n: invalid locale filename {}", path.display()));
+                continue;
+            };
+            let code = normalize_locale_code(stem);
+            let existing = self.locales.get(&code);
+            let base = existing.map(|locale| &locale.raw.meta);
+            let overlay = match parse::parse_locale(&text, schema_is_plural, base) {
                 Ok(r) => r,
                 Err(err) => {
                     self.warnings
@@ -399,24 +408,41 @@ impl I18n {
                     continue;
                 }
             };
-            for issue in validate_raw_locale(&raw) {
-                self.warnings
-                    .push(format!("i18n: {}: {issue}", path.display()));
+            if overlay.meta.code != code {
+                self.warnings.push(format!(
+                    "i18n: {}: [meta].code `{}` does not match filename",
+                    path.display(),
+                    overlay.meta.code
+                ));
+                continue;
             }
-            let code = raw.meta.code.clone();
-            if let Some(existing) = self.locales.get_mut(&code) {
-                merge_raw_locale(&mut existing.raw, raw);
-                existing.has_external_override = true;
+
+            let is_builtin = existing.is_some_and(|locale| locale.is_builtin);
+            let raw = if let Some(existing) = existing {
+                let mut raw = existing.raw.clone();
+                merge_raw_locale(&mut raw, overlay);
+                raw
             } else {
-                self.locales.insert(
-                    code,
-                    StoredLocale {
-                        raw,
-                        is_builtin: false,
-                        has_external_override: false,
-                    },
+                overlay
+            };
+            let issues = validate_raw_locale(&raw);
+            if !issues.is_empty() {
+                self.warnings.extend(
+                    issues
+                        .into_iter()
+                        .map(|issue| format!("i18n: {}: {issue}", path.display())),
                 );
+                continue;
             }
+
+            self.locales.insert(
+                code,
+                StoredLocale {
+                    raw,
+                    is_builtin,
+                    has_external_override: is_builtin,
+                },
+            );
         }
     }
 
@@ -571,8 +597,12 @@ impl I18n {
     }
 }
 
+fn normalize_locale_code(value: &str) -> String {
+    value.trim().replace('_', "-").to_ascii_lowercase()
+}
+
 fn normalize_requested(value: &str) -> String {
-    let v = value.trim().to_ascii_lowercase();
+    let v = normalize_locale_code(value);
     if v.is_empty() { "auto".into() } else { v }
 }
 
@@ -637,35 +667,21 @@ fn build_catalog(en_raw: &RawLocale, active_raw: &RawLocale) -> Catalog {
     }
 }
 
-/// Detects the best matching locale code from standard POSIX environment
-/// variables (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`), falling back to `"en"`.
+/// Uses the first nonempty POSIX locale setting in precedence order:
+/// `LC_ALL`, `LC_MESSAGES`, `LANG`. Unsupported locales resolve to English.
 pub fn detect_system_locale(available: &[LocaleInfo]) -> String {
-    if let Ok(lc_all) = std::env::var("LC_ALL") {
-        let trimmed = lc_all.trim();
-        if trimmed.eq_ignore_ascii_case("c") || trimmed.eq_ignore_ascii_case("posix") {
-            return "en".into();
-        }
-    }
+    system_locale_from_env(|name| std::env::var(name).ok(), available)
+}
 
-    let mut candidates = Vec::new();
-    if let Ok(language) = std::env::var("LANGUAGE") {
-        for part in language.split(':') {
-            let trimmed = part.trim();
-            if !trimmed.is_empty() {
-                candidates.push(trimmed.to_owned());
-            }
-        }
-    }
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                candidates.push(trimmed.to_owned());
-            }
-        }
-    }
-
-    resolve_system_locale_from(candidates.iter().map(String::as_str), available)
+fn system_locale_from_env(
+    read: impl Fn(&str) -> Option<String>,
+    available: &[LocaleInfo],
+) -> String {
+    let selected = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(read)
+        .find(|value| !value.trim().is_empty());
+    resolve_system_locale_from(selected.as_deref(), available)
 }
 
 /// Pure helper for matching POSIX locale tags (e.g. `"ru_RU.UTF-8"`, `"pt-BR"`,
@@ -682,19 +698,14 @@ pub fn resolve_system_locale_from<'a>(
     };
 
     for raw in candidates {
-        let stripped = raw
-            .trim()
-            .split(['.', '@'])
-            .next()
-            .unwrap_or("")
-            .trim();
+        let stripped = raw.trim().split(['.', '@']).next().unwrap_or("").trim();
         if stripped.is_empty() {
             continue;
         }
         if stripped.eq_ignore_ascii_case("c") || stripped.eq_ignore_ascii_case("posix") {
             return "en".into();
         }
-        let normalized = stripped.replace('_', "-").to_ascii_lowercase();
+        let normalized = normalize_locale_code(stripped);
         if let Some(code) = find(&normalized) {
             return code;
         }
@@ -715,7 +726,9 @@ mod tests {
     fn all_builtin_locales_are_valid() {
         assert!(!BUILTIN_LOCALES.is_empty());
         for &(code, text) in BUILTIN_LOCALES {
-            let issues = validate_locale_str(text);
+            let raw = parse::parse_locale(text, schema_is_plural, None).unwrap();
+            assert_eq!(raw.meta.code, code);
+            let issues = validate_raw_locale(&raw);
             assert!(
                 issues.is_empty(),
                 "built-in locale `{code}` has validation issues:\n{}",
@@ -762,20 +775,56 @@ mod tests {
     #[test]
     fn slavic_and_english_pluralization() {
         let mut i18n = I18n::load("en", None);
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 0), "0 seconds remaining");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 1), "1 second remaining");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 2), "2 seconds remaining");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 21), "21 seconds remaining");
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 0),
+            "0 seconds remaining"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 1),
+            "1 second remaining"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 2),
+            "2 seconds remaining"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 21),
+            "21 seconds remaining"
+        );
 
         assert!(i18n.set_language("ru"));
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 1), "Осталась 1 секунда");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 2), "Осталось 2 секунды");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 5), "Осталось 5 секунд");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 11), "Осталось 11 секунд");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 12), "Осталось 12 секунд");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 21), "Осталась 21 секунда");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 23), "Осталось 23 секунды");
-        assert_eq!(i18n.plural_n(Key::LoadingSecondsRemaining, 25), "Осталось 25 секунд");
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 1),
+            "Осталась 1 секунда"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 2),
+            "Осталось 2 секунды"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 5),
+            "Осталось 5 секунд"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 11),
+            "Осталось 11 секунд"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 12),
+            "Осталось 12 секунд"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 21),
+            "Осталась 21 секунда"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 23),
+            "Осталось 23 секунды"
+        );
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 25),
+            "Осталось 25 секунд"
+        );
     }
 
     #[test]
@@ -797,7 +846,11 @@ auto = "Auto ({wrong_placeholder})"
 seconds_remaining = "Not a plural table"
 "#;
         let issues = validate_locale_str(bad);
-        assert!(issues.iter().any(|i| matches!(i, ValidationIssue::UnknownKey(k) if k == "common.deleted_key")));
+        assert!(
+            issues
+                .iter()
+                .any(|i| matches!(i, ValidationIssue::UnknownKey(k) if k == "common.deleted_key"))
+        );
         assert!(issues.iter().any(|i| matches!(i, ValidationIssue::PlaceholderMismatch { key, .. } if key == "language.auto")));
         assert!(issues.iter().any(|i| matches!(i, ValidationIssue::KindMismatch { key, expected: KeyKind::Plural } if key == "loading.seconds_remaining")));
     }
@@ -808,7 +861,8 @@ seconds_remaining = "Not a plural table"
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rustclient-i18n-{}-{unique}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rustclient-i18n-{}-{unique}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
 
         // Partial new language (Slavic rule, missing `loading.seconds_remaining` -> must fall back to English rule!)
@@ -832,13 +886,6 @@ ok = "Гаразд"
         fs::write(
             dir.join("ru.toml"),
             r#"
-[meta]
-code = "ru"
-name = "Русский"
-english_name = "Russian"
-valve_lang = "russian"
-plural_rule = "slavic"
-
 [common]
 ok = "Окей!"
 "#,
@@ -865,7 +912,69 @@ ok = "Окей!"
         assert_eq!(i18n.catalog_for(false).t(Key::CommonOk), "OK");
         assert_eq!(i18n.catalog_for(true).t(Key::CommonOk), "Окей!");
 
+        assert_eq!(i18n.active().valve_lang(), "russian");
+        assert_eq!(
+            i18n.plural_n(Key::LoadingSecondsRemaining, 21),
+            "Осталась 21 секунда"
+        );
+
+        let revision = i18n.revision();
+        fs::write(dir.join("ru.toml"), "[common]\nok = \"{unexpected}\"").unwrap();
+        i18n.reload();
+        assert_eq!(i18n.active_code(), "ru");
+        assert_eq!(i18n.t(Key::CommonOk), "ОК");
+        assert_eq!(i18n.revision(), revision + 1);
+        assert!(!i18n.active_info().has_external_override);
+        assert!(
+            i18n.warnings()
+                .iter()
+                .any(|warning| warning.contains("placeholder mismatch"))
+        );
+
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn validates_each_plural_form_and_accepts_other_only() {
+        let head = "[meta]\ncode = \"ja\"\nname = \"日本語\"\nplural_rule = \"other\"\n[loading]\n";
+        let valid = format!("{head}seconds_remaining = {{ other = \"残り{{n}}秒\" }}");
+        assert!(validate_locale_str(&valid).is_empty());
+
+        let invalid = format!(
+            "{head}seconds_remaining = {{ one = \"1 second\", other = \"{{n}} seconds\" }}"
+        );
+        assert!(validate_locale_str(&invalid).iter().any(|issue| {
+            matches!(issue, ValidationIssue::PlaceholderMismatch { key, .. } if key == "loading.seconds_remaining.one")
+        }));
+    }
+
+    #[test]
+    fn system_locale_environment_precedence() {
+        let i18n = I18n::load("en", None);
+        let resolve = |values: &[(&str, &str)]| {
+            system_locale_from_env(
+                |name| {
+                    values
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| (*value).into())
+                },
+                i18n.available(),
+            )
+        };
+        assert_eq!(
+            resolve(&[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "ru_RU.UTF-8")]),
+            "ru"
+        );
+        assert_eq!(
+            resolve(&[("LC_ALL", "de_DE.UTF-8"), ("LC_MESSAGES", "ru_RU.UTF-8")]),
+            "en"
+        );
+        assert_eq!(
+            resolve(&[("LC_ALL", ""), ("LC_MESSAGES", "C.UTF-8"), ("LANG", "ru")]),
+            "en"
+        );
+        assert_eq!(resolve(&[("LC_ALL", ""), ("LANG", "ru")]), "ru");
     }
 
     #[test]
@@ -874,9 +983,15 @@ ok = "Окей!"
         let avail = i18n.available();
         assert_eq!(resolve_system_locale_from(["ru_RU.UTF-8"], avail), "ru");
         assert_eq!(resolve_system_locale_from(["ru-RU"], avail), "ru");
-        assert_eq!(resolve_system_locale_from(["de_DE.UTF-8", "ru_RU.UTF-8"], avail), "ru");
+        assert_eq!(
+            resolve_system_locale_from(["de_DE.UTF-8", "ru_RU.UTF-8"], avail),
+            "ru"
+        );
         assert_eq!(resolve_system_locale_from(["fr_FR.UTF-8"], avail), "en");
-        assert_eq!(resolve_system_locale_from(["C.UTF-8", "ru_RU.UTF-8"], avail), "en");
+        assert_eq!(
+            resolve_system_locale_from(["C.UTF-8", "ru_RU.UTF-8"], avail),
+            "en"
+        );
         assert_eq!(resolve_system_locale_from(["POSIX"], avail), "en");
     }
 }

@@ -647,6 +647,9 @@ dependencies = [
 [[package]]
 name = "gui"
 version = "0.1.0"
+dependencies = [
+ "i18n",
+]
 
 [[package]]
 name = "half"
@@ -694,6 +697,13 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "i18n"
+version = "0.1.0"
+dependencies = [
+ "toml",
+]
 
 [[package]]
 name = "icu_collections"
@@ -1758,6 +1768,7 @@ dependencies = [
  "demo",
  "glam",
  "gui",
+ "i18n",
  "libloading",
  "md5",
  "pollster",

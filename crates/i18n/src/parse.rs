@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use crate::{
-    LocaleMeta,
+    LocaleMeta, normalize_locale_code,
     plural::{PluralCategory, PluralForms, PluralRule},
 };
 
@@ -47,6 +47,7 @@ impl std::error::Error for ParseError {}
 pub fn parse_locale(
     text: &str,
     schema_is_plural: impl Fn(&str) -> Option<bool>,
+    base: Option<&LocaleMeta>,
 ) -> Result<RawLocale, ParseError> {
     let table: toml::Table = text
         .parse()
@@ -54,45 +55,64 @@ pub fn parse_locale(
 
     let meta_table = table
         .get("meta")
-        .and_then(toml::Value::as_table)
-        .ok_or_else(|| ParseError::new("missing [meta] table"))?;
+        .map(|value| {
+            value
+                .as_table()
+                .ok_or_else(|| ParseError::new("[meta] must be a table"))
+        })
+        .transpose()?;
 
-    let req_str = |field: &str| -> Result<String, ParseError> {
-        let value = meta_table
-            .get(field)
-            .and_then(toml::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| ParseError::new(format!("missing or empty [meta].{field}")))?;
-        Ok(value.to_owned())
+    let field = |name: &str| -> Result<Option<&str>, ParseError> {
+        meta_table
+            .and_then(|meta| meta.get(name))
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ParseError::new(format!("[meta].{name} must be a nonempty string"))
+                    })
+            })
+            .transpose()
     };
 
-    let code = req_str("code")?.to_ascii_lowercase();
-    let name = req_str("name")?;
-    let english_name = meta_table
-        .get("english_name")
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| name.clone());
-    let valve_lang = meta_table
-        .get("valve_lang")
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let code = field("code")?
+        .or_else(|| base.map(|meta| meta.code.as_str()))
+        .ok_or_else(|| ParseError::new("missing [meta].code"))?;
+    let code = normalize_locale_code(code);
+    if code == "auto"
+        || !code
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(ParseError::new(format!("invalid [meta].code `{code}`")));
+    }
+    let name = field("name")?
+        .or_else(|| base.map(|meta| meta.name.as_str()))
+        .ok_or_else(|| ParseError::new("missing [meta].name"))?;
+    let english_name = field("english_name")?
+        .or_else(|| base.map(|meta| meta.english_name.as_str()))
+        .unwrap_or(name);
+    let valve_lang = field("valve_lang")?
+        .or_else(|| base.map(|meta| meta.valve_lang.as_str()))
         .unwrap_or("english")
         .to_ascii_lowercase();
-    let plural_rule = match meta_table.get("plural_rule").and_then(toml::Value::as_str) {
+    if !valve_lang
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(ParseError::new(format!(
+            "invalid [meta].valve_lang `{valve_lang}`"
+        )));
+    }
+    let plural_rule = match field("plural_rule")? {
         Some(raw) => PluralRule::parse(raw)
             .ok_or_else(|| ParseError::new(format!("unknown [meta].plural_rule `{raw}`")))?,
-        None => PluralRule::English,
+        None => base.map_or(PluralRule::English, |meta| meta.plural_rule),
     };
-    let author = meta_table
-        .get("author")
-        .and_then(toml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let author = field("author")?
+        .or_else(|| base.and_then(|meta| meta.author.as_deref()))
         .map(str::to_owned);
 
     let mut valve_overrides = Vec::new();
@@ -113,17 +133,17 @@ pub fn parse_locale(
         if matches!(section.as_str(), "meta" | "valve_overrides") {
             continue;
         }
-        let sub = value.as_table().ok_or_else(|| {
-            ParseError::new(format!("top-level key `{section}` must be a table"))
-        })?;
+        let sub = value
+            .as_table()
+            .ok_or_else(|| ParseError::new(format!("top-level key `{section}` must be a table")))?;
         collect_table(section, sub, &schema_is_plural, &mut entries)?;
     }
 
     Ok(RawLocale {
         meta: LocaleMeta {
             code,
-            name,
-            english_name,
+            name: name.to_owned(),
+            english_name: english_name.to_owned(),
             valve_lang,
             plural_rule,
             author,
@@ -147,8 +167,8 @@ fn collect_table(
             }
             toml::Value::Table(sub) => {
                 let is_plural = match schema_is_plural(&id) {
-                    Some(true) => is_plural_table_any(sub),
-                    Some(false) => false,
+                    Some(true) => true,
+                    Some(false) => is_plural_table_any(sub),
                     None => is_plural_table_strict(sub),
                 };
                 if is_plural {
@@ -160,7 +180,9 @@ fn collect_table(
                             ))
                         })?;
                         let text = form_val.as_str().ok_or_else(|| {
-                            ParseError::new(format!("plural form `{id}.{form_key}` must be a string"))
+                            ParseError::new(format!(
+                                "plural form `{id}.{form_key}` must be a string"
+                            ))
                         })?;
                         forms.insert(cat, text.to_owned());
                     }

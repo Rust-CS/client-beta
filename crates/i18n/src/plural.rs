@@ -51,7 +51,7 @@ pub enum PluralRule {
     /// English, German, Spanish, Italian, Dutch, Swedish, etc.: 1 -> One, else Other.
     #[default]
     English,
-    /// Russian, Ukrainian, Belarusian, Serbian, Croatian, Bosnian.
+    /// Russian, Ukrainian, Belarusian.
     Slavic,
     /// Polish.
     Polish,
@@ -71,7 +71,7 @@ impl PluralRule {
             "polish" => Some(Self::Polish),
             "czech" | "slovak" => Some(Self::Czech),
             "french" => Some(Self::French),
-            "asian" | "none" | "other_only" => Some(Self::Asian),
+            "asian" | "other" | "none" | "other_only" => Some(Self::Asian),
             _ => None,
         }
     }
