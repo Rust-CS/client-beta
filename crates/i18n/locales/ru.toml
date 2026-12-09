@@ -1,0 +1,45 @@
+[meta]
+code = "ru"
+name = "Русский"
+english_name = "Russian"
+valve_lang = "russian"
+plural_rule = "slavic"
+
+[valve_overrides]
+
+[common]
+ok = "ОК"
+cancel = "Отмена"
+apply = "Применить"
+close = "Закрыть"
+yes = "Да"
+no = "Нет"
+defaults = "По умолчанию"
+refresh = "Обновить"
+search = "Поиск"
+add = "Добавить"
+remove = "Удалить"
+load = "Загрузить"
+
+[language]
+label = "Язык интерфейса"
+auto = "Авто ({lang})"
+coverage = "Перевод: {percent}% ({translated}/{total})"
+custom_hint = "Пользовательские переводы: {path}"
+reload = "Перезагрузить языки"
+source_builtin = "Встроенный"
+source_custom = "Пользовательский"
+source_override = "Встроенный + правки"
+
+[menu]
+resume_game = "Продолжить игру"
+disconnect = "Отключиться"
+player_list = "Список игроков"
+new_game = "Новая игра"
+find_servers = "Найти серверы"
+options = "Настройки"
+quit = "Выход"
+
+[loading]
+files_progress = "Файлов: {count}  {done}/{total} МБ, {speed} МБ/с"
+seconds_remaining = { one = "Осталась {n} секунда", few = "Осталось {n} секунды", many = "Осталось {n} секунд", other = "Осталось {n} секунд" }

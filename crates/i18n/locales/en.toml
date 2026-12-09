@@ -1,0 +1,45 @@
+[meta]
+code = "en"
+name = "English"
+english_name = "English"
+valve_lang = "english"
+plural_rule = "english"
+
+[valve_overrides]
+
+[common]
+ok = "OK"
+cancel = "Cancel"
+apply = "Apply"
+close = "Close"
+yes = "Yes"
+no = "No"
+defaults = "Use defaults"
+refresh = "Refresh"
+search = "Search"
+add = "Add"
+remove = "Remove"
+load = "Load"
+
+[language]
+label = "Interface language"
+auto = "Auto ({lang})"
+coverage = "Translation coverage: {percent}% ({translated}/{total})"
+custom_hint = "User translations: {path}"
+reload = "Reload locales"
+source_builtin = "Built-in"
+source_custom = "Custom"
+source_override = "Built-in + custom override"
+
+[menu]
+resume_game = "Resume game"
+disconnect = "Disconnect"
+player_list = "Player list"
+new_game = "New Game"
+find_servers = "Find Servers"
+options = "Options"
+quit = "Quit"
+
+[loading]
+files_progress = "Files: {count}  {done}/{total} MB, {speed} MB/s"
+seconds_remaining = { one = "{n} second remaining", other = "{n} seconds remaining" }
