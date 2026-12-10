@@ -45,12 +45,9 @@ const FLY_SPEED: f32 = 320.0;
 const FAST_MULTIPLIER: f32 = 3.0;
 /// `sv_gravity` on a map with no server.
 const DEFAULT_GRAVITY: f32 = 800.0;
-/// Steps are heard above this speed, every `STEP_INTERVAL` seconds.
+/// GoldSrc suppresses ordinary steps at or below this speed.
 const STEP_SPEED: f32 = 150.0;
-const STEP_INTERVAL: f32 = 0.3;
-const STEP_VOLUME: f32 = 0.5;
 /// From a standing player's origin down to the feet.
-const STANDING_HALF_HEIGHT: f32 = 36.0;
 
 /// GoldSrc observer modes from `iuser1`.
 const OBS_CHASE_LOCKED: i32 = 1;
@@ -480,24 +477,20 @@ mod spectator_tests {
     }
 }
 
-fn movement_sound(effects: &mut Effects, player: &Player) {
-    let sound = if player.jumped {
-        (
-            if player.origin.x.to_bits() & 1 == 0 {
-                "player/pl_jump1.wav"
-            } else {
-                "player/pl_jump2.wav"
-            },
-            0.6,
-        )
-    } else if player.landed >= 580.0 {
-        ("player/pl_fallpain3.wav", 1.0)
-    } else if player.landed >= 200.0 {
-        ("player/pl_jumpland2.wav", 0.55)
+fn movement_sound(effects: &mut Effects, world: &WorldTrace, player: &Player) -> bool {
+    let volume = if player.jumped && player.velocity.truncate().length() >= STEP_SPEED {
+        1.0
+    } else if player.landed >= 250.0 && player.water_level > 0 {
+        0.5
+    } else if player.landed > 580.0 {
+        1.0
+    } else if player.landed >= 350.0 {
+        0.85
     } else {
-        return;
+        return false;
     };
-    effects.play(sound.0, 0, 4, None, sound.1, 0.0, 100);
+    effects.footstep(world, player.feet(), player.ladder, player.water_level, player.ducked, Some(volume));
+    true
 }
 
 /// What the renderer uploads once the window exists. Dropped after the
@@ -1013,7 +1006,9 @@ impl MapState {
                 for &(sequence, input, msec) in &live.commands {
                     predicted.command(&solids, &vars, input, msec);
                     if sequence > state.last_sound_command {
-                        movement_sound(&mut self.effects, &predicted);
+                        if demo.client().move_vars.footsteps {
+                            movement_sound(&mut self.effects, &self.world_trace, &predicted);
+                        }
                         state.last_sound_command = sequence;
                     }
                     state.prediction.insert(sequence, predicted.clone());
@@ -2005,28 +2000,21 @@ impl App {
                     seconds,
                 );
                 self.camera.origin = player.eyes();
-                movement_sound(&mut self.map.effects, player);
-                // Counter-Strike's steps: running on ground, climbing, or
-                // moving through water, a step every 0.3 seconds.
-                let speed = player.velocity.length();
-                self.step_time -= seconds;
-                let stepping = player.ladder
-                    || player.water_level >= 2
-                    || (player.on_ground && !player.ducked && speed > STEP_SPEED);
-                if stepping && speed > 50.0 {
-                    if self.step_time <= 0.0 {
-                        self.step_time = STEP_INTERVAL;
-                        let feet = player.origin - Vec3::Z * STANDING_HALF_HEIGHT;
-                        self.map.effects.footstep(
-                            &self.map.world_trace,
-                            feet,
-                            STEP_VOLUME,
-                            player.ladder,
-                            player.water_level,
-                        );
-                    }
-                } else {
-                    self.step_time = self.step_time.max(0.0);
+                self.step_time = (self.step_time - seconds).max(0.0);
+                if movement_sound(&mut self.map.effects, &self.map.world_trace, player) {
+                    self.step_time = 0.3;
+                } else if self.step_time == 0.0
+                    && (player.on_ground || player.ladder)
+                    && player.velocity.length() > STEP_SPEED
+                {
+                    self.step_time = self.map.effects.footstep(
+                        &self.map.world_trace,
+                        player.feet(),
+                        player.ladder,
+                        player.water_level,
+                        player.ducked,
+                        None,
+                    );
                 }
             }
             _ => self.fly(seconds),

@@ -53,6 +53,7 @@ pub struct Effects {
     /// (silenced USP / M4A1).
     silenced_muzzle: Vec<(usize, f32)>,
     view_silenced_until: f32,
+    left_step: bool,
 }
 
 /// The firing sounds of a gun's event script, one picked at random.
@@ -169,6 +170,35 @@ fn step_sounds(material: Material) -> &'static [&'static str] {
     }
 }
 
+enum StepSurface {
+    Ground(Material),
+    Ladder,
+    Wade,
+}
+
+impl StepSurface {
+    fn profile(self) -> (&'static [&'static str], f32, f32) {
+        match self {
+            Self::Ground(material) => {
+                let volume = match material {
+                    Material::Dirt => 0.55,
+                    Material::Vent => 0.7,
+                    _ => 0.5,
+                };
+                (step_sounds(material), volume, 0.3)
+            }
+            Self::Ladder => (&[
+                "player/pl_ladder1.wav", "player/pl_ladder2.wav",
+                "player/pl_ladder3.wav", "player/pl_ladder4.wav",
+            ], 0.35, 0.35),
+            Self::Wade => (&[
+                "player/pl_wade1.wav", "player/pl_wade2.wav",
+                "player/pl_wade3.wav", "player/pl_wade4.wav",
+            ], 0.65, 0.6),
+        }
+    }
+}
+
 /// `EVENT_CLIENT`: studio events from here on are the client's.
 const CLIENT_EVENTS: i32 = 5000;
 /// Muzzle flashes on attachments 0 to 3.
@@ -216,6 +246,7 @@ impl Effects {
             smoke: Vec::new(),
             silenced_muzzle: Vec::new(),
             view_silenced_until: 0.0,
+            left_step: false,
         }
     }
 
@@ -550,56 +581,44 @@ impl Effects {
         );
     }
 
-    /// A footstep on the surface under `feet`: the material of the
-    /// texture there picks the sound. Ladder and water override materials.
+    /// Plays the appropriate surface sample and returns the step interval.
     pub fn footstep(
         &mut self,
         world: &WorldTrace,
         feet: Vec3,
-        volume: f32,
         ladder: bool,
         water_level: u8,
-    ) {
-        let Some(sound) = &mut self.sound else {
-            return;
-        };
-        let sounds = if ladder {
-            &[
-                "player/pl_ladder1.wav",
-                "player/pl_ladder2.wav",
-                "player/pl_ladder3.wav",
-                "player/pl_ladder4.wav",
-            ][..]
-        } else if water_level >= 3 {
-            &[
-                "player/pl_swim1.wav",
-                "player/pl_swim2.wav",
-                "player/pl_swim3.wav",
-                "player/pl_swim4.wav",
-            ][..]
-        } else if water_level >= 1 {
-            &[
-                "player/pl_wade1.wav",
-                "player/pl_wade2.wav",
-                "player/pl_wade3.wav",
-                "player/pl_wade4.wav",
-            ][..]
+        ducked: bool,
+        impact_volume: Option<f32>,
+    ) -> f32 {
+        let surface = if ladder {
+            StepSurface::Ladder
+        } else if water_level >= 2 {
+            StepSurface::Wade
+        } else if water_level == 1 {
+            StepSurface::Ground(Material::Slosh)
         } else {
-            let material = world
-                .texture(feet, feet - Vec3::Z * 64.0)
+            let material = world.texture(feet, feet - Vec3::Z * 64.0)
                 .map_or(Material::Concrete, |texture| self.materials.of(texture));
-            step_sounds(material)
+            StepSurface::Ground(material)
         };
-        let name = sounds[self.random.long(0, sounds.len() as i32 - 1) as usize];
-        sound.play(
-            name,
-            crate::weapons::LOCAL_PLAYER,
-            channel::BODY,
-            None,
-            volume,
-            ATTENUATION_NORMAL,
-            100,
-        );
+        let (samples, mut volume, mut interval) = surface.profile();
+        if ladder || ducked {
+            interval += 0.1;
+        }
+        if ducked {
+            volume *= 0.35;
+        }
+        if let Some(sound) = &mut self.sound {
+            self.left_step = !self.left_step;
+            let foot = usize::from(self.left_step);
+            let sample = self.random.long(0, 1) as usize * 2 + foot;
+            sound.play(
+                samples[sample], crate::weapons::LOCAL_PLAYER, channel::BODY, None,
+                impact_volume.unwrap_or(volume), ATTENUATION_NORMAL, 100,
+            );
+        }
+        interval
     }
 
     /// Plays `sound/<name>`, if there is sound.

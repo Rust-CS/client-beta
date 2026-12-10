@@ -57,10 +57,10 @@ struct ViewSample {
     angles: Vec3,
 }
 
-/// `SND_SENTENCE`: the sound index is a sentence's; `SND_STOP` stops a
-/// sound instead.
 const SOUND_SENTENCE: u32 = 1 << 4;
 const SOUND_STOP: u32 = 1 << 5;
+const SOUND_CHANGE_VOLUME: u32 = 1 << 6;
+const SOUND_CHANGE_PITCH: u32 = 1 << 7;
 
 /// A sound the demo plays.
 struct HeardSound {
@@ -72,6 +72,7 @@ struct HeardSound {
     volume: f32,
     attenuation: f32,
     pitch: i32,
+    flags: u32,
 }
 
 pub struct DemoPlayer {
@@ -332,7 +333,7 @@ impl DemoPlayer {
                 attenuation,
                 volume,
                 pitch,
-                ..
+                flags,
             } = &frame.data
             {
                 self.new_sounds.push(HeardSound {
@@ -343,6 +344,7 @@ impl DemoPlayer {
                     volume: *volume,
                     attenuation: *attenuation,
                     pitch: *pitch,
+                    flags: *flags as u32,
                 });
             }
             // The recording client's own events, which it predicted
@@ -408,9 +410,7 @@ impl DemoPlayer {
                 Event::TempEntity(te) => {
                     self.new_temp_entities.push((self.server_time, te));
                 }
-                // Sentences are spoken from lists this client
-                // does not read; stopping is not kept track of.
-                Event::Sound(sound) if sound.flags & (SOUND_SENTENCE | SOUND_STOP) == 0 => {
+                Event::Sound(sound) if sound.flags & SOUND_SENTENCE == 0 => {
                     if let Some(name) = self.sound_names.get(&sound.index) {
                         self.new_sounds.push(HeardSound {
                             name: name.clone(),
@@ -420,6 +420,7 @@ impl DemoPlayer {
                             volume: sound.volume,
                             attenuation: sound.attenuation,
                             pitch: i32::from(sound.pitch),
+                            flags: sound.flags,
                         });
                     }
                 }
@@ -525,6 +526,18 @@ impl DemoPlayer {
         min_models: bool,
     ) {
         for sound in self.new_sounds.drain(..) {
+            let stop = sound.flags & SOUND_STOP != 0;
+            let volume = (sound.flags & SOUND_CHANGE_VOLUME != 0).then_some(sound.volume);
+            let pitch = (sound.flags & SOUND_CHANGE_PITCH != 0).then_some(sound.pitch);
+            if (stop || volume.is_some() || pitch.is_some())
+                && let Some(mixer) = &mut effects.sound
+                && mixer.alter(&sound.name, sound.entity, sound.channel, stop, volume, pitch)
+            {
+                continue;
+            }
+            if stop {
+                continue;
+            }
             effects.play(
                 &sound.name,
                 sound.entity,

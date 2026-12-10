@@ -33,6 +33,7 @@ pub mod channel {
     pub const AUTO: i32 = 0;
     pub const WEAPON: i32 = 1;
     pub const BODY: i32 = 4;
+    pub const STATIC: i32 = 6;
 }
 
 /// `ATTN_NORM`: how fast most sounds fade with distance.
@@ -42,6 +43,7 @@ pub const ATTENUATION_NORMAL: f32 = 0.8;
 struct Clip {
     rate: u32,
     samples: Vec<f32>,
+    loop_range: Option<std::ops::Range<usize>>,
 }
 
 /// One sound playing.
@@ -57,6 +59,24 @@ struct Voice {
     origin: Option<Vec3>,
     volume: f32,
     attenuation: f32,
+}
+
+impl Voice {
+    fn next_sample(&mut self) -> Option<f32> {
+        if let Some(range) = &self.clip.loop_range
+            && self.position >= range.end as f64
+        {
+            self.position = range.start as f64
+                + (self.position - range.end as f64).rem_euclid(range.len() as f64);
+        }
+        let sample = *self.clip.samples.get(self.position as usize)?;
+        self.position += self.step;
+        Some(sample)
+    }
+}
+
+fn sample_step(rate: u32, pitch: i32) -> f64 {
+    f64::from(rate) / f64::from(OUTPUT_RATE) * f64::from(pitch.max(1)) / 100.0
 }
 
 /// One GoldSrc `room_type` preset row (delay/feedback only — feel parity).
@@ -373,7 +393,7 @@ impl Sound {
                 (t * 880.0 * std::f32::consts::TAU).sin() * (1.0 - t * 4.0).clamp(0.0, 1.0) * 0.35
             })
             .collect();
-        let clip = Arc::new(Clip { rate, samples });
+        let clip = Arc::new(Clip { rate, samples, loop_range: None });
         if let Ok(mut shared) = self.shared.lock() {
             shared.push_voice(Voice {
                 clip,
@@ -422,6 +442,7 @@ impl Sound {
         let clip = Arc::new(Clip {
             rate: rate.max(1),
             samples: samples.iter().map(|&s| s as f32 / 32768.0).collect(),
+                loop_range: None,
         });
         let step = f64::from(clip.rate) / f64::from(OUTPUT_RATE);
         shared
@@ -455,7 +476,7 @@ impl Sound {
         let Some(clip) = self.clip(name) else {
             return;
         };
-        let step = f64::from(clip.rate) / f64::from(OUTPUT_RATE) * f64::from(pitch.max(1)) / 100.0;
+        let step = sample_step(clip.rate, pitch);
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
@@ -475,6 +496,69 @@ impl Sound {
             volume,
             attenuation,
         });
+    }
+
+    pub fn alter(
+        &mut self,
+        name: &str,
+        entity: usize,
+        channel: i32,
+        stop: bool,
+        volume: Option<f32>,
+        pitch: Option<i32>,
+    ) -> bool {
+        let Some(clip) = self.clip(name) else { return false };
+        let Ok(mut shared) = self.shared.lock() else { return false };
+        let gain = volume.map(|volume| volume * bus_scale(name, &shared));
+        let Some(index) = shared.voices.iter().position(|voice| {
+            voice.entity == entity && voice.channel == channel && Arc::ptr_eq(&voice.clip, &clip)
+        }) else { return false };
+        if stop {
+            shared.voices.remove(index);
+        } else {
+            let voice = &mut shared.voices[index];
+            if let Some(gain) = gain {
+                voice.volume = gain;
+            }
+            if let Some(pitch) = pitch {
+                voice.step = sample_step(clip.rate, pitch);
+            }
+        }
+        true
+    }
+
+    pub fn start_map_ambience(&mut self, entities: &[bsp::Entity]) {
+        for (index, entity) in entities.iter().enumerate() {
+            if entity.class_name() != Some("ambient_generic") {
+                continue;
+            }
+            let flags = entity.get("spawnflags").and_then(|flags| flags.parse::<u32>().ok()).unwrap_or(0);
+            // Only active, looping ambient entities start as the map loads.
+            if flags & ((1 << 4) | (1 << 5)) != 0 {
+                continue;
+            }
+            let Some(name) = entity.get("message").filter(|name| !name.is_empty() && !name.starts_with('!')) else {
+                continue;
+            };
+            let attenuation = if flags & 1 != 0 {
+                0.0
+            } else if flags & 2 != 0 {
+                2.0
+            } else if flags & 4 != 0 {
+                1.25
+            } else if flags & 8 != 0 {
+                ATTENUATION_NORMAL
+            } else {
+                1.25
+            };
+            let volume = entity.get("health").and_then(|value| value.parse::<f32>().ok()).unwrap_or(0.0);
+            let pitch = entity.get("pitch").and_then(|value| value.parse::<i32>().ok())
+                .filter(|pitch| *pitch > 0).unwrap_or(100);
+            self.play(
+                name, usize::MAX - index, channel::STATIC,
+                entity.origin().map(Vec3::from_array), (volume / 10.0).clamp(0.0, 1.0), attenuation, pitch,
+            );
+        }
     }
 
     fn clip(&mut self, name: &str) -> Option<Arc<Clip>> {
@@ -579,15 +663,13 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
             shared.voices.retain_mut(|voice| {
                 let (left_gain, right_gain) = spatialize(voice, listener, right, volume);
                 for frame in 0..CHUNK {
-                    let index = voice.position as usize;
-                    let Some(&sample) = voice.clip.samples.get(index) else {
+                    let Some(sample) = voice.next_sample() else {
                         return false;
                     };
                     mix[frame * 2] += sample * left_gain;
                     mix[frame * 2 + 1] += sample * right_gain;
-                    voice.position += voice.step;
                 }
-                (voice.position as usize) < voice.clip.samples.len()
+                voice.clip.loop_range.is_some() || (voice.position as usize) < voice.clip.samples.len()
             });
             shared.dsp.process(&mut mix);
             if !shared.high_quality {
@@ -657,6 +739,8 @@ fn read_wav(data: &[u8]) -> Option<Clip> {
     let mut at = 12;
     let mut format = None;
     let mut samples = None;
+    let mut cue = None;
+    let mut loop_marker = None;
     while at + 8 <= data.len() {
         let id = &data[at..at + 4];
         let size = u32::from_le_bytes(data[at + 4..at + 8].try_into().ok()?) as usize;
@@ -673,6 +757,25 @@ fn read_wav(data: &[u8]) -> Option<Clip> {
                 format = Some((channels, rate, bits));
             }
             b"data" => samples = Some(body),
+            b"cue " if body.len() >= 28 && body[..4] != [0; 4] => {
+                let id = u32::from_le_bytes(body[4..8].try_into().ok()?);
+                let start = u32::from_le_bytes(body[24..28].try_into().ok()?) as usize;
+                cue = Some((id, start));
+            }
+            b"LIST" if body.starts_with(b"adtl") => {
+                let mut children = &body[4..];
+                while children.len() >= 8 {
+                    let len = u32::from_le_bytes(children[4..8].try_into().ok()?) as usize;
+                    let Some(chunk) = children.get(8..8 + len) else { break };
+                    if &children[..4] == b"ltxt" && chunk.len() >= 12 && &chunk[8..12] == b"mark" {
+                        let id = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+                        let length = u32::from_le_bytes(chunk[4..8].try_into().ok()?) as usize;
+                        loop_marker = Some((id, length));
+                        break;
+                    }
+                    children = children.get(8 + len + len % 2..).unwrap_or_default();
+                }
+            }
             _ => {}
         }
         // Chunks are padded to even sizes.
@@ -695,11 +798,18 @@ fn read_wav(data: &[u8]) -> Option<Clip> {
             .collect(),
         _ => return None,
     };
-    let samples = values
+    let samples: Vec<f32> = values
         .chunks(channels)
         .map(|frame| frame.iter().sum::<f32>() / channels as f32)
         .collect();
-    Some(Clip { rate, samples })
+    let loop_range = cue.and_then(|(id, start)| {
+        let end = loop_marker
+            .filter(|(marker_id, length)| *marker_id == id && *length > 0)
+            .map_or(samples.len(), |(_, length)| start.saturating_add(length))
+            .min(samples.len());
+        (start < end).then_some(start..end)
+    });
+    Some(Clip { rate, samples, loop_range })
 }
 
 #[cfg(test)]
@@ -731,6 +841,69 @@ mod tests {
         assert_eq!(clip.samples, vec![0.5]);
     }
 
+    #[test]
+    fn wav_cue_and_length_loop_without_replaying_the_intro() {
+        let mut data = wav(8, &[128, 160, 192, 224]);
+        data.extend_from_slice(b"cue ");
+        data.extend(28u32.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(7u32.to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend([0; 8]);
+        data.extend(1u32.to_le_bytes());
+        data.extend_from_slice(b"LIST");
+        data.extend(24u32.to_le_bytes());
+        data.extend_from_slice(b"adtlltxt");
+        data.extend(12u32.to_le_bytes());
+        data.extend(7u32.to_le_bytes());
+        data.extend(2u32.to_le_bytes());
+        data.extend_from_slice(b"mark");
+
+        let clip = Arc::new(read_wav(&data).unwrap());
+        assert_eq!(clip.loop_range, Some(1..3));
+        let mut voice = Voice {
+            clip, position: 0.0, step: 1.0, entity: 3, channel: channel::STATIC,
+            origin: None, volume: 1.0, attenuation: 0.0,
+        };
+        let samples = (0..6).map(|_| voice.next_sample().unwrap()).collect::<Vec<_>>();
+        assert_eq!(samples, [0.0, 0.25, 0.5, 0.25, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn network_sound_changes_and_stops_only_the_matching_voice() {
+        let clip = Arc::new(Clip {
+            rate: OUTPUT_RATE,
+            samples: vec![0.5; 12],
+            loop_range: Some(4..12),
+        });
+        let files = GameFiles::for_game_dir(std::path::Path::new("/nonexistent/rustclient-sound-test"));
+        let name = "ambience/loop.wav";
+        let mut sound = Sound {
+            files,
+            shared: Arc::new(Mutex::new(Shared::default())),
+            clips: HashMap::from([(name.into(), Some(clip))]),
+            _output: None,
+        };
+        for entity in [17, 18] {
+            sound.play(name, entity, channel::STATIC, None, 1.0, ATTENUATION_NORMAL, 100);
+        }
+        sound.shared.lock().unwrap().voices[0].position = 6.0;
+        assert!(sound.alter(name, 17, channel::STATIC, false, Some(0.4), Some(80)));
+        {
+            let shared = sound.shared.lock().unwrap();
+            let [changed, untouched] = shared.voices.as_slice() else { panic!("expected two voices") };
+            assert_eq!(changed.position, 6.0);
+            assert_eq!(changed.volume, 0.4);
+            assert_eq!(changed.step, 0.8);
+            assert_eq!(untouched.volume, 1.0);
+            assert_eq!(untouched.step, 1.0);
+        }
+        assert!(sound.alter(name, 17, channel::STATIC, true, None, None));
+        assert!(!sound.alter(name, 17, channel::STATIC, true, None, None));
+        assert_eq!(sound.shared.lock().unwrap().voices[0].entity, 18);
+    }
+
     /// Takes a few chunks, then hangs up.
     struct Sink(Vec<u8>);
 
@@ -755,6 +928,7 @@ mod tests {
             clip: Arc::new(Clip {
                 rate: OUTPUT_RATE,
                 samples: vec![0.5; CHUNK + 10],
+                loop_range: None,
             }),
             position: 0.0,
             step: 1.0,
@@ -780,6 +954,7 @@ mod tests {
             clip: Arc::new(Clip {
                 rate: 11025,
                 samples: Vec::new(),
+                loop_range: None,
             }),
             position: 0.0,
             step: 1.0,

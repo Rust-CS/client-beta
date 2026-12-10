@@ -426,7 +426,11 @@ fn load_map(
         );
     }
     if !options.check {
-        effects.sound = Some(Sound::start(files.clone()));
+        let mut sound = Sound::start(files.clone());
+        if demo.is_none() && live.is_none() {
+            sound.start_map_ambience(&entity_list);
+        }
+        effects.sound = Some(sound);
     }
     let weapons = demo.is_none().then(|| Weapons::load(files, &mut studio));
     println!(
