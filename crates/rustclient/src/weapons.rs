@@ -3,7 +3,7 @@
 //! work them out. A shot becomes a weapon event like a server's.
 
 use glam::Vec3;
-use studio::pose::{AnimationState, Transition, sequence_frame};
+use studio::pose::AnimationState;
 
 use crate::game_files::GameFiles;
 use crate::render_fx::FxRandom;
@@ -12,8 +12,6 @@ use crate::weapon_events::EventArgs;
 
 /// The local player's entity number.
 pub const LOCAL_PLAYER: usize = 1;
-/// How long the hands fade from the previous sequence into a new one.
-const SEQUENCE_BLEND_TIME: f32 = 0.2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spread {
@@ -542,9 +540,6 @@ pub struct Weapons {
     clips: Vec<u32>,
     sequence: usize,
     anim_time: f32,
-    /// Sequence left behind when the hands change pose.
-    previous: Option<(usize, f32)>,
-    blend_started: f32,
     next_attack: f32,
     reload_done: Option<f32>,
     /// Shotgun shell-reload state machine.
@@ -554,7 +549,7 @@ pub struct Weapons {
     shots_fired: u32,
     /// Rifles: how far off the shots go; pistols: how true they stay.
     accuracy: f32,
-    last_fire: f32,
+    last_fire: Option<f32>,
     fire_held: bool,
     secondary_held: bool,
     /// True once a finished shoot/reload has settled into an idle.
@@ -563,8 +558,9 @@ pub struct Weapons {
     punch: Vec3,
     /// Which way the recoil pulls sideways.
     kick_left: bool,
-    /// Silencer attached / scoped in / burst mode / elite hand.
+    /// Silencer attached / scoped in / burst mode for the active weapon.
     mode_on: bool,
+    stored_modes: [bool; KINDS.len()],
     /// Elite: next shot uses the left script.
     elite_left: bool,
     /// Burst shots still queued (Glock/FAMAS).
@@ -593,21 +589,20 @@ impl Weapons {
             clips: KINDS.iter().map(|kind| kind.clip).collect(),
             sequence: 0,
             anim_time: 0.0,
-            previous: None,
-            blend_started: 0.0,
             next_attack: 0.0,
             reload_done: None,
             reload_phase: ReloadPhase::None,
             reload_next: None,
             shots_fired: 0,
             accuracy: 0.2,
-            last_fire: 0.0,
+            last_fire: None,
             fire_held: false,
             secondary_held: false,
             settled_idle: false,
             punch: Vec3::ZERO,
             kick_left: false,
             mode_on: false,
+            stored_modes: [false; KINDS.len()],
             elite_left: false,
             burst_left: 0,
             random: FxRandom::default(),
@@ -706,13 +701,15 @@ impl Weapons {
 
     fn deploy(&mut self, slot: usize, time: f32) -> Option<WeaponEvent> {
         self.current = slot;
-        self.mode_on = false;
+        self.mode_on = self.stored_modes[slot];
         self.play(self.draw_seq(), time);
         self.next_attack = time + DRAW_TIME;
         self.reload_done = None;
         self.reload_phase = ReloadPhase::None;
         self.reload_next = None;
         self.shots_fired = 0;
+        self.last_fire = None;
+        self.fire_held = false;
         self.elite_left = false;
         self.burst_left = 0;
         self.secondary_held = false;
@@ -727,10 +724,6 @@ impl Weapons {
     }
 
     fn play(&mut self, sequence: usize, time: f32) {
-        if sequence != self.sequence {
-            self.previous = Some((self.sequence, self.anim_time));
-            self.blend_started = time;
-        }
         self.sequence = sequence;
         self.anim_time = time;
         self.settled_idle = false;
@@ -872,6 +865,7 @@ impl Weapons {
                 Secondary::Silencer => {
                     if let Some(sil) = kind.silencer {
                         self.mode_on = !self.mode_on;
+                        self.stored_modes[self.current] = self.mode_on;
                         let seq = if self.mode_on { sil.attach } else { sil.detach };
                         self.play(seq, time);
                         self.next_attack = time + sil.adjust_time;
@@ -881,6 +875,9 @@ impl Weapons {
                 }
                 Secondary::Scope | Secondary::Burst => {
                     self.mode_on = !self.mode_on;
+                    if kind.secondary == Secondary::Burst {
+                        self.stored_modes[self.current] = self.mode_on;
+                    }
                     self.next_attack = time + 0.3;
                     return None;
                 }
@@ -905,7 +902,7 @@ impl Weapons {
         if !input.fire && !stabbing && !bursting {
             self.fire_held = false;
             // A burst ends once the trigger is let go.
-            if time - self.last_fire > 0.4 {
+            if self.last_fire.is_none_or(|last| time - last > 0.4) {
                 self.shots_fired = 0;
             }
             return None;
@@ -932,20 +929,26 @@ impl Weapons {
             return None;
         }
 
+        let continuing = self.fire_held;
         self.fire_held = true;
         if stabbing {
             let stabs = kind.stab.unwrap_or(kind.shoot);
             let pick = self.random.long(0, stabs.len() as i32 - 1) as usize;
             self.play(stabs[pick], time);
             self.next_attack = time + 1.0;
-            self.last_fire = time;
+            self.last_fire = Some(time);
             return Some(WeaponEvent::Sound {
                 name: crate::effects::knife_stab_sound(),
                 hit_check: true,
             });
         }
 
-        self.next_attack = time + kind.cycle;
+        let frame_lateness = if continuing && kind.automatic {
+            (time - self.next_attack).clamp(0.0, frame_time)
+        } else {
+            0.0
+        };
+        self.next_attack = time + kind.cycle - frame_lateness;
         let shoots = self.shoot_seqs();
         let pick = self.random.long(0, shoots.len() as i32 - 1) as usize;
         let last = kind.clip > 0 && self.clips[self.current] == 1;
@@ -954,9 +957,9 @@ impl Weapons {
             _ => shoots[pick],
         };
         self.play(sequence, time);
-        self.last_fire = time;
 
         if kind.spread == Spread::Melee {
+            self.last_fire = Some(time);
             let sounds = crate::effects::knife_slash_sounds();
             let name = sounds[self.random.long(0, sounds.len() as i32 - 1) as usize];
             return Some(WeaponEvent::Sound {
@@ -986,6 +989,7 @@ impl Weapons {
             }
         }
         let spread = self.spread(shooter, time);
+        self.last_fire = Some(time);
         let x = self.random.float(-0.5, 0.5) + self.random.float(-0.5, 0.5);
         let y = self.random.float(-0.5, 0.5) + self.random.float(-0.5, 0.5);
         // The bullet flies along the view as kicked before this shot.
@@ -1002,7 +1006,7 @@ impl Weapons {
                 ducking: shooter.ducking,
                 float_params: [x * spread, y * spread],
                 int_params: [(kick.x * 100.0) as i32, (kick.y * 100.0) as i32],
-                bool_params: [last, silenced],
+                bool_params: crate::weapon_events::ShotFlags { empty: last, silenced }.event_bools(script),
             },
         })
     }
@@ -1024,8 +1028,8 @@ impl Weapons {
                 }
             }
             Spread::Pistol => {
-                if self.shots_fired > 1 {
-                    let recovered = time - self.last_fire;
+                if let Some(last) = self.last_fire {
+                    let recovered = time - last;
                     self.accuracy -= (0.3 - recovered) * 0.275;
                     self.accuracy = self.accuracy.clamp(PISTOL_ACCURACY[1], PISTOL_ACCURACY[0]);
                 }
@@ -1133,14 +1137,7 @@ impl Weapons {
             && !reloading
             && !self.settled_idle
         {
-            let idle = self.pick_idle(sequences.len());
-            let from = self.sequence;
-            let from_time = self.anim_time;
-            if idle != from {
-                self.previous = Some((from, from_time));
-                self.blend_started = finished_at;
-            }
-            self.sequence = idle;
+            self.sequence = self.pick_idle(sequences.len());
             self.anim_time = finished_at;
             self.settled_idle = true;
         }
@@ -1151,24 +1148,6 @@ impl Weapons {
             frame_rate: 1.0,
             ..AnimationState::default()
         };
-        let transition = self.previous.and_then(|(previous, previous_time)| {
-            let weight = 1.0 - (time - self.blend_started) / SEQUENCE_BLEND_TIME;
-            (weight > 0.0).then(|| {
-                let previous_state = AnimationState {
-                    sequence: previous,
-                    frame: 0.0,
-                    anim_time: previous_time,
-                    frame_rate: 1.0,
-                    ..AnimationState::default()
-                };
-                Transition {
-                    sequence: previous,
-                    frame: sequence_frame(studio_model, &previous_state, self.blend_started),
-                    blending: [0; 2],
-                    weight,
-                }
-            })
-        });
         Some(ModelEntity {
             model,
             origin: eyes,
@@ -1179,7 +1158,7 @@ impl Weapons {
             state,
             gait: None,
             carried: None,
-            transition,
+            transition: None,
             number: None,
             view_model: true,
             mirror_view: right_hand,
@@ -1199,21 +1178,20 @@ mod tests {
             clips: KINDS.iter().map(|kind| kind.clip).collect(),
             sequence: 0,
             anim_time: 0.0,
-            previous: None,
-            blend_started: 0.0,
             next_attack: 0.0,
             reload_done: None,
             reload_phase: ReloadPhase::None,
             reload_next: None,
             shots_fired: 0,
             accuracy: 0.2,
-            last_fire: 0.0,
+            last_fire: None,
             fire_held: false,
             secondary_held: false,
             settled_idle: false,
             punch: Vec3::ZERO,
             kick_left: false,
             mode_on: false,
+            stored_modes: [false; KINDS.len()],
             elite_left: false,
             burst_left: 0,
             random: FxRandom::default(),
@@ -1331,6 +1309,70 @@ mod tests {
             })
         ));
         assert!(guns.sequence == 4 || guns.sequence == 5);
+    }
+
+    #[test]
+    fn pistol_accuracy_recovers_using_the_previous_round_timestamp() {
+        let mut guns = weapons();
+        guns.deploy(slot("usp"), 0.0);
+        let fire = WeaponInput { fire: true, ..WeaponInput::default() };
+        guns.update(1.0, 0.01, fire, &standing()).unwrap();
+        let initial = guns.accuracy;
+        guns.update(1.08, 0.01, WeaponInput::default(), &standing());
+        guns.update(1.16, 0.01, fire, &standing()).unwrap();
+        assert!(guns.accuracy < initial);
+        guns.update(1.5, 0.01, WeaponInput::default(), &standing());
+        guns.update(1.8, 0.01, fire, &standing()).unwrap();
+        assert!((guns.accuracy - initial).abs() < 0.001);
+    }
+
+    #[test]
+    fn automatic_fire_does_not_lose_its_fractional_cadence_every_frame() {
+        let mut guns = weapons();
+        guns.deploy(slot("m4a1"), 0.0);
+        let fire = WeaponInput { fire: true, ..WeaponInput::default() };
+        let step = 1.0 / 60.0;
+        let shots = (0..60).filter(|frame| {
+            guns.update(1.0 + *frame as f32 * step, step, fire, &standing()).is_some()
+        }).count();
+        assert_eq!(shots, 12);
+    }
+
+    #[test]
+    fn m4a1_keeps_its_silencer_across_switches_and_encodes_each_fire_mode() {
+        let mut guns = weapons();
+        let m4a1 = slot("m4a1");
+        guns.deploy(m4a1, 0.0);
+        let fire = WeaponInput { fire: true, ..WeaponInput::default() };
+        let secondary = WeaponInput { secondary: true, ..WeaponInput::default() };
+
+        let Some(WeaponEvent::Fire { args, .. }) = guns.update(1.0, 0.01, fire, &standing()) else {
+            panic!("unsilenced M4A1 should fire");
+        };
+        assert_eq!(args.bool_params, [false, false]);
+        assert!((8..=10).contains(&guns.sequence));
+
+        assert!(guns.update(2.0, 0.01, secondary, &standing()).is_none());
+        assert_eq!(guns.sequence, 6);
+        assert!(guns.update(3.0, 0.01, fire, &standing()).is_none());
+
+        guns.deploy(slot("knife"), 4.0);
+        guns.deploy(m4a1, 5.0);
+        assert_eq!(guns.sequence, 5);
+        let Some(WeaponEvent::Fire { args, .. }) = guns.update(6.0, 0.01, fire, &standing()) else {
+            panic!("silenced M4A1 should fire");
+        };
+        assert_eq!(args.bool_params, [true, false]);
+        assert!((1..=3).contains(&guns.sequence));
+
+        guns.update(7.0, 0.01, secondary, &standing());
+        assert_eq!(guns.sequence, 13);
+        assert!(guns.update(8.0, 0.01, fire, &standing()).is_none());
+        let Some(WeaponEvent::Fire { args, .. }) = guns.update(9.0, 0.01, fire, &standing()) else {
+            panic!("M4A1 should fire after detaching the silencer");
+        };
+        assert_eq!(args.bool_params, [false, false]);
+        assert!((8..=10).contains(&guns.sequence));
     }
 
     #[test]

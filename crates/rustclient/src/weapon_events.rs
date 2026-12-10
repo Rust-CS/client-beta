@@ -15,6 +15,38 @@ const DUCK_VIEW_HEIGHT: f32 = 12.0;
 /// The spread of every buckshot pellet.
 const BUCKSHOT_SPREAD: f32 = 0.0725;
 
+/// The meanings of the two GoldSrc event booleans depend on the weapon script.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ShotFlags {
+    pub empty: bool,
+    pub silenced: bool,
+}
+
+impl ShotFlags {
+    pub fn from_event(script: &str, args: &EventArgs) -> Self {
+        let [first, second] = args.bool_params;
+        match script_name(script) {
+            "m4a1" => Self { silenced: first, ..Self::default() },
+            "usp" => Self { empty: first, silenced: second },
+            "elite_left" | "elite_right" => Self { empty: args.int_params[1] == 0, ..Self::default() },
+            _ => Self { empty: first, ..Self::default() },
+        }
+    }
+
+    pub fn event_bools(self, script: &str) -> [bool; 2] {
+        match script_name(script) {
+            "m4a1" => [self.silenced, false],
+            "usp" => [self.empty, self.silenced],
+            "elite_left" | "elite_right" => [false, false],
+            _ => [self.empty, false],
+        }
+    }
+}
+
+fn script_name(script: &str) -> &str {
+    script.trim_start_matches("events/").trim_end_matches(".sc")
+}
+
 /// An event's arguments, completed from the entity that fired it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventArgs {
@@ -140,7 +172,7 @@ fn weapon(script: &str) -> Option<Weapon> {
     use Bullet::*;
     use ShellModel::{Pistol, Rifle, Shotgun};
 
-    let name = script.trim_start_matches("events/").trim_end_matches(".sc");
+    let name = script_name(script);
     let rifle = |local| Weapon::new(Some(Rifle), local, Mm556);
     let pistol = |local, bullet| Weapon::new(Some(Pistol), local, bullet);
     Some(match name {

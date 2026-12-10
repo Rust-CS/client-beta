@@ -90,9 +90,10 @@ pub struct StudioDraw {
     pub tint: [f32; 3],
 }
 
-/// Where the attachments of a model are this frame. `draws` lists one
-/// for every entity, permanent ones first, then the transient ones.
+/// Attachments of a visible model. The index identifies the source entity
+/// across the permanent and transient arrays, including culled entries.
 pub struct Attachments {
+    pub studio_index: usize,
     /// The entity number a server gave it.
     pub number: Option<usize>,
     pub points: Vec<Vec3>,
@@ -277,6 +278,7 @@ impl StudioScene {
                 tint,
             });
             attachments.push(Attachments {
+                studio_index: index,
                 number: entity.number,
                 points,
             });

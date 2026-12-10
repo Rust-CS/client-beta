@@ -3,7 +3,8 @@
 
 use glam::Vec3;
 use protocol::temp_entity::{TempEntity, kind};
-use studio::pose::estimate_frame;
+use studio::pose::AnimationState;
+use studio::Sequence;
 
 use crate::decals::Decals;
 use crate::dlights::Dlights;
@@ -20,7 +21,6 @@ use crate::studio_models::StudioScene;
 use crate::temp_entities::{Palette, read_palette};
 use crate::temp_models::{BOUNCE_SHELL, BOUNCE_SHOTSHELL, TempModels};
 use crate::weapon_events::{EventArgs, PlayerBox, ShellModel};
-use crate::weapons::LOCAL_PLAYER;
 use crate::world_trace::WorldTrace;
 
 /// `TE_EXPLFLAG_NODLIGHTS`.
@@ -50,12 +50,12 @@ pub struct Effects {
     /// Gameplay-opaque smoke clouds: (origin, radius, die_time).
     smoke: Vec<(Vec3, f32, f32)>,
     /// Entity numbers whose muzzle flashes are suppressed until this time
-    /// (silenced USP / M4A1). View models use `LOCAL_PLAYER`.
+    /// (silenced USP / M4A1).
     silenced_muzzle: Vec<(usize, f32)>,
+    view_silenced_until: f32,
 }
 
 /// The firing sounds of a gun's event script, one picked at random.
-/// `silenced` follows `bparam2` for USP and M4A1.
 fn fire_sounds(script: &str, silenced: bool) -> &'static [&'static str] {
     match script.trim_start_matches("events/").trim_end_matches(".sc") {
         "ak47" => &["weapons/ak47-1.wav", "weapons/ak47-2.wav"],
@@ -215,6 +215,7 @@ impl Effects {
             random: FxRandom::default(),
             smoke: Vec::new(),
             silenced_muzzle: Vec::new(),
+            view_silenced_until: 0.0,
         }
     }
 
@@ -286,10 +287,13 @@ impl Effects {
                     <= (hit - args.origin).length_squared() + 1.0
             });
         }
-        let silenced = args.bool_params[1];
+        let silenced = crate::weapon_events::ShotFlags::from_event(script, args).silenced;
+        self.silenced_muzzle.retain(|&(owner, until)| owner != args.entity && until > time);
         if silenced {
-            self.silenced_muzzle.retain(|&(_, until)| until > time);
             self.silenced_muzzle.push((args.entity, time + 0.2));
+        }
+        if local {
+            self.view_silenced_until = if silenced { time + 0.2 } else { time };
         }
         let sounds = fire_sounds(script, silenced);
         if let Some(sound) = &mut self.sound
@@ -651,43 +655,35 @@ impl Effects {
         };
         let elapsed = time - last;
 
-        for (entity, attached) in studio
-            .entities
-            .iter()
-            .chain(&studio.transient)
-            .zip(attachments)
-        {
+        for attached in attachments {
+            let index = attached.studio_index;
+            let entity = if index < studio.entities.len() {
+                &studio.entities[index]
+            } else {
+                &studio.transient[index - studio.entities.len()]
+            };
             let model = &studio.models[entity.model];
             let Some(sequence) = model.sequences.get(entity.state.sequence) else {
                 continue;
             };
-            if sequence.events.is_empty() {
+            if sequence.events.is_empty() || time < entity.state.anim_time {
                 continue;
             }
-            let end = estimate_frame(sequence, &entity.state, time);
-            let mut start = end - entity.state.frame_rate * elapsed * sequence.fps;
-            // A sequence that started since the last look plays from its
-            // first frame on.
-            if entity.state.anim_time > last && !sequence.is_looping() {
-                start = -0.01;
-            }
+            let frames = EventFrames::new(sequence, &entity.state, last, time, elapsed);
             for event in &sequence.events {
-                let frame = event.frame as f32;
-                if event.event < CLIENT_EVENTS || frame <= start || frame > end {
+                if event.event < CLIENT_EVENTS || !frames.passed(event.frame as f32) {
                     continue;
                 }
                 if let Some(slot) = MUZZLE_FLASH_EVENTS.iter().position(|&id| id == event.event)
                     && let Some(&point) = attached.points.get(slot)
                 {
-                    let owner = if entity.view_model {
-                        LOCAL_PLAYER
+                    let silenced = if entity.view_model {
+                        self.view_silenced_until > time
                     } else {
-                        entity.number.unwrap_or(0)
+                        self.silenced_muzzle.iter().any(|&(owner, until)| {
+                            entity.number == Some(owner) && until > time
+                        })
                     };
-                    let silenced = self
-                        .silenced_muzzle
-                        .iter()
-                        .any(|&(entity, until)| entity == owner && until > time);
                     if !silenced {
                         let kind = crate::c_parse::atoi(&event.options);
                         self.muzzle_flash(point, kind, time, sprites);
@@ -759,5 +755,72 @@ impl Effects {
             },
             frame,
         ));
+    }
+}
+
+struct EventFrames {
+    start: f32,
+    end: f32,
+    period: Option<f32>,
+}
+
+impl EventFrames {
+    fn new(sequence: &Sequence, state: &AnimationState, last: f32, time: f32, elapsed: f32) -> Self {
+        let final_frame = sequence.frame_count.saturating_sub(1) as f32;
+        let rate = state.frame_rate * sequence.fps;
+        let end = state.frame * final_frame / 256.0 + (time - state.anim_time).max(0.0) * rate;
+        let period = (sequence.is_looping() && final_frame > 0.0).then_some(final_frame);
+        let start = if state.anim_time > last && period.is_none() {
+            -f32::EPSILON
+        } else {
+            end - rate * elapsed
+        };
+        Self { start, end, period }
+    }
+
+    fn passed(&self, frame: f32) -> bool {
+        if let Some(period) = self.period {
+            ((self.end - frame) / period).floor() > ((self.start - frame) / period).floor()
+        } else {
+            self.start < frame && frame <= self.end
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weapon_events::ShotFlags;
+
+    #[test]
+    fn studio_events_cross_loop_and_terminal_frames_once() {
+        let looping = EventFrames { start: 29.8, end: 30.1, period: Some(30.0) };
+        assert!(looping.passed(0.0));
+        assert!(!looping.passed(1.0));
+        let finishing = EventFrames { start: 29.8, end: 31.0, period: None };
+        assert!(finishing.passed(30.0));
+        let settled = EventFrames { start: 31.0, end: 32.0, period: None };
+        assert!(!settled.passed(30.0));
+    }
+
+    #[test]
+    fn m4a1_and_usp_select_silenced_samples_from_their_own_event_bits() {
+        let args = |bool_params| EventArgs {
+            entity: 11,
+            origin: Vec3::ZERO,
+            angles: Vec3::ZERO,
+            velocity: Vec3::ZERO,
+            ducking: false,
+            float_params: [0.0; 2],
+            int_params: [0; 2],
+            bool_params,
+        };
+        let samples = |script, bits| {
+            fire_sounds(script, ShotFlags::from_event(script, &args(bits)).silenced)
+        };
+        assert_eq!(samples("events/m4a1.sc", [true, false]), ["weapons/m4a1-1.wav"]);
+        assert_eq!(samples("events/m4a1.sc", [false, false])[0], "weapons/m4a1_unsil-1.wav");
+        assert_eq!(samples("events/usp.sc", [true, false]), ["weapons/usp_unsil-1.wav"]);
+        assert_eq!(samples("events/usp.sc", [false, true])[0], "weapons/usp1.wav");
     }
 }
