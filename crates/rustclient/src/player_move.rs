@@ -372,8 +372,7 @@ impl Player {
             self.velocity.z -= vars.gravity * 0.5 * frame_time;
         }
         if input.jump {
-            self.jump();
-            if self.jumped {
+            if self.jump() {
                 self.velocity.z -= vars.gravity * 0.5 * frame_time;
             }
             self.jump_held = true;
@@ -432,7 +431,7 @@ impl Player {
     /// `PM_CategorizePosition`: stands on what lies just below, unless
     /// rising fast.
     fn categorize(&mut self, solids: &Solids) {
-        let feet = self.origin - Vec3::Z * (self.half_height() - 1.0);
+        let feet = self.feet();
         self.water_level = if solids.liquid(feet).is_none() {
             0
         } else if solids.liquid(self.origin).is_none() {
@@ -452,6 +451,10 @@ impl Player {
         if self.on_ground && self.water_level < 2 && !trace.start_solid && !trace.all_solid {
             self.origin = trace.end;
         }
+    }
+
+    pub fn feet(&self) -> Vec3 {
+        self.origin - Vec3::Z * (self.half_height() - 1.0)
     }
 
     fn half_height(&self) -> f32 {
@@ -590,15 +593,16 @@ impl Player {
     }
 
     /// `PM_Jump`: once a press, from the ground.
-    fn jump(&mut self) {
+    fn jump(&mut self) -> bool {
         if !self.on_ground || self.jump_held {
-            return;
+            return false;
         }
         self.jump_held = true;
         self.on_ground = false;
         self.jumped = true;
         self.velocity.z = JUMP_SPEED * (1.0 - self.stamina * 0.00019);
         self.stamina = 1315.7894;
+        true
     }
 
     /// `PM_Friction`: slows down, slow movement stopping faster.
@@ -853,6 +857,35 @@ mod tests {
             player.velocity
         );
         assert!(player.velocity.y.abs() < 1e-3);
+    }
+
+    #[test]
+    fn holding_jump_does_not_apply_extra_gravity_to_later_substeps() {
+        let world = floor();
+        let solids = Solids {
+            world: &world,
+            brushes: Vec::new(),
+            ladders: Vec::new(),
+            water: Vec::new(),
+            friction_volumes: Vec::new(),
+            movers: Vec::new(),
+            players: Vec::new(),
+        };
+        let mut grouped = Player::standing_at(Vec3::new(0.0, 0.0, 100.0));
+        run(&mut grouped, &world, MoveInput::default(), 2.0);
+        let mut separate = grouped.clone();
+        let vars = MoveVars::default();
+        let input = MoveInput {
+            jump: true,
+            ..MoveInput::default()
+        };
+        grouped.advance(&solids, &vars, (0.0, 0.0), input, 4.0 * MAX_STEP);
+        for _ in 0..4 {
+            separate.advance(&solids, &vars, (0.0, 0.0), input, MAX_STEP);
+        }
+        assert!(grouped.jumped);
+        assert!((grouped.velocity.z - separate.velocity.z).abs() < 0.001);
+        assert!((grouped.origin.z - separate.origin.z).abs() < 0.001);
     }
 
     #[test]
