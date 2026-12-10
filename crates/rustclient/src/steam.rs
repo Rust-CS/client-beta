@@ -1,0 +1,596 @@
+//! Steam auth tickets for protocol-48 connect packets.
+//!
+//! GoldSrc servers (and ReUnion with `cid_NoSteam48` set to reject) require a
+//! real `InitiateGameConnection` blob after the connect string. The Half-Life
+//! install ships a 32-bit `libsteam_api.so`; this loads a 64-bit copy from a
+//! Steamworks redistributable or another Steam game when available.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use libloading::Library;
+
+const APP_ID: &str = "10";
+/// ReHLDS copies at most 1023 ticket bytes from the connect packet.
+const MAX_TICKET: usize = 1023;
+const TICKET_BUFFER: usize = 2048;
+
+type SteamApiInit = unsafe extern "C" fn() -> bool;
+type SteamApiShutdown = unsafe extern "C" fn();
+type SteamApiRunCallbacks = unsafe extern "C" fn();
+type SteamUserFn = unsafe extern "C" fn() -> *mut c_void;
+type FindUserInterface =
+    unsafe extern "C" fn(h_steam_user: i32, version: *const c_char) -> *mut c_void;
+type GetHSteamUser = unsafe extern "C" fn() -> i32;
+type UserBool = unsafe extern "C" fn(*mut c_void) -> bool;
+type UserSteamId = unsafe extern "C" fn(*mut c_void) -> u64;
+type InitiateGameConnection =
+    unsafe extern "C" fn(*mut c_void, *mut u8, i32, u64, u32, u16, bool) -> i32;
+type TerminateGameConnection = unsafe extern "C" fn(*mut c_void, u32, u16);
+type FriendsGetSmallAvatar = unsafe extern "C" fn(*mut c_void, u64) -> i32;
+type FriendsRequestUserInfo = unsafe extern "C" fn(*mut c_void, u64, bool) -> bool;
+type UtilsGetImageSize = unsafe extern "C" fn(*mut c_void, i32, *mut u32, *mut u32) -> bool;
+type UtilsGetImageRgba = unsafe extern "C" fn(*mut c_void, i32, *mut u8, i32) -> bool;
+
+/// Decoded RGBA Steam avatar image (typically 32x32 for small avatars).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvatarImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+enum AvatarState {
+    Pending { last_poll: Instant, retries: u8 },
+    Ready(Arc<AvatarImage>),
+    Missing,
+}
+
+struct AvatarApi {
+    friends: *mut c_void,
+    utils: *mut c_void,
+    get_small_avatar: FriendsGetSmallAvatar,
+    request_user_info: Option<FriendsRequestUserInfo>,
+    get_image_size: UtilsGetImageSize,
+    get_image_rgba: UtilsGetImageRgba,
+    run_callbacks: Option<SteamApiRunCallbacks>,
+    last_callbacks: Instant,
+    cache: HashMap<u64, AvatarState>,
+}
+
+struct Api {
+    _library: Library,
+    user: *mut c_void,
+    initiate: InitiateGameConnection,
+    terminate: TerminateGameConnection,
+    logged_on: UserBool,
+    get_steam_id: Option<UserSteamId>,
+    avatars: Option<AvatarApi>,
+}
+
+// libsteam_api handles are process-global; the Mutex serialises our use.
+unsafe impl Send for Api {}
+
+static API: Mutex<Option<Api>> = Mutex::new(None);
+
+fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(path) = std::env::var("RUSTCLIENT_STEAM_API") {
+        paths.push(PathBuf::from(path));
+    }
+    if let Some(game_dir) = game_dir {
+        // <common>/<game>/cstrike → <common>
+        if let Some(common) = game_dir.parent().and_then(Path::parent) {
+            for relative in [
+                "Counter-Strike Source/bin/linux64/libsteam_api.so",
+                "Half-Life 2/bin/linux64/libsteam_api.so",
+                "Steamworks SDK Redist/lib/linux64/libsteam_api.so",
+            ] {
+                paths.push(common.join(relative));
+            }
+            // Also try the 32-bit HL copy last (fails to load on x86_64).
+            paths.push(common.join("Half-Life/libsteam_api.so"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for root in [
+            ".steam/steam",
+            ".steam/debian-installation",
+            ".local/share/Steam",
+        ] {
+            let common = home.join(root).join("steamapps/common");
+            paths.push(common.join("Counter-Strike Source/bin/linux64/libsteam_api.so"));
+            paths.push(common.join("Half-Life 2/bin/linux64/libsteam_api.so"));
+        }
+    }
+    paths
+}
+
+fn load_interface(
+    library: &Library,
+    direct_symbols: &[&[u8]],
+    versions: &[&std::ffi::CStr],
+) -> Option<*mut c_void> {
+    unsafe {
+        for symbol in direct_symbols {
+            if let Ok(func) = library.get::<SteamUserFn>(symbol) {
+                let ptr = func();
+                if !ptr.is_null() {
+                    return Some(ptr);
+                }
+            }
+        }
+        let find: libloading::Symbol<FindUserInterface> = library
+            .get(b"SteamInternal_FindOrCreateUserInterface\0")
+            .ok()?;
+        let get_user: libloading::Symbol<GetHSteamUser> =
+            library.get(b"SteamAPI_GetHSteamUser\0").ok()?;
+        let h_user = get_user();
+        for version in versions {
+            let ptr = find(h_user, version.as_ptr());
+            if !ptr.is_null() {
+                return Some(ptr);
+            }
+        }
+    }
+    None
+}
+
+fn load_user(library: &Library) -> Result<*mut c_void, String> {
+    load_interface(
+        library,
+        &[b"SteamAPI_SteamUser_v023\0", b"SteamAPI_SteamUser_v021\0"],
+        &[
+            c"SteamUser023",
+            c"SteamUser021",
+            c"SteamUser017",
+            c"SteamUser016",
+        ],
+    )
+    .ok_or_else(|| "SteamUser interface is unavailable".into())
+}
+
+fn load_avatar_api(library: &Library) -> Option<AvatarApi> {
+    let friends = load_interface(
+        library,
+        &[
+            b"SteamAPI_SteamFriends_v017\0",
+            b"SteamAPI_SteamFriends_v015\0",
+        ],
+        &[c"SteamFriends017", c"SteamFriends015"],
+    )?;
+    let utils = load_interface(
+        library,
+        &[b"SteamAPI_SteamUtils_v010\0", b"SteamAPI_SteamUtils_v009\0"],
+        &[c"SteamUtils010", c"SteamUtils009"],
+    )?;
+    unsafe {
+        let get_small_avatar = *library
+            .get::<FriendsGetSmallAvatar>(b"SteamAPI_ISteamFriends_GetSmallFriendAvatar\0")
+            .ok()?;
+        let request_user_info = library
+            .get::<FriendsRequestUserInfo>(b"SteamAPI_ISteamFriends_RequestUserInformation\0")
+            .ok()
+            .map(|f| *f);
+        let get_image_size = *library
+            .get::<UtilsGetImageSize>(b"SteamAPI_ISteamUtils_GetImageSize\0")
+            .ok()?;
+        let get_image_rgba = *library
+            .get::<UtilsGetImageRgba>(b"SteamAPI_ISteamUtils_GetImageRGBA\0")
+            .ok()?;
+        let run_callbacks = library
+            .get::<SteamApiRunCallbacks>(b"SteamAPI_RunCallbacks\0")
+            .ok()
+            .map(|f| *f);
+        Some(AvatarApi {
+            friends,
+            utils,
+            get_small_avatar,
+            request_user_info,
+            get_image_size,
+            get_image_rgba,
+            run_callbacks,
+            last_callbacks: Instant::now() - Duration::from_secs(1),
+            cache: HashMap::new(),
+        })
+    }
+}
+
+fn ensure_api(game_dir: Option<&Path>) -> Result<(), String> {
+    let mut slot = API.lock().map_err(|_| "steam api lock poisoned")?;
+    if slot.is_some() {
+        return Ok(());
+    }
+    // NextClient unsets SteamAppId so the engine can write steam_appid.txt (10).
+    // We write the file ourselves and still set the env as a fallback.
+    let _ = std::fs::write("steam_appid.txt", "10\n");
+    // SAFETY: set only before we talk to Steam; single-threaded init path.
+    unsafe {
+        std::env::set_var("SteamAppId", APP_ID);
+        std::env::set_var("SteamGameId", APP_ID);
+    }
+
+    let mut last_error = String::from("no libsteam_api.so found");
+    for path in library_candidates(game_dir) {
+        if !path.is_file() {
+            continue;
+        }
+        match unsafe { Library::new(&path) } {
+            Ok(library) => {
+                let init: libloading::Symbol<SteamApiInit> = unsafe {
+                    library
+                        .get(b"SteamAPI_Init\0")
+                        .map_err(|error| error.to_string())?
+                };
+                if !unsafe { init() } {
+                    last_error = format!(
+                        "SteamAPI_Init failed using {} (is Steam running and logged in?)",
+                        path.display()
+                    );
+                    continue;
+                }
+                let user = match load_user(&library) {
+                    Ok(user) => user,
+                    Err(error) => {
+                        if let Ok(shutdown) =
+                            unsafe { library.get::<SteamApiShutdown>(b"SteamAPI_Shutdown\0") }
+                        {
+                            unsafe { shutdown() };
+                        }
+                        last_error = error;
+                        continue;
+                    }
+                };
+                let initiate: InitiateGameConnection = *unsafe {
+                    library
+                        .get(b"SteamAPI_ISteamUser_InitiateGameConnection_DEPRECATED\0")
+                        .map_err(|error| error.to_string())?
+                };
+                let terminate: TerminateGameConnection = *unsafe {
+                    library
+                        .get(b"SteamAPI_ISteamUser_TerminateGameConnection_DEPRECATED\0")
+                        .map_err(|error| error.to_string())?
+                };
+                let logged_on: UserBool = *unsafe {
+                    library
+                        .get(b"SteamAPI_ISteamUser_BLoggedOn\0")
+                        .map_err(|error| error.to_string())?
+                };
+                if !unsafe { logged_on(user) } {
+                    if let Ok(shutdown) =
+                        unsafe { library.get::<SteamApiShutdown>(b"SteamAPI_Shutdown\0") }
+                    {
+                        unsafe { shutdown() };
+                    }
+                    last_error = "Steam reports you are not logged on".into();
+                    continue;
+                }
+                let get_steam_id = unsafe {
+                    library
+                        .get::<UserSteamId>(b"SteamAPI_ISteamUser_GetSteamID\0")
+                        .ok()
+                        .map(|f| *f)
+                };
+                let avatars = load_avatar_api(&library);
+                println!("Steam auth ready ({})", path.display());
+                *slot = Some(Api {
+                    _library: library,
+                    user,
+                    initiate,
+                    terminate,
+                    logged_on,
+                    get_steam_id,
+                    avatars,
+                });
+                return Ok(());
+            }
+            Err(error) => {
+                last_error = format!("{}: {error}", path.display());
+            }
+        }
+    }
+    Err(last_error)
+}
+
+/// Initialize Steamworks when the interactive client starts, not only after a
+/// server asks for an auth ticket. Steam then gets an app session while the
+/// user is in the menu as well as during live play.
+pub fn initialize_for_client(game_dir: Option<&Path>) -> Result<(), String> {
+    ensure_api(game_dir)?;
+    let id = current_steam_id().ok_or("Steamworks initialized without a logged-in user")?;
+    println!("Steam client session active for AppID {APP_ID} (SteamID {id})");
+    Ok(())
+}
+
+fn ipv4_parts(address: SocketAddr) -> Result<(u32, u16), String> {
+    match address {
+        SocketAddr::V4(address) => Ok((u32::from(*address.ip()), address.port())),
+        SocketAddr::V6(_) => Err("Steam auth needs an IPv4 server address".into()),
+    }
+}
+
+/// Game-server SteamIDs sit in account-type GameServer / AnonGameServer.
+/// Challenge replies sometimes carry `1` (or other junk) when the GS is not
+/// logged on to Steam — pass `k_steamIDNil` (0) like the Steamworks docs say.
+fn usable_game_server_id(id: u64) -> u64 {
+    // Bits 52..55 are the account type; 3 = GameServer, 4 = AnonGameServer.
+    let account_type = (id >> 52) & 0xF;
+    if id > 1 && (account_type == 3 || account_type == 4) {
+        id
+    } else {
+        0
+    }
+}
+
+/// Returns true when `id` is a valid public Individual SteamID64.
+pub fn is_individual_steam_id(id: u64) -> bool {
+    let universe = (id >> 56) & 0xFF;
+    let account_type = (id >> 52) & 0xF;
+    let account_id = id & 0xFFFF_FFFF;
+    universe == 1 && account_type == 1 && account_id != 0
+}
+
+impl AvatarApi {
+    const POLL_INTERVAL: Duration = Duration::from_millis(250);
+    const CALLBACK_INTERVAL: Duration = Duration::from_millis(100);
+    const MAX_RETRIES: u8 = 20;
+
+    fn pump_callbacks(&mut self, now: Instant) {
+        if let Some(run) = self.run_callbacks
+            && now.duration_since(self.last_callbacks) >= Self::CALLBACK_INTERVAL
+        {
+            self.last_callbacks = now;
+            unsafe { run() };
+        }
+    }
+
+    fn read_image(&self, handle: i32) -> Option<AvatarImage> {
+        if handle <= 0 {
+            return None;
+        }
+        let mut width = 0u32;
+        let mut height = 0u32;
+        if !unsafe { (self.get_image_size)(self.utils, handle, &mut width, &mut height) } {
+            return None;
+        }
+        if width == 0 || height == 0 || width > 256 || height > 256 {
+            return None;
+        }
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let len_i32 = i32::try_from(len).ok()?;
+        let mut rgba = vec![0u8; len];
+        if !unsafe { (self.get_image_rgba)(self.utils, handle, rgba.as_mut_ptr(), len_i32) } {
+            return None;
+        }
+        Some(AvatarImage {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn fetch(&mut self, steam_id: u64) -> Option<Arc<AvatarImage>> {
+        if !is_individual_steam_id(steam_id) {
+            return None;
+        }
+        let now = Instant::now();
+        match self.cache.get(&steam_id) {
+            Some(AvatarState::Ready(image)) => return Some(Arc::clone(image)),
+            Some(AvatarState::Missing) => return None,
+            Some(AvatarState::Pending { last_poll, .. })
+                if now.duration_since(*last_poll) < Self::POLL_INTERVAL =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+
+        self.pump_callbacks(now);
+        let handle = unsafe { (self.get_small_avatar)(self.friends, steam_id) };
+        if handle > 0 {
+            if let Some(image) = self.read_image(handle) {
+                let image = Arc::new(image);
+                self.cache
+                    .insert(steam_id, AvatarState::Ready(Arc::clone(&image)));
+                return Some(image);
+            }
+            self.cache.insert(steam_id, AvatarState::Missing);
+            return None;
+        }
+
+        match self.cache.get_mut(&steam_id) {
+            Some(AvatarState::Pending { last_poll, retries }) => {
+                *last_poll = now;
+                *retries = retries.saturating_add(1);
+                if *retries >= Self::MAX_RETRIES {
+                    self.cache.insert(steam_id, AvatarState::Missing);
+                }
+            }
+            _ => {
+                if let Some(request) = self.request_user_info {
+                    unsafe { request(self.friends, steam_id, false) };
+                }
+                self.cache.insert(
+                    steam_id,
+                    AvatarState::Pending {
+                        last_poll: now,
+                        retries: 0,
+                    },
+                );
+            }
+        }
+        None
+    }
+}
+
+/// Returns the cached 32x32 RGBA Steam avatar for `steam_id`, requesting it
+/// asynchronously from the local Steam client when not yet cached.
+pub fn player_avatar(steam_id: u64) -> Option<Arc<AvatarImage>> {
+    let mut slot = API.lock().ok()?;
+    let api = slot.as_mut()?;
+    api.avatars.as_mut()?.fetch(steam_id)
+}
+
+/// Returns the logged-in SteamID64 if Steam auth has been initialized.
+pub fn current_steam_id() -> Option<u64> {
+    let slot = API.lock().ok()?;
+    let api = slot.as_ref()?;
+    let func = api.get_steam_id?;
+    let id = unsafe { func(api.user) };
+    (id != 0).then_some(id)
+}
+
+/// Builds the auth blob appended after the connect string's newline.
+pub fn game_connection_ticket(
+    game_dir: Option<&Path>,
+    server: SocketAddr,
+    server_steam_id: u64,
+    secure: bool,
+) -> Result<Vec<u8>, String> {
+    ensure_api(game_dir)?;
+    // Match NextClient: prefer steam_appid.txt so Steam binds to CS (10), not HL (70).
+    if let Err(error) = std::fs::write("steam_appid.txt", "10\n") {
+        eprintln!("steam_appid.txt: {error}");
+    }
+    let (ip, port) = ipv4_parts(server)?;
+    let gs_id = usable_game_server_id(server_steam_id);
+    if gs_id != server_steam_id {
+        println!(
+            "Steam GS id {server_steam_id} looks invalid — using nil for InitiateGameConnection"
+        );
+    }
+    let slot = API.lock().map_err(|_| "steam api lock poisoned")?;
+    let api = slot.as_ref().ok_or("steam api not initialised")?;
+    if !unsafe { (api.logged_on)(api.user) } {
+        return Err("Steam reports you are not logged on".into());
+    }
+    let mut buffer = vec![0u8; TICKET_BUFFER];
+    let length = unsafe {
+        (api.initiate)(
+            api.user,
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+            gs_id,
+            ip,
+            port,
+            secure,
+        )
+    };
+    if length <= 0 {
+        return Err("Steam InitiateGameConnection returned no ticket".into());
+    }
+    let length = length as usize;
+    if length > MAX_TICKET {
+        return Err(format!(
+            "Steam ticket is {length} bytes; servers accept at most {MAX_TICKET}"
+        ));
+    }
+    buffer.truncate(length);
+    Ok(buffer)
+}
+
+/// Matches `TerminateGameConnection` after a disconnect or failed join.
+pub fn terminate_connection(server: SocketAddr) {
+    let Ok(slot) = API.lock() else {
+        return;
+    };
+    let Some(api) = slot.as_ref() else {
+        return;
+    };
+    let Ok((ip, port)) = ipv4_parts(server) else {
+        return;
+    };
+    unsafe {
+        (api.terminate)(api.user, ip, port);
+    }
+}
+
+/// Parsed fields from `A00000000 <challenge> [auth [steamid vac]]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Challenge {
+    pub number: u32,
+    pub auth: u32,
+    pub server_steam_id: u64,
+    pub secure: bool,
+}
+
+impl Challenge {
+    pub fn parse(reply: &str) -> Option<Self> {
+        let mut parts = reply.split_whitespace();
+        let _header = parts.next()?;
+        let number = parts.next()?.parse().ok()?;
+        let auth = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2);
+        let server_steam_id = parts
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let secure = parts
+            .next()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0)
+            != 0;
+        Some(Self {
+            number,
+            auth,
+            server_steam_id,
+            secure,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_steam_challenge_fields() {
+        let challenge = Challenge::parse("A00000000 42 3 90123456789012345 1\n").unwrap();
+        assert_eq!(
+            challenge,
+            Challenge {
+                number: 42,
+                auth: 3,
+                server_steam_id: 90123456789012345,
+                secure: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_legacy_challenge_without_steam_fields() {
+        let challenge = Challenge::parse("A00000000 7\n").unwrap();
+        assert_eq!(challenge.number, 7);
+        assert_eq!(challenge.auth, 2);
+        assert!(!challenge.secure);
+    }
+
+    #[test]
+    fn rejects_placeholder_game_server_ids() {
+        assert_eq!(usable_game_server_id(0), 0);
+        assert_eq!(usable_game_server_id(1), 0);
+        // Real anon game server id sample (universe public, type anon GS).
+        let sample = (1u64 << 56) | (4u64 << 52) | 12345;
+        assert_eq!(usable_game_server_id(sample), sample);
+    }
+
+    #[test]
+    fn validates_individual_steam_ids() {
+        assert!(!is_individual_steam_id(0));
+        assert!(!is_individual_steam_id(1));
+        // GameServer id is not an individual account.
+        let gs = (1u64 << 56) | (4u64 << 52) | 12345;
+        assert!(!is_individual_steam_id(gs));
+        // Standard public individual SteamID64 (76561197960287930).
+        assert!(is_individual_steam_id(76561197960287930));
+    }
+}
