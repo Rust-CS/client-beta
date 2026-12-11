@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, fmt};
 use crate::{
     LocaleMeta, normalize_locale_code,
     plural::{PluralCategory, PluralForms, PluralRule},
+    profile::profile,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,10 +45,14 @@ impl std::error::Error for ParseError {}
 /// Parses a locale TOML string. `schema_is_plural` reports whether a dotted key id
 /// is known to be plural in `en.toml`, allowing single-form `{ other = "..." }`
 /// tables in Asian locales without ambiguity.
+///
+/// `file_code` is the locale code taken from the file name (`pt_BR.toml` → `pt-br`).
+/// It is used when `[meta].code` is absent, so translation files need no code.
 pub fn parse_locale(
     text: &str,
     schema_is_plural: impl Fn(&str) -> Option<bool>,
     base: Option<&LocaleMeta>,
+    file_code: Option<&str>,
 ) -> Result<RawLocale, ParseError> {
     let table: toml::Table = text
         .parse()
@@ -78,9 +83,11 @@ pub fn parse_locale(
     };
 
     let code = field("code")?
+        .or(file_code)
         .or_else(|| base.map(|meta| meta.code.as_str()))
         .ok_or_else(|| ParseError::new("missing [meta].code"))?;
     let code = normalize_locale_code(code);
+    let profile = profile(&code);
     if code == "auto"
         || !code
             .split('-')
@@ -95,6 +102,7 @@ pub fn parse_locale(
         .or_else(|| base.map(|meta| meta.english_name.as_str()))
         .unwrap_or(name);
     let valve_lang = field("valve_lang")?
+        .or_else(|| profile.as_ref().and_then(|p| p.valve_lang))
         .or_else(|| base.map(|meta| meta.valve_lang.as_str()))
         .unwrap_or("english")
         .to_ascii_lowercase();
@@ -109,7 +117,10 @@ pub fn parse_locale(
     let plural_rule = match field("plural_rule")? {
         Some(raw) => PluralRule::parse(raw)
             .ok_or_else(|| ParseError::new(format!("unknown [meta].plural_rule `{raw}`")))?,
-        None => base.map_or(PluralRule::English, |meta| meta.plural_rule),
+        None => profile.as_ref().map_or_else(
+            || base.map_or(PluralRule::English, |meta| meta.plural_rule),
+            |p| p.plural_rule,
+        ),
     };
     let author = field("author")?
         .or_else(|| base.and_then(|meta| meta.author.as_deref()))

@@ -15,16 +15,22 @@ use crate::{
     weapons::{Shooter, WeaponInput},
 };
 
-pub(crate) const SIZE: [u32; 2] = [480, 320];
-pub(crate) const CROSSHAIR_SIZE: [u32; 2] = [188, 122];
+/// Offscreen frame is twice the old 480×320 so the preview stays sharp when shown large.
+const SCALE: u32 = 2;
+pub(crate) const SIZE: [u32; 2] = [480 * SCALE, 320 * SCALE];
 
+/// Everything the shared preview shows: the HUD look, the crosshair and the video look together.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Overlay {
-    Hud([u8; 3]),
-    Crosshair {
-        style: CrosshairStyle,
-        dynamic: bool,
-    },
+pub(crate) struct Overlay {
+    pub color: [u8; 3],
+    pub opacity: u8,
+    pub scale: u8,
+    /// Scaled to the frame in `render`, so the crosshair keeps its proportions.
+    pub crosshair: CrosshairStyle,
+    pub dynamic: bool,
+    pub gamma: f32,
+    pub brightness: f32,
+    pub texture_filter: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -97,16 +103,23 @@ impl Preview {
         self.pending.is_some()
     }
 
-    pub fn frame(&self, crosshair: bool) -> Option<Arc<Tga>> {
-        let (request, image) = self.current.as_ref()?;
-        (matches!(request.overlay, Overlay::Crosshair { .. }) == crosshair)
-            .then(|| image.clone())
-            .flatten()
+    pub fn frame(&self) -> Option<Arc<Tga>> {
+        let (_, image) = self.current.as_ref()?;
+        image.clone()
+    }
+
+    pub fn lighting(&self) -> Option<(f32, f32)> {
+        self.pending
+            .as_ref()
+            .or_else(|| self.current.as_ref().map(|(request, _)| request))
+            .map(|request| (request.overlay.gamma, request.overlay.brightness))
     }
 }
 
 struct Scene {
     path: PathBuf,
+    /// Brightness and gamma are baked into the textures, so a change reloads the map.
+    lighting: (f32, f32),
     map: MapState,
     renderer: Renderer,
     positions: [Camera; 3],
@@ -118,8 +131,12 @@ fn render(
     scene: &mut Option<Scene>,
     request: &Request,
 ) -> Result<Tga, Box<dyn std::error::Error>> {
-    if scene.as_ref().is_none_or(|scene| scene.path != request.map) {
-        *scene = Some(Scene::load(files, &request.map)?);
+    let lighting = (request.overlay.gamma, request.overlay.brightness);
+    if scene
+        .as_ref()
+        .is_none_or(|scene| scene.path != request.map || scene.lighting != lighting)
+    {
+        *scene = Some(Scene::load(files, &request.map, lighting)?);
     }
     let scene = scene.as_mut().unwrap();
     let mut camera = Camera {
@@ -136,33 +153,34 @@ fn render(
         .map
         .update_weapons(1.0, 0.0, WeaponInput::default(), &shooter, camera.origin);
     let time = scene.map.update(1.0, &mut camera);
-    let overlay = match request.overlay {
-        Overlay::Hud([r, g, b]) => {
-            scene
-                .map
-                .settings
-                .borrow_mut()
-                .set("hud_color", &format!("{r} {g} {b}"))?;
-            PreviewOverlay::Hud(&mut scene.hud)
+    let overlay = {
+        let [r, g, b] = request.overlay.color;
+        let mut settings = scene.map.settings.borrow_mut();
+        settings.set("hud_color", &format!("{r} {g} {b}"))?;
+        settings.set("hud_opacity", &request.overlay.opacity.to_string())?;
+        settings.set("hud_scale", &request.overlay.scale.to_string())?;
+        settings.set(
+            "gl_texture_filter",
+            if request.overlay.texture_filter { "1" } else { "0" },
+        )?;
+        settings.set("gamma", &request.overlay.gamma.to_string())?;
+        settings.set("brightness", &request.overlay.brightness.to_string())?;
+        drop(settings);
+        let style = request.overlay.crosshair;
+        PreviewOverlay {
+            hud: &mut scene.hud,
+            // Crosshair pixels follow `style.scale`, so doubling it keeps the same proportions.
+            crosshair: CrosshairStyle {
+                scale: style.scale * SCALE as f32,
+                ..style
+            },
+            dynamic: request.overlay.dynamic,
         }
-        Overlay::Crosshair { style, dynamic } => PreviewOverlay::Crosshair { style, dynamic },
     };
     scene
         .map
         .render_with_preview(&mut scene.renderer, &camera, time, Some(overlay));
-    let (mut rgba, [mut width, mut height]) = scene.renderer.read_offscreen()?;
-    if matches!(request.overlay, Overlay::Crosshair { .. }) {
-        let [crop_width, crop_height] = CROSSHAIR_SIZE;
-        let x = ((width - crop_width) / 2 * 4) as usize;
-        let y = ((height - crop_height) / 2) as usize;
-        rgba = rgba
-            .chunks_exact(width as usize * 4)
-            .skip(y)
-            .take(crop_height as usize)
-            .flat_map(|line| line[x..x + crop_width as usize * 4].iter().copied())
-            .collect();
-        [width, height] = CROSSHAIR_SIZE;
-    }
+    let (rgba, [width, height]) = scene.renderer.read_offscreen()?;
     Ok(Tga {
         width,
         height,
@@ -171,9 +189,17 @@ fn render(
 }
 
 impl Scene {
-    fn load(files: &GameFiles, path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+    fn load(
+        files: &GameFiles,
+        path: &Path,
+        lighting: (f32, f32),
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut settings = crate::settings::Settings::default();
+        settings.set("gamma", &lighting.0.to_string())?;
+        settings.set("brightness", &lighting.1.to_string())?;
         let options = Options {
             check: true,
+            settings: std::rc::Rc::new(std::cell::RefCell::new(settings)),
             ..Options::default()
         };
         let LoadedMap {
@@ -237,6 +263,7 @@ impl Scene {
             .map_or_else(|| Camera { ..camera }, |sample| Camera { ..sample.1 });
         Ok(Self {
             path: path.to_owned(),
+            lighting,
             map,
             renderer,
             positions: [normal, bright, dark],

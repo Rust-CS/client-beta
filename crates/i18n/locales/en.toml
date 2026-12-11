@@ -1,9 +1,6 @@
 [meta]
-code = "en"
 name = "English"
 english_name = "English"
-valve_lang = "english"
-plural_rule = "english"
 
 [valve_overrides]
 
@@ -180,6 +177,7 @@ choice_mouse = "Mouse"
 choice_game = 'Game'
 game_hud = 'HUD'
 game_crosshair = 'Crosshair'
+game_graphics = 'Graphics'
 hud_preview_map = "Map"
 hud_preview_position = "Lighting"
 hud_position_normal = "Normal"
@@ -189,6 +187,13 @@ hud_preview_loading = "Rendering preview…"
 hud_preview_error = "Could not render the preview."
 hud_preview_no_maps = "No installed maps."
 hud_tint = 'HUD color'
+hud_opacity = 'Opacity'
+hud_scale = 'Scale'
+hud_preset_classic = 'Classic (Amber)'
+hud_preset_green = 'Green'
+hud_preset_cyan = 'Cyan'
+hud_preset_white = 'White'
+hud_preset_red = 'Red'
 crosshair_length = 'Line length'
 crosshair_gap = 'Gap'
 crosshair_thickness = 'Thickness'

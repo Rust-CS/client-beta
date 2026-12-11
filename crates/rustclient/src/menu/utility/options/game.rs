@@ -3,16 +3,72 @@ use i18n::Key;
 
 pub const HUD: usize = 0;
 pub const CROSSHAIR: usize = 1;
+pub const GRAPHICS: usize = 2;
 pub const TAB_BASE: usize = 3410;
-pub const TAB_LAST: usize = TAB_BASE + CROSSHAIR;
+pub const TAB_LAST: usize = TAB_BASE + GRAPHICS;
 pub const RGB_BASE: usize = 3413;
 pub const RESET: usize = 3416;
 pub const HUD_MAP: usize = 3417;
 pub const HUD_POSITION: usize = 3418;
+pub const HUD_PRESET: usize = 3419;
 pub const POSITIONS: [Key; 3] = [
     Key::OptionsHudPositionNormal,
     Key::OptionsHudPositionBright,
     Key::OptionsHudPositionDark,
+];
+
+pub const HUD_PRESETS: &[(Key, [u8; 3])] = &[
+    (Key::OptionsHudPresetClassic, [255, 160, 0]),
+    (Key::OptionsHudPresetGreen, [50, 250, 50]),
+    (Key::OptionsHudPresetCyan, [80, 220, 255]),
+    (Key::OptionsHudPresetWhite, [240, 240, 240]),
+    (Key::OptionsHudPresetRed, [250, 60, 60]),
+];
+
+pub fn hud_preset_label<'a>(color: [u8; 3], catalog: &'a i18n::Catalog) -> &'a str {
+    HUD_PRESETS
+        .iter()
+        .find(|&&(_, rgb)| rgb == color)
+        .map_or_else(
+            || catalog.t(Key::OptionsCrosshairCustomColor),
+            |&(key, _)| catalog.t(key),
+        )
+}
+
+pub const HUD_ROWS: &[OptionRow] = &[
+    row(
+        "hud_opacity",
+        Key::OptionsHudOpacity,
+        None,
+        Range(0.0, 100.0, 1.0),
+    ),
+    row(
+        "hud_scale",
+        Key::OptionsHudScale,
+        None,
+        Range(75.0, 150.0, 1.0),
+    ),
+];
+
+pub const GRAPHICS_ROWS: &[OptionRow] = &[
+    row(
+        "brightness",
+        Key::OptionsRowBrightness,
+        Some(Key::OptionsTipBrightness),
+        Range(0.0, 2.0, 0.05),
+    ),
+    row(
+        "gamma",
+        Key::OptionsRowGamma,
+        Some(Key::OptionsTipGamma),
+        Range(1.0, 3.0, 0.05),
+    ),
+    row(
+        "gl_texture_filter",
+        Key::OptionsRowGlTextureFilter,
+        Some(Key::OptionsTipGlTextureFilter),
+        Toggle,
+    ),
 ];
 
 pub const CROSSHAIR_ROWS: &[OptionRow] = &[
@@ -81,6 +137,7 @@ pub struct PreviewLayout {
     pub map: Rect,
     pub position: Rect,
     pub status: Rect,
+    pub preset: Option<Rect>,
 }
 
 pub fn draw(
@@ -91,31 +148,83 @@ pub fn draw(
     catalog: &i18n::Catalog,
 ) -> PreviewLayout {
     let sheet = rect(content.x, content.y + 10.0, content.w, content.h - 10.0);
-    let labels = [Key::OptionsGameHud, Key::OptionsGameCrosshair].map(|key| catalog.t(key));
-    let tab_width = (sheet.w - 1.0) / 2.0;
-    let body = ui.property_sheet_tabs(sheet, TAB_BASE, &labels, category, &[tab_width; 2]);
+    let labels = [
+        Key::OptionsGameHud,
+        Key::OptionsGameCrosshair,
+        Key::OptionsGameGraphics,
+    ]
+    .map(|key| catalog.t(key));
+    let tab_width = (sheet.w - 1.0) / 3.0;
+    let body = ui.property_sheet_tabs(sheet, TAB_BASE, &labels, category, &[tab_width; 3]);
     let width = (body.w - 48.0) / 2.0;
     let left = body.x + 16.0;
     let y = body.y + 12.0;
     let crosshair = category == CROSSHAIR;
-    let [preview_width, preview_height] =
-        crate::hud_preview::CROSSHAIR_SIZE.map(|value| value as f32);
+    let [preview_width, preview_height] = {
+        // One shared 3:2 map view for both tabs: as large as the tab allows while keeping room for the labels below it.
+        let width = ((body.w - 48.0) * 0.6)
+            .min((body.h - 170.0) * 1.5)
+            .max(210.0);
+        [width, width * 2.0 / 3.0]
+    };
     let controls_x = left + preview_width + 16.0;
     let controls_width = body.x + body.w - 16.0 - controls_x;
 
     match category {
         HUD => {
-            let width = 140.0;
+            for (index, spec) in HUD_ROWS.iter().enumerate() {
+                let Range(min, max, _) = spec.3 else {
+                    unreachable!()
+                };
+                let value = settings.number(spec.0);
+                let label = catalog.t(spec.1);
+                let top = y + index as f32 * 24.0;
+                let label_width = 110.0;
+                caption(ui, rect(controls_x, top, label_width, 20.0), label, GRAY);
+                ui.slider(
+                    CONTROLS + index,
+                    rect(
+                        controls_x + label_width,
+                        top,
+                        controls_width - label_width - 38.0,
+                        20.0,
+                    ),
+                    (value - min) / (max - min),
+                    label,
+                );
+                let display = format!("{value:.0}%");
+                caption(
+                    ui,
+                    rect(controls_x + controls_width - 34.0, top, 34.0, 20.0),
+                    &display,
+                    GRAY,
+                );
+            }
+            let tint_y = y + HUD_ROWS.len() as f32 * 24.0 + 12.0;
             caption(
                 ui,
-                rect(left, y + 116.0, width, 20.0),
+                rect(controls_x, tint_y, controls_width - 44.0, 20.0),
                 catalog.t(Key::OptionsHudTint),
                 GOLD,
             );
+            let swatch = rect(controls_x + controls_width - 38.0, tint_y + 2.0, 38.0, 16.0);
+            ui.inset(swatch);
+            let inner = rect(
+                swatch.x + 1.0,
+                swatch.y + 1.0,
+                swatch.w - 2.0,
+                swatch.h - 2.0,
+            );
+            ui.fill(inner, [20, 20, 20, 255]);
+            let [r, g, b] = settings.rgb("hud_color");
+            let a = (settings.number("hud_opacity") / 100.0 * 255.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            ui.fill(inner, [r, g, b, a]);
             draw_rgb(
                 ui,
-                [left, y + 140.0],
-                width,
+                [controls_x, tint_y + 52.0],
+                controls_width,
                 settings.rgb("hud_color"),
                 catalog,
             );
@@ -180,6 +289,52 @@ pub fn draw(
                 );
             }
         }
+        GRAPHICS => {
+            for (index, spec) in GRAPHICS_ROWS.iter().enumerate() {
+                let top = y + index as f32 * 24.0;
+                let label = catalog.t(spec.1);
+                match spec.3 {
+                    Range(min, max, _) => {
+                        let value = settings.number(spec.0);
+                        let label_width = 110.0;
+                        caption(ui, rect(controls_x, top, label_width, 20.0), label, GRAY);
+                        ui.slider(
+                            CONTROLS + index,
+                            rect(
+                                controls_x + label_width,
+                                top,
+                                controls_width - label_width - 52.0,
+                                20.0,
+                            ),
+                            (value - min) / (max - min),
+                            label,
+                        );
+                        caption(
+                            ui,
+                            rect(controls_x + controls_width - 46.0, top, 46.0, 20.0),
+                            &format!("{value:.2}"),
+                            GRAY,
+                        );
+                    }
+                    _ => {
+                        // gl_texture_filter is stored inverted: the "Low video quality" box is checked at "0".
+                        let checked = if spec.0 == "gl_texture_filter" {
+                            settings.get(spec.0) == "0"
+                        } else {
+                            settings.get(spec.0) == "1"
+                        };
+                        draw_check(
+                            ui,
+                            CONTROLS + index,
+                            rect(controls_x, top, controls_width, 20.0),
+                            label,
+                            checked,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
@@ -202,28 +357,18 @@ pub fn draw(
         false,
         "",
     );
-    if crosshair {
-        PreviewLayout {
-            image: rect(
-                left - 1.0,
-                y - 1.0,
-                preview_width + 2.0,
-                preview_height + 2.0,
-            ),
-            map: rect(left, y + 145.0, preview_width, 23.0),
-            position: rect(left, y + 189.0, preview_width, 23.0),
-            status: rect(left, y + 212.0, preview_width, 18.0),
-        }
-    } else {
-        let selector_width = 140.0;
-        let available_width = body.w - selector_width - 48.0;
-        let height = (body.h - 57.0).min(available_width * 2.0 / 3.0);
-        PreviewLayout {
-            image: rect(left + selector_width + 16.0, y, height * 1.5, height),
-            map: rect(left, y + 20.0, selector_width, 24.0),
-            position: rect(left, y + 70.0, selector_width, 24.0),
-            status: rect(left, y + 207.0, selector_width + 120.0, 20.0),
-        }
+    let tint_y = y + HUD_ROWS.len() as f32 * 24.0 + 12.0;
+    PreviewLayout {
+        image: rect(
+            left - 1.0,
+            y - 1.0,
+            preview_width + 2.0,
+            preview_height + 2.0,
+        ),
+        map: rect(left, y + preview_height + 24.0, preview_width, 23.0),
+        position: rect(left, y + preview_height + 68.0, preview_width, 23.0),
+        status: rect(left, y + preview_height + 92.0, preview_width, 18.0),
+        preset: (category == HUD).then(|| rect(controls_x, tint_y + 24.0, controls_width, 23.0)),
     }
 }
 

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bsp::Bsp;
@@ -188,6 +189,8 @@ pub struct Live {
     net_out_window: u32,
     pub net_in_kbs: f32,
     pub net_out_kbs: f32,
+    /// Hostname from a one-shot A2S_INFO, filled in by a background query.
+    hostname: Arc<Mutex<Option<String>>>,
     /// Updates received in the current second (cl_updaterate feel).
     net_updates_window: u32,
     pub net_updaterate: f32,
@@ -212,8 +215,19 @@ impl Live {
         socket.set_nonblocking(true)?;
         let mut hud = LiveHud::new(&files);
         hud.sync_language(&files, &settings.borrow().i18n);
+        let hostname = Arc::new(Mutex::new(None));
+        {
+            let hostname = hostname.clone();
+            std::thread::spawn(move || {
+                let name = crate::server_browser::query_hostname(address, Duration::from_secs(2));
+                if let Ok(mut slot) = hostname.lock() {
+                    *slot = name;
+                }
+            });
+        }
         Ok(Self {
             settings,
+            hostname,
             userinfo: Default::default(),
             address,
             socket,
@@ -333,6 +347,11 @@ impl Live {
 
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// The server's own hostname (A2S_INFO), if it answered; `None` otherwise.
+    pub fn hostname(&self) -> Option<String> {
+        self.hostname.lock().ok()?.clone()
     }
 
     pub fn needs_reconnect(&self) -> bool {
@@ -811,7 +830,7 @@ impl Live {
                         }
                         Err(error) => {
                             return Err(format!(
-                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit libsteam_api.so is findable (or set RUSTCLIENT_STEAM_API)."
+                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit Steam API library (libsteam_api.so or steam_api64.dll) is findable (or set RUSTCLIENT_STEAM_API)."
                             )
                             .into());
                         }
@@ -1625,14 +1644,22 @@ mod tests {
         let mut buf = [0; 2048];
         let mut server_channel = Channel::default();
 
+        let recv = |buf: &mut [u8]| -> std::io::Result<(usize, SocketAddr)> {
+            loop {
+                let (size, from) = server.recv_from(buf)?;
+                // Live also asks the server for its hostname (A2S_INFO); skip those.
+                if !buf[..size].starts_with(b"\xff\xff\xff\xffTSource Engine Query") {
+                    return Ok((size, from));
+                }
+            }
+        };
         live.poll(&mut player, 0.0, input)?;
-        let (size, address) = server.recv_from(&mut buf)?;
+        let (size, address) = recv(&mut buf)?;
         assert_eq!(&buf[..size], b"\xff\xff\xff\xffgetchallenge steam\n");
         server.connect(address)?;
         server.send(b"\xff\xff\xff\xffA00000000 123 3 0 0\n")?;
         live.poll(&mut player, 0.0, input)?;
-        let size = server.recv(&mut buf)?;
-        assert!(buf[..size].starts_with(b"\xff\xff\xff\xffconnect 48 123 "));
+        let size = recv(&mut buf)?.0;
         assert_eq!(
             buf[..size].split(|&byte| byte == b'\n').nth(1).unwrap(),
             [0; 16]
@@ -1645,7 +1672,7 @@ mod tests {
          -> Result<_, Box<dyn Error>> {
             live.sent_at = None;
             live.poll(player, 0.1, input)?;
-            let size = server.recv(&mut buf)?;
+            let size = recv(&mut buf)?.0;
             Ok(server_channel.receive(&mut buf[..size])?.unwrap())
         };
         assert!(

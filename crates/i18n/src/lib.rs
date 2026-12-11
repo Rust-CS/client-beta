@@ -8,6 +8,7 @@
 mod format;
 mod parse;
 mod plural;
+mod profile;
 
 use std::{
     collections::BTreeMap,
@@ -200,7 +201,7 @@ fn schema_is_plural(id: &str) -> Option<bool> {
 /// orphaned keys, kind mismatches, invalid templates, placeholder mismatches, and
 /// missing required plural categories are reported as issues.
 pub fn validate_locale_str(text: &str) -> Vec<ValidationIssue> {
-    let raw = match parse::parse_locale(text, schema_is_plural, None) {
+    let raw = match parse::parse_locale(text, schema_is_plural, None, None) {
         Ok(raw) => raw,
         Err(err) => return vec![ValidationIssue::ParseError(err.to_string())],
     };
@@ -326,7 +327,7 @@ impl I18n {
         self.locales.clear();
 
         for &(code, text) in BUILTIN_LOCALES {
-            match parse::parse_locale(text, schema_is_plural, None) {
+            match parse::parse_locale(text, schema_is_plural, None, Some(code)) {
                 Ok(raw) => {
                     assert_eq!(
                         raw.meta.code, code,
@@ -400,7 +401,7 @@ impl I18n {
             let code = normalize_locale_code(stem);
             let existing = self.locales.get(&code);
             let base = existing.map(|locale| &locale.raw.meta);
-            let overlay = match parse::parse_locale(&text, schema_is_plural, base) {
+            let overlay = match parse::parse_locale(&text, schema_is_plural, base, Some(code.as_str())) {
                 Ok(r) => r,
                 Err(err) => {
                     self.warnings
@@ -667,8 +668,9 @@ fn build_catalog(en_raw: &RawLocale, active_raw: &RawLocale) -> Catalog {
     }
 }
 
-/// Uses the first nonempty POSIX locale setting in precedence order:
-/// `LC_ALL`, `LC_MESSAGES`, `LANG`. Unsupported locales resolve to English.
+/// Detects the best matching locale code from standard POSIX / GNU gettext
+/// environment variables (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`, `LANG`),
+/// falling back to `"en"`.
 pub fn detect_system_locale(available: &[LocaleInfo]) -> String {
     system_locale_from_env(|name| std::env::var(name).ok(), available)
 }
@@ -677,11 +679,32 @@ fn system_locale_from_env(
     read: impl Fn(&str) -> Option<String>,
     available: &[LocaleInfo],
 ) -> String {
-    let selected = ["LC_ALL", "LC_MESSAGES", "LANG"]
+    let primary = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
-        .filter_map(read)
+        .filter_map(&read)
         .find(|value| !value.trim().is_empty());
-    resolve_system_locale_from(selected.as_deref(), available)
+
+    if let Some(ref value) = primary {
+        let stripped = value.trim().split(['.', '@']).next().unwrap_or("").trim();
+        if stripped.eq_ignore_ascii_case("c") || stripped.eq_ignore_ascii_case("posix") {
+            return "en".into();
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(language) = read("LANGUAGE") {
+        for part in language.split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                candidates.push(trimmed.to_owned());
+            }
+        }
+    }
+    if let Some(value) = primary {
+        candidates.push(value);
+    }
+
+    resolve_system_locale_from(candidates.iter().map(String::as_str), available)
 }
 
 /// Pure helper for matching POSIX locale tags (e.g. `"ru_RU.UTF-8"`, `"pt-BR"`,
@@ -723,10 +746,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn files_without_meta_take_code_and_profile_from_their_name() {
+        let text = "[meta]\nname = \"Test\"\n[common]\nok = \"OK\"\n";
+        let ru = parse::parse_locale(text, schema_is_plural, None, Some("ru")).unwrap();
+        assert_eq!(ru.meta.code, "ru");
+        assert_eq!(ru.meta.plural_rule, PluralRule::Slavic);
+        assert_eq!(ru.meta.valve_lang, "russian");
+
+        // `pt_BR.toml` as Crowdin names it.
+        let pt = parse::parse_locale(text, schema_is_plural, None, Some("pt_BR")).unwrap();
+        assert_eq!(pt.meta.code, "pt-br");
+        assert_eq!(pt.meta.plural_rule, PluralRule::French);
+
+        let pl = parse::parse_locale(text, schema_is_plural, None, Some("pl")).unwrap();
+        assert_eq!(pl.meta.plural_rule, PluralRule::Polish);
+
+        // Unknown languages fall back to English plurals and English tokens.
+        let xx = parse::parse_locale(text, schema_is_plural, None, Some("xx")).unwrap();
+        assert_eq!(xx.meta.plural_rule, PluralRule::English);
+        assert_eq!(xx.meta.valve_lang, "english");
+
+        // An explicit `[meta]` value still overrides the profile.
+        let explicit = parse::parse_locale(
+            "[meta]\nname = \"Test\"\nplural_rule = \"english\"\n[common]\nok = \"OK\"\n",
+            schema_is_plural,
+            None,
+            Some("ru"),
+        )
+        .unwrap();
+        assert_eq!(explicit.meta.plural_rule, PluralRule::English);
+    }
+
+    #[test]
     fn all_builtin_locales_are_valid() {
         assert!(!BUILTIN_LOCALES.is_empty());
         for &(code, text) in BUILTIN_LOCALES {
-            let raw = parse::parse_locale(text, schema_is_plural, None).unwrap();
+            let raw = parse::parse_locale(text, schema_is_plural, None, Some(code)).unwrap();
             assert_eq!(raw.meta.code, code);
             let issues = validate_raw_locale(&raw);
             assert!(
@@ -975,6 +1030,14 @@ ok = "Окей!"
             "en"
         );
         assert_eq!(resolve(&[("LC_ALL", ""), ("LANG", "ru")]), "ru");
+        assert_eq!(
+            resolve(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:ru:en")]),
+            "ru"
+        );
+        assert_eq!(
+            resolve(&[("LC_ALL", "C"), ("LANGUAGE", "ru:en")]),
+            "en"
+        );
     }
 
     #[test]

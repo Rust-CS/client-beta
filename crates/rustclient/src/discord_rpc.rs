@@ -29,6 +29,7 @@ const MIN_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Delay between reconnect attempts when Discord is not running.
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(10);
+const LOGO_TEXT: &str = concat!("RustClient v", env!("CARGO_PKG_VERSION"));
 
 /// Worker wake-up tick while waiting to flush a pending update or reconnect.
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -108,61 +109,28 @@ impl PresenceSnapshot {
         catalog: &i18n::Catalog,
     ) -> Self {
         let map = clean_map_name(info.map_name);
-        let (t_score, ct_score) = info.team_score;
 
         let team = info
             .local_team
             .filter(|_| opts.show_score)
             .and_then(|team| team_asset(team, catalog));
-        let details = match (team, map.is_empty()) {
-            (Some(("spectator", label)), true) => label.to_owned(),
-            (Some(("spectator", label)), false) => format!("{label} • {map}"),
-            (_, true) => catalog.t(i18n::Key::DiscordInGame).to_owned(),
-            (_, false) => i18n::tr!(catalog, i18n::Key::DiscordPlayingMap, map = map),
-        };
 
-        let mut state_parts = Vec::new();
-        if opts.show_score && (t_score > 0 || ct_score > 0) {
-            state_parts.push(format!("CT {ct_score} : {t_score} T"));
-        }
-        let kd = info
-            .local_kd
-            .filter(|_| opts.show_score)
-            .map(|(frags, deaths)| {
-                i18n::tr!(
-                    catalog,
-                    i18n::Key::DiscordKillsDeaths,
-                    frags = frags,
-                    deaths = deaths
-                )
-            });
         let (small_image, small_text) = match team {
-            Some((key, label)) => {
-                let tooltip = match kd {
-                    Some(kd) if key != "spectator" => format!("{label} • {kd}"),
-                    _ => label.to_owned(),
-                };
-                (Some(key.to_owned()), Some(tooltip))
-            }
-            None => {
-                state_parts.extend(kd);
-                (None, None)
-            }
+            Some((key, label)) => (Some(key.to_owned()), Some(label.to_owned())),
+            None => (None, None),
         };
 
-        if opts.show_server {
-            let server = if info.server_name.trim().is_empty() {
+        let server = if opts.show_server {
+            let raw = if info.server_name.trim().is_empty() {
                 info.address.trim()
             } else {
                 info.server_name.trim()
             };
-            let server = server.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !server.is_empty() {
-                state_parts.push(server);
-            }
-        }
-        let state = (!state_parts.is_empty())
-            .then(|| truncate_field(&state_parts.join(" • "), PROFILE_LINE_CHARS));
+            let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!clean.is_empty()).then_some(clean)
+        } else {
+            None
+        };
 
         let party = (opts.show_players && info.players > 0 && info.max_players > 0).then(|| {
             (
@@ -170,6 +138,36 @@ impl PresenceSnapshot {
                 info.max_players as i32,
             )
         });
+
+        let (details, state) = match server {
+            Some(server) => {
+                let details = match team {
+                    Some(("spectator", label)) => format!("{label} • {server}"),
+                    _ => server,
+                };
+                let state = if !map.is_empty() {
+                    Some(map.clone())
+                } else if party.is_some() {
+                    Some(catalog.t(i18n::Key::DiscordInGame).to_owned())
+                } else {
+                    None
+                };
+                (details, state)
+            }
+            None => {
+                let details = match (team, map.is_empty()) {
+                    (Some(("spectator", label)), true) => label.to_owned(),
+                    (Some(("spectator", label)), false) => format!("{label} • {map}"),
+                    (_, true) => catalog.t(i18n::Key::DiscordInGame).to_owned(),
+                    (_, false) => i18n::tr!(catalog, i18n::Key::DiscordPlayingMap, map = map),
+                };
+                let state = party
+                    .is_some()
+                    .then(|| catalog.t(i18n::Key::DiscordInGame).to_owned());
+                (details, state)
+            }
+        };
+        let state = state.map(|text| truncate_field(&text, PROFILE_LINE_CHARS));
 
         let join_address = if cfg!(target_os = "linux")
             && opts.show_server
@@ -183,8 +181,6 @@ impl PresenceSnapshot {
             None
         };
 
-        let large_text = (!map.is_empty()).then(|| truncate_field(&map, 128));
-
         Self {
             details: Some(truncate_field(&details, PROFILE_LINE_CHARS)),
             state,
@@ -192,7 +188,7 @@ impl PresenceSnapshot {
             join_address,
             start_timestamp,
             large_image: None,
-            large_text,
+            large_text: None,
             small_image,
             small_text,
         }
@@ -220,7 +216,6 @@ impl PresenceSnapshot {
             details: Some(catalog.t(i18n::Key::DiscordExploringMap).to_owned()),
             state: (!clean.is_empty()).then(|| truncate_field(&clean, PROFILE_LINE_CHARS)),
             start_timestamp,
-            large_text: (!clean.is_empty()).then(|| truncate_field(&clean, 128)),
             ..Self::default()
         }
     }
@@ -251,8 +246,8 @@ pub fn unix_timestamp_now() -> i64 {
 
 fn team_asset<'a>(team: &str, catalog: &'a i18n::Catalog) -> Option<(&'static str, &'a str)> {
     match team.trim().to_ascii_uppercase().as_str() {
-        "CT" => Some(("team_ct", "CT")),
-        "TERRORIST" | "T" => Some(("team_t", "T")),
+        "CT" => Some(("team_ct", catalog.t(i18n::Key::HudCounterTerrorists))),
+        "TERRORIST" | "T" => Some(("team_t", catalog.t(i18n::Key::HudTerrorists))),
         "SPECTATOR" | "SPEC" => Some(("spectator", catalog.t(i18n::Key::DiscordSpectating))),
         _ => None,
     }
@@ -662,7 +657,7 @@ fn send_snapshot(
     };
     let mut assets = activity::Assets::new()
         .large_image(snapshot.large_image.as_deref().unwrap_or(logo))
-        .large_text(snapshot.large_text.as_deref().unwrap_or("RustClient"));
+        .large_text(snapshot.large_text.as_deref().unwrap_or(LOGO_TEXT));
     if let Some(img) = snapshot.small_image.as_deref() {
         assets = assets.small_image(img);
         if let Some(text) = snapshot.small_text.as_deref() {
@@ -709,16 +704,13 @@ mod tests {
             PresenceOptions::default(),
             i18n::I18n::load("en", None).active(),
         );
-        assert_eq!(snap.details.as_deref(), Some("Playing de_dust2"));
-        assert_eq!(
-            snap.state.as_deref(),
-            Some("CT 7 : 5 T • Classic Public #1")
-        );
+        assert_eq!(snap.details.as_deref(), Some("Classic Public #1"));
+        assert_eq!(snap.state.as_deref(), Some("de_dust2"));
         assert_eq!(snap.party, Some((14, 32)));
         assert_eq!(snap.start_timestamp, Some(1_700_000_000));
-        assert_eq!(snap.large_text.as_deref(), Some("de_dust2"));
+        assert_eq!(snap.large_text, None);
         assert_eq!(snap.small_image.as_deref(), Some("team_ct"));
-        assert_eq!(snap.small_text.as_deref(), Some("CT • 14/6 K/D"));
+        assert_eq!(snap.small_text.as_deref(), Some("Counter-Terrorists"));
     }
 
     #[test]
@@ -770,7 +762,11 @@ mod tests {
 
         info.local_team = Some("SPECTATOR");
         let spectator = PresenceSnapshot::live(&info, None, PresenceOptions::default(), catalog);
-        assert_eq!(spectator.details.as_deref(), Some("Spectating • de_dust2"));
+        assert_eq!(
+            spectator.details.as_deref(),
+            Some("Spectating • 10.0.0.5:27015")
+        );
+        assert_eq!(spectator.state.as_deref(), Some("de_dust2"));
         assert_eq!(spectator.small_image.as_deref(), Some("spectator"));
 
         let demo = PresenceSnapshot::demo("/tmp/match.dem", None, catalog);
@@ -791,7 +787,6 @@ mod tests {
             Some(Some("[2001:4860:4860::8888]:27015".parse().unwrap()))
         );
         for url in [
-            "steam://connect/8.8.8.8:27015",
             "rustclient://run",
             "rustclient://connect/",
             "rustclient://connect/127.0.0.1:27015",
@@ -801,6 +796,15 @@ mod tests {
         ] {
             assert_eq!(parse_client_url(url), None, "{url}");
         }
+        // Steam's own links are trusted for any address, LAN included.
+        assert_eq!(
+            parse_client_url("steam://connect/8.8.8.8:27015"),
+            Some(Some("8.8.8.8:27015".parse().unwrap()))
+        );
+        assert_eq!(
+            parse_client_url("steam://connect/192.168.1.10:27015"),
+            Some(Some("192.168.1.10:27015".parse().unwrap()))
+        );
     }
 
     #[cfg(target_os = "linux")]

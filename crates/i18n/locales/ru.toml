@@ -1,9 +1,6 @@
 [meta]
-code = "ru"
 name = "Русский"
 english_name = "Russian"
-valve_lang = "russian"
-plural_rule = "slavic"
 
 [valve_overrides]
 
@@ -180,6 +177,7 @@ choice_mouse = "Мышь"
 choice_game = 'Игра'
 game_hud = 'HUD'
 game_crosshair = 'Прицел'
+game_graphics = 'Графика'
 hud_preview_map = "Карта"
 hud_preview_position = "Освещение"
 hud_position_normal = "Обычное"
@@ -189,6 +187,13 @@ hud_preview_loading = "Подготовка предпросмотра…"
 hud_preview_error = "Не удалось отрисовать предпросмотр."
 hud_preview_no_maps = "Нет установленных карт."
 hud_tint = 'Цвет HUD'
+hud_opacity = 'Непрозрачность'
+hud_scale = 'Масштаб'
+hud_preset_classic = 'Классический (янтарный)'
+hud_preset_green = 'Зелёный'
+hud_preset_cyan = 'Голубой'
+hud_preset_white = 'Белый'
+hud_preset_red = 'Красный'
 crosshair_length = 'Длина линий'
 crosshair_gap = 'Зазор'
 crosshair_thickness = 'Толщина'

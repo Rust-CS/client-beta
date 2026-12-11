@@ -262,6 +262,7 @@ pub struct LiveHud {
     radar: Vec<RadarBlip>,
     /// `hud_radar` cvar — Options → Multiplayer.
     pub radar_enabled: bool,
+    hud_scale: std::cell::Cell<f32>,
     /// `cl_radartype` 1 → solid/opaque radar sprite.
     pub radar_solid: bool,
     /// Plant/defuse progress: (deadline, total duration).
@@ -464,6 +465,7 @@ impl LiveHud {
             damage_pulse_until: None,
             radar: Vec::new(),
             radar_enabled: true,
+            hud_scale: std::cell::Cell::new(1.0),
             radar_solid: false,
             bar: None,
             bot_progress: None,
@@ -535,6 +537,10 @@ impl LiveHud {
         hud.buy_zone = true;
         hud.flashlight_battery = 80;
         hud
+    }
+
+    pub fn set_hud_scale(&self, scale: f32) {
+        self.hud_scale.set(scale.clamp(0.75, 1.5));
     }
 
     pub(crate) fn draw_preview(&mut self, size: [f32; 2], color: [f32; 4]) -> Vec<HudRect> {
@@ -2053,7 +2059,7 @@ impl LiveHud {
         //   bottom row: HP (left) · AP (ScreenWidth/5) · timer (center) · ammo (right)
         //   money row:  $ + digits at bottom-right, one font-height above ammo
         //   top-left:   radar; top-right: flashlight
-        let hud_scale = SPRITE_SCALE;
+        let hud_scale = SPRITE_SCALE * self.hud_scale.get();
         let font_h = self
             .sprites
             .as_ref()
@@ -2810,7 +2816,7 @@ impl LiveHud {
     }
 
     fn draw_nvg_battery(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>) {
-        let hud_scale = SPRITE_SCALE;
+        let hud_scale = SPRITE_SCALE * self.hud_scale.get();
         let bat = (self.flash_battery as f32 / 100.0).clamp(0.0, 1.0);
         let green = [0.25, 1.0, 0.35, 0.95];
         if let Some(sprites) = &self.sprites {
@@ -3005,7 +3011,7 @@ impl LiveHud {
         if self.radar.is_empty() && !self.status.playable {
             return;
         }
-        let hud_scale = SPRITE_SCALE;
+        let hud_scale = SPRITE_SCALE * self.hud_scale.get();
         // Stock CS draws radar at (0,0); opaque when cl_radartype≠0.
         let (cx, cy, radius) = if let Some(sprites) = &self.sprites {
             // cl_radartype 0 = transparent, 1 = solid/opaque.

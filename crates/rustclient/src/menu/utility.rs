@@ -1452,6 +1452,12 @@ impl Utility {
         {
             return Some(&ADVANCED_ROWS[index]);
         }
+        if self.page == PAGE_GAME && self.game_cat == game::HUD {
+            return game::HUD_ROWS.get(id.checked_sub(CONTROLS)?);
+        }
+        if self.page == PAGE_GAME && self.game_cat == game::GRAPHICS {
+            return game::GRAPHICS_ROWS.get(id.checked_sub(CONTROLS)?);
+        }
         if self.page == PAGE_GAME && self.game_cat == game::CROSSHAIR {
             return game::CROSSHAIR_ROWS.get(id.checked_sub(CONTROLS)?);
         }
@@ -1624,6 +1630,10 @@ impl Utility {
             }
             game::HUD_POSITION if index < game::POSITIONS.len() => {
                 self.hud_preview_position = index;
+            }
+            game::HUD_PRESET if index < game::HUD_PRESETS.len() => {
+                let [r, g, b] = game::HUD_PRESETS[index].1;
+                self.set("hud_color", &format!("{r} {g} {b}"));
             }
             AUDIO_OUTPUT => {
                 if let Some((_, device)) = self.output_devices.get(index).cloned() {
@@ -2103,7 +2113,7 @@ impl Utility {
                     self.option_combo = None;
                     self.scroll = 0;
                 }
-                game::HUD_MAP | game::HUD_POSITION => {
+                game::HUD_MAP | game::HUD_POSITION | game::HUD_PRESET => {
                     self.option_combo = (self.option_combo != Some(id)).then_some(id);
                     self.armed_option = None;
                     self.scroll = 0;
@@ -2112,6 +2122,16 @@ impl Utility {
                     let defaults = Settings::default();
                     if let Some(key) = game::color_key(self.game_cat) {
                         self.set(key, defaults.get(key));
+                    }
+                    if self.game_cat == game::HUD {
+                        for spec in game::HUD_ROWS {
+                            self.set(spec.0, defaults.get(spec.0));
+                        }
+                    }
+                    if self.game_cat == game::GRAPHICS {
+                        for spec in game::GRAPHICS_ROWS {
+                            self.set(spec.0, defaults.get(spec.0));
+                        }
                     }
                     if self.game_cat == game::CROSSHAIR {
                         for spec in game::CROSSHAIR_ROWS {
@@ -4901,10 +4921,10 @@ impl Utility {
                         };
                         const DISABLED: [u8; 4] = [117, 128, 111, 255];
                         let multi_display = self.displays.len() >= 2;
-                        let (rend_y, disp_y, reso_y, aspect_y, slider_y) = if multi_display {
-                            (14.0, 62.0, 110.0, 158.0, 214.0)
+                        let (rend_y, disp_y, reso_y, aspect_y) = if multi_display {
+                            (14.0, 62.0, 110.0, 158.0)
                         } else {
-                            (26.0, 0.0, 78.0, 132.0, 210.0)
+                            (26.0, 0.0, 78.0, 132.0)
                         };
                         options::caption(
                             widgets,
@@ -4990,7 +5010,7 @@ impl Utility {
                             self.option_combo == Some(CONTROLS + 2),
                         );
 
-                        // Right column: Display Mode combo + checkboxes (VIDEO rows 4..7).
+                        // Right column: Display Mode combo + checkboxes (VIDEO rows 4..6).
                         options::caption(
                             widgets,
                             at(244.0, 14.0, 180.0, 22.0),
@@ -5039,74 +5059,6 @@ impl Utility {
                                 label,
                                 checked,
                                 enabled,
-                            );
-                        }
-                        // Two-line label with the box centred between the lines.
-                        let low = settings.get(video_rows()[7].0) == "0";
-                        draw_check(
-                            widgets,
-                            CONTROLS + 7,
-                            at(244.0, 156.0, 254.0, 22.0),
-                            "",
-                            low,
-                            true,
-                        );
-                        let color = if low { GOLD } else { GRAY };
-                        options::caption(
-                            widgets,
-                            at(268.0, 147.0, 232.0, 17.0),
-                            catalog.t(i18n::Key::OptionsLowVideoQuality),
-                            color,
-                        );
-                        options::caption(
-                            widgets,
-                            at(268.0, 164.0, 232.0, 17.0),
-                            catalog.t(i18n::Key::OptionsHelpsWithSlowerVideoCards),
-                            color,
-                        );
-
-                        for (idx, x, ends) in [
-                            (
-                                8,
-                                32.0,
-                                (
-                                    catalog.t(i18n::Key::OptionsDark),
-                                    catalog.t(i18n::Key::OptionsLight),
-                                ),
-                            ),
-                            (
-                                9,
-                                248.0,
-                                (
-                                    catalog.t(i18n::Key::OptionsLow),
-                                    catalog.t(i18n::Key::OptionsHigh),
-                                ),
-                            ),
-                        ] {
-                            let spec = &video_rows()[idx];
-                            let Control::Range(min, max, _) = spec.3 else {
-                                continue;
-                            };
-                            options::caption(
-                                widgets,
-                                at(x, slider_y, 160.0, 22.0),
-                                catalog.t(spec.1),
-                                GRAY,
-                            );
-                            let track = at(x, slider_y + 23.0, 160.0, 18.0);
-                            let fraction = (settings.number(spec.0) - min) / (max - min);
-                            widgets.slider(CONTROLS + idx, track, fraction, catalog.t(spec.1));
-                            options::caption_small(
-                                widgets,
-                                at(x, slider_y + 43.0, 40.0, 14.0),
-                                ends.0,
-                                MUTED,
-                            );
-                            options::caption_small(
-                                widgets,
-                                at(x + 132.0, slider_y + 43.0, 40.0, 14.0),
-                                ends.1,
-                                MUTED,
                             );
                         }
 
@@ -5246,6 +5198,14 @@ impl Utility {
                                 map.is_some(),
                             );
                         }
+                        if let Some(preset_box) = layout.preset {
+                            widgets.combo_box(
+                                game::HUD_PRESET,
+                                preset_box,
+                                game::hud_preset_label(settings.rgb("hud_color"), catalog),
+                                self.option_combo == Some(game::HUD_PRESET),
+                            );
+                        }
                         let area = layout.image;
                         widgets.inset(area);
                         let status = if let Some(map) = map {
@@ -5253,19 +5213,42 @@ impl Utility {
                                 let preview = self.hud_preview.get_or_insert_with(|| {
                                     crate::hud_preview::Preview::new(self.files.clone())
                                 });
+                                let dragging_lighting = self.game_cat == game::GRAPHICS
+                                    && matches!(
+                                        self.mouse_drag,
+                                        Some(id) if id == CONTROLS || id == CONTROLS + 1
+                                    );
+                                let (gamma, brightness) = if dragging_lighting {
+                                    preview.lighting().unwrap_or((
+                                        settings.number("gamma"),
+                                        settings.number("brightness"),
+                                    ))
+                                } else {
+                                    (settings.number("gamma"), settings.number("brightness"))
+                                };
                                 preview.update(crate::hud_preview::Request {
                                     map: path,
                                     position: self.hud_preview_position,
-                                    overlay: if crosshair {
-                                        crate::hud_preview::Overlay::Crosshair {
-                                            style: settings.crosshair_style(size[0]),
-                                            dynamic: settings.get("cl_dynamiccrosshair") == "1",
-                                        }
-                                    } else {
-                                        crate::hud_preview::Overlay::Hud(settings.rgb("hud_color"))
+                                    overlay: crate::hud_preview::Overlay {
+                                        color: settings.rgb("hud_color"),
+                                        opacity: settings
+                                            .number("hud_opacity")
+                                            .round()
+                                            .clamp(0.0, 100.0)
+                                            as u8,
+                                        scale: settings
+                                            .number("hud_scale")
+                                            .round()
+                                            .clamp(75.0, 150.0)
+                                            as u8,
+                                        crosshair: settings.crosshair_style(size[0]),
+                                        dynamic: settings.get("cl_dynamiccrosshair") == "1",
+                                        gamma,
+                                        brightness,
+                                        texture_filter: settings.get("gl_texture_filter") != "0",
                                     },
                                 });
-                                match preview.frame(crosshair) {
+                                match preview.frame() {
                                     Some(image) => {
                                         let inner = rect(
                                             area.x + 1.0,
@@ -5323,6 +5306,21 @@ impl Utility {
                             Some(game::HUD_POSITION) => {
                                 Some((position_box, positions.to_vec(), self.hud_preview_position))
                             }
+                            Some(game::HUD_PRESET) => layout.preset.map(|preset_box| {
+                                let rgb = settings.rgb("hud_color");
+                                let current = game::HUD_PRESETS
+                                    .iter()
+                                    .position(|&(_, preset)| preset == rgb)
+                                    .unwrap_or(usize::MAX);
+                                (
+                                    preset_box,
+                                    game::HUD_PRESETS
+                                        .iter()
+                                        .map(|&(key, _)| catalog.t(key))
+                                        .collect(),
+                                    current,
+                                )
+                            }),
                             _ => None,
                         };
                         if let Some((bounds, items, selected)) = menu {
@@ -5610,6 +5608,19 @@ impl Utility {
                                     false,
                                     "",
                                 );
+                                if let Some(user_dir) = i18n.user_dir() {
+                                    let hint = tr!(
+                                        i18n,
+                                        Key::LanguageCustomHint,
+                                        path = user_dir.display()
+                                    );
+                                    options::caption_small(
+                                        widgets,
+                                        rect(detail_x, body_y + 130.0, detail_w, 16.0),
+                                        &hint,
+                                        MUTED,
+                                    );
+                                }
                                 if opened {
                                     let labels: Vec<_> = std::iter::once(automatic.as_str())
                                         .chain(
@@ -7813,6 +7824,14 @@ mod tests {
         click(&mut ui, game::HUD_POSITION);
         click(&mut ui, COMBO_ITEMS + 2);
         assert_eq!(ui.hud_preview_position, 2);
+        click(&mut ui, game::HUD_PRESET);
+        click(&mut ui, COMBO_ITEMS + 1);
+        assert_eq!(ui.options.as_ref().unwrap().1.get("hud_color"), "50 250 50");
+        click(&mut ui, game::HUD_PRESET);
+        click(&mut ui, COMBO_ITEMS);
+        assert_eq!(ui.options.as_ref().unwrap().1.get("hud_color"), "255 160 0");
+        assert!(ui.adjust(CONTROLS, 10.0));
+        assert!(ui.adjust(CONTROLS + 1, 10.0));
         assert!(ui.adjust(game::RGB_BASE + 2, 1.0));
         assert_eq!(client.borrow().get("hud_color"), "255 160 0");
 
@@ -7826,6 +7845,8 @@ mod tests {
         click(&mut ui, CONTROLS + 8);
         click(&mut ui, APPLY);
         assert_eq!(client.borrow().get("hud_color"), "255 160 1");
+        assert_eq!(client.borrow().number("hud_opacity"), 50.0);
+        assert_eq!(client.borrow().number("hud_scale"), 110.0);
         assert_eq!(client.borrow().get("crosshair_color"), "51 250 50");
         assert_eq!(client.borrow().number("crosshair_thickness"), 2.0);
         assert_eq!(client.borrow().number("crosshair_outline"), 1.0);
@@ -7833,8 +7854,41 @@ mod tests {
 
         click(&mut ui, game::RESET);
         assert_eq!(ui.options.as_ref().unwrap().1.get("crosshair_dot"), "0");
+        click(&mut ui, game::TAB_BASE + game::HUD);
+        click(&mut ui, game::RESET);
+        assert_eq!(ui.options.as_ref().unwrap().1.get("hud_color"), "255 160 0");
+        assert_eq!(ui.options.as_ref().unwrap().1.number("hud_opacity"), 40.0);
+        assert_eq!(ui.options.as_ref().unwrap().1.number("hud_scale"), 100.0);
         click(&mut ui, CANCEL);
         assert_eq!(client.borrow().get("crosshair_dot"), "1");
+    }
+
+    #[test]
+    fn graphics_tab_edits_brightness_gamma_and_texture_filter() {
+        let files = GameFiles::for_game_dir(Path::new(
+            "/nonexistent/rustclient-graphics-test/cstrike",
+        ));
+        let client = Client::default();
+        let mut ui = Utility::new(&files, client.clone());
+        ui.open(Kind::Options);
+        click(&mut ui, OPTION_TABS + 1);
+        click(&mut ui, game::TAB_BASE + game::GRAPHICS);
+        assert_eq!(ui.game_cat, game::GRAPHICS);
+
+        let brightness = ui.options.as_ref().unwrap().1.number("brightness");
+        let gamma = ui.options.as_ref().unwrap().1.number("gamma");
+        let filter = ui.options.as_ref().unwrap().1.get("gl_texture_filter").to_owned();
+        assert!(ui.adjust(CONTROLS, 1.0));
+        assert!(ui.adjust(CONTROLS + 1, 1.0));
+        click(&mut ui, CONTROLS + 2);
+        assert_ne!(ui.options.as_ref().unwrap().1.get("gl_texture_filter"), filter);
+        click(&mut ui, APPLY);
+
+        assert!(client.borrow().number("brightness") > brightness);
+        assert!(client.borrow().number("gamma") > gamma);
+        assert_ne!(client.borrow().get("gl_texture_filter"), filter);
+        // The HUD tab keeps its own settings untouched by Graphics edits.
+        assert_eq!(client.borrow().get("hud_color"), "255 160 0");
     }
 
     #[test]

@@ -265,24 +265,6 @@ const VIDEO: &[OptionRow] = &[
         Some(i18n::Key::OptionsTipClAllowdownload),
         Toggle,
     ),
-    row(
-        "gl_texture_filter",
-        i18n::Key::OptionsRowGlTextureFilter,
-        Some(i18n::Key::OptionsTipGlTextureFilter),
-        Toggle,
-    ),
-    row(
-        "brightness",
-        i18n::Key::OptionsRowBrightness,
-        Some(i18n::Key::OptionsTipBrightness),
-        Range(0.0, 2.0, 0.05),
-    ),
-    row(
-        "gamma",
-        i18n::Key::OptionsRowGamma,
-        Some(i18n::Key::OptionsTipGamma),
-        Range(1.0, 3.0, 0.05),
-    ),
 ];
 const VOICE: &[OptionRow] = &[
     row(

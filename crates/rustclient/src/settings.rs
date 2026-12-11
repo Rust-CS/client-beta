@@ -95,6 +95,8 @@ pub const CVARS: &[(&str, &str)] = &[
     ("crosshair_dot", "0"),
     ("crosshair_arms", "1"),
     ("hud_color", "255 160 0"),
+    ("hud_opacity", "40"),
+    ("hud_scale", "100"),
 ];
 
 /// Stock CS 1.6 keys (a fresh Steam config.cfg, plus kb_def.lst's backslash),
@@ -465,7 +467,12 @@ impl Settings {
 
     pub fn hud_color(&self) -> [f32; 4] {
         let [r, g, b] = self.rgb("hud_color").map(|value| f32::from(value) / 255.0);
-        [r, g, b, crate::hud::HUD_COLOR[3]]
+        let alpha = (self.number("hud_opacity") / 100.0).clamp(0.0, 1.0);
+        [r, g, b, alpha]
+    }
+
+    pub fn hud_scale(&self) -> f32 {
+        (self.number("hud_scale") / 100.0).clamp(0.75, 1.5)
     }
 
     pub fn crosshair_style(&self, width: f32) -> crate::hud::CrosshairStyle {
@@ -640,7 +647,8 @@ impl Settings {
                     "crosshair_length" => (1.0, 30.0),
                     "crosshair_gap" => (-15.0, 30.0),
                     "crosshair_thickness" => (1.0, 8.0),
-                    "crosshair_opacity" => (0.0, 100.0),
+                    "crosshair_opacity" | "hud_opacity" => (0.0, 100.0),
+                    "hud_scale" => (75.0, 150.0),
                     "crosshair_outline" => (0.0, 3.0),
                     "net_graph" => (0.0, 3.0),
                     "cl_corpsestay" => (0.0, 600.0),
@@ -690,6 +698,8 @@ impl Settings {
                         | "fov"
                         | "vsync"
                         | "hud_color"
+                        | "hud_opacity"
+                        | "hud_scale"
                         | "crosshair_color"
                         | "crosshair_length"
                         | "crosshair_gap"
@@ -1330,11 +1340,14 @@ enum Response {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|path| path.join("rustclient"))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    base.map(|path| path.join("rustclient"))
 }
 
 pub fn mouse_key(button: winit::event::MouseButton) -> String {

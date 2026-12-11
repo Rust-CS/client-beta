@@ -34,14 +34,9 @@ fn main() {
         .parse()
         .unwrap_or_else(|e| panic!("failed to parse {}: {e}", en_path.display()));
 
-    let meta = en_table
-        .get("meta")
-        .and_then(toml::Value::as_table)
-        .expect("locales/en.toml must contain a [meta] table");
-    assert_eq!(
-        meta.get("code").and_then(toml::Value::as_str),
-        Some("en"),
-        "locales/en.toml [meta].code must be \"en\""
+    assert!(
+        en_table.get("meta").and_then(toml::Value::as_table).is_some(),
+        "locales/en.toml must contain a [meta] table"
     );
 
     let mut specs = Vec::new();
@@ -205,10 +200,12 @@ fn discover_locales(dir: &Path) -> Vec<(String, PathBuf)> {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("toml") && path.is_file() {
+            // `pt_BR.toml` → `pt-br`, matching how the runtime normalizes codes.
             let code = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .expect("UTF-8 locale filename")
+                .replace('_', "-")
                 .to_ascii_lowercase();
             found.push((code, path));
         }

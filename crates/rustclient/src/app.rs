@@ -538,13 +538,11 @@ impl ViewMotion {
     }
 }
 
-/// What the map holds besides its static geometry.
-pub(crate) enum PreviewOverlay<'a> {
-    Hud(&'a mut crate::live_hud::LiveHud),
-    Crosshair {
-        style: crate::hud::CrosshairStyle,
-        dynamic: bool,
-    },
+/// What the options preview draws on top of the map: the HUD and crosshair together.
+pub(crate) struct PreviewOverlay<'a> {
+    pub hud: &'a mut crate::live_hud::LiveHud,
+    pub crosshair: crate::hud::CrosshairStyle,
+    pub dynamic: bool,
 }
 
 pub struct MapState {
@@ -1069,6 +1067,7 @@ impl MapState {
                 Vec::new()
             };
             if let Some(player) = &self.demo {
+                live.hud.set_hud_scale(settings.hud_scale());
                 live.hud
                     .draw(size, player.client(), &mut rects, settings.hud_color());
             }
@@ -1444,19 +1443,17 @@ impl MapState {
 
         let size = renderer.size();
         let mut hud = match &mut preview {
-            Some(PreviewOverlay::Hud(hud)) => {
+            Some(overlay) => {
                 let settings = self.settings.borrow();
-                let mut rects = crosshair(size, 6.0, settings.crosshair_style(size[0]));
-                rects.extend(hud.draw_preview(size, settings.hud_color()));
-                rects
-            }
-            Some(PreviewOverlay::Crosshair { style, dynamic }) => {
-                let gap = if *dynamic {
+                let gap = if overlay.dynamic {
                     self.weapons.as_ref().map_or(6.0, Weapons::crosshair_gap)
                 } else {
                     6.0
                 };
-                crosshair(size, gap, *style)
+                let mut rects = crosshair(size, gap, overlay.crosshair);
+                overlay.hud.set_hud_scale(settings.hud_scale());
+                rects.extend(overlay.hud.draw_preview(size, settings.hud_color()));
+                rects
             }
             None => self.hud(size),
         };
@@ -1470,8 +1467,8 @@ impl MapState {
         }
 
         let hud_atlas = match &preview {
-            Some(PreviewOverlay::Hud(hud)) => hud.sprite_atlas(),
-            _ => self.live.as_ref().and_then(|live| live.hud.sprite_atlas()),
+            Some(overlay) => overlay.hud.sprite_atlas(),
+            None => self.live.as_ref().and_then(|live| live.hud.sprite_atlas()),
         };
         let overview_atlas = self
             .live
@@ -1804,9 +1801,12 @@ impl App {
                 }
                 None => (0, None, None),
             };
+            let hostname = live.hostname();
             let snapshot = PresenceSnapshot::live(
                 &LivePresence {
-                    server_name: live.hud.server_name(),
+                    server_name: hostname
+                        .as_deref()
+                        .unwrap_or_else(|| live.hud.server_name()),
                     address: &address,
                     map_name: &live.map_name,
                     team_score: live.hud.team_score(),

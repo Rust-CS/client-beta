@@ -77,39 +77,80 @@ unsafe impl Send for Api {}
 
 static API: Mutex<Option<Api>> = Mutex::new(None);
 
+#[cfg(windows)]
+const STEAM_API_NAME: &str = "steam_api64.dll";
+#[cfg(not(windows))]
+const STEAM_API_NAME: &str = "libsteam_api.so";
+
+/// Steam install roots, most likely first.
+fn steam_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|dir| PathBuf::from(dir).join("Steam"))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Vec::new();
+        };
+        [".steam/steam", ".steam/debian-installation", ".local/share/Steam"]
+            .into_iter()
+            .map(|root| home.join(root))
+            .collect()
+    }
+}
+
+/// `steamapps/common/Half-Life/cstrike` in the first Steam install that has it.
+pub fn default_game_dir() -> Option<PathBuf> {
+    let relative = Path::new("steamapps/common/Half-Life/cstrike");
+    let roots = steam_roots();
+    roots
+        .iter()
+        .map(|root| root.join(relative))
+        .find(|dir| dir.is_dir())
+        .or_else(|| roots.first().map(|root| root.join(relative)))
+}
+
 fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(path) = std::env::var("RUSTCLIENT_STEAM_API") {
         paths.push(PathBuf::from(path));
     }
+    #[cfg(windows)]
+    let relative_libraries: &[&str] = &[
+        "Counter-Strike Source/bin/win64/steam_api64.dll",
+        "Half-Life 2/bin/win64/steam_api64.dll",
+    ];
+    #[cfg(not(windows))]
+    let relative_libraries: &[&str] = &[
+        "Counter-Strike Source/bin/linux64/libsteam_api.so",
+        "Half-Life 2/bin/linux64/libsteam_api.so",
+        "Steamworks SDK Redist/lib/linux64/libsteam_api.so",
+    ];
     if let Some(game_dir) = game_dir {
         // <common>/<game>/cstrike → <common>
         if let Some(common) = game_dir.parent().and_then(Path::parent) {
-            for relative in [
-                "Counter-Strike Source/bin/linux64/libsteam_api.so",
-                "Half-Life 2/bin/linux64/libsteam_api.so",
-                "Steamworks SDK Redist/lib/linux64/libsteam_api.so",
-            ] {
+            for relative in relative_libraries {
                 paths.push(common.join(relative));
             }
             // Also try the 32-bit HL copy last (fails to load on x86_64).
+            #[cfg(not(windows))]
             paths.push(common.join("Half-Life/libsteam_api.so"));
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        for root in [
-            ".steam/steam",
-            ".steam/debian-installation",
-            ".local/share/Steam",
-        ] {
-            let common = home.join(root).join("steamapps/common");
-            paths.push(common.join("Counter-Strike Source/bin/linux64/libsteam_api.so"));
-            paths.push(common.join("Half-Life 2/bin/linux64/libsteam_api.so"));
+    for root in steam_roots() {
+        let common = root.join("steamapps/common");
+        for relative in relative_libraries {
+            paths.push(common.join(relative));
         }
     }
     paths
 }
+
 
 fn load_interface(
     library: &Library,
@@ -215,7 +256,7 @@ fn ensure_api(game_dir: Option<&Path>) -> Result<(), String> {
         std::env::set_var("SteamGameId", APP_ID);
     }
 
-    let mut last_error = String::from("no libsteam_api.so found");
+    let mut last_error = format!("no {STEAM_API_NAME} found");
     for path in library_candidates(game_dir) {
         if !path.is_file() {
             continue;

@@ -283,8 +283,8 @@ fn main() -> ExitCode {
 fn menu_files(game_dir: Option<&str>) -> Result<GameFiles, Box<dyn Error>> {
     let game_dir = match game_dir {
         Some(path) => path.into(),
-        None => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
-            .join(".steam/steam/steamapps/common/Half-Life/cstrike"),
+        None => steam::default_game_dir()
+            .ok_or("Could not find a Steam install; pass --game-dir")?,
     };
     Ok(GameFiles::for_game_dir(&game_dir))
 }

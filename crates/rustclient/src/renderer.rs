@@ -292,6 +292,9 @@ pub(crate) async fn open_output(
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("rustclient"),
+            // Ask for what this adapter actually offers: old GL/DX11 GPUs (e.g. Intel HD 4000)
+            // report 0 compute workgroups, and the wgpu defaults would fail validation.
+            required_limits: adapter.limits(),
             ..Default::default()
         })
         .await?;
