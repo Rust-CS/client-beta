@@ -135,6 +135,13 @@ fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
         "Half-Life 2/bin/linux64/libsteam_api.so",
         "Steamworks SDK Redist/lib/linux64/libsteam_api.so",
     ];
+    // A copy placed next to the executable (or in the working directory) wins.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.join(STEAM_API_NAME));
+    }
+    paths.push(PathBuf::from(STEAM_API_NAME));
     if let Some(game_dir) = game_dir {
         // <common>/<game>/cstrike → <common>
         if let Some(common) = game_dir.parent().and_then(Path::parent) {
@@ -151,8 +158,30 @@ fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
         for relative in relative_libraries {
             paths.push(common.join(relative));
         }
+        // Any installed Steam game ships a copy: look through them as a last resort.
+        scan_for_library(&common, 3, &mut paths);
     }
     paths
+}
+
+/// Collects `STEAM_API_NAME` files below `dir` (at most `depth` levels, bounded work).
+fn scan_for_library(dir: &Path, depth: u32, found: &mut Vec<PathBuf>) {
+    if depth == 0 || found.len() > 64 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().take(400) {
+        let path = entry.path();
+        if path.is_dir() {
+            let candidate = path.join(STEAM_API_NAME);
+            if candidate.is_file() {
+                found.push(candidate);
+            }
+            scan_for_library(&path, depth - 1, found);
+        }
+    }
 }
 
 fn load_interface(

@@ -692,7 +692,12 @@ fn windows_font(name: &str, bold: bool) -> Option<PathBuf> {
         ("couriernew", false) => &["cour.ttf", "consola.ttf", "lucon.ttf"],
         ("consolas", true) => &["consolab.ttf", "consola.ttf", "courbd.ttf"],
         ("consolas", false) => &["consola.ttf", "lucon.ttf", "cour.ttf"],
-        (_, true) => &["tahomabd.ttf", "verdanab.ttf", "segoeuib.ttf", "arialbd.ttf"],
+        (_, true) => &[
+            "tahomabd.ttf",
+            "verdanab.ttf",
+            "segoeuib.ttf",
+            "arialbd.ttf",
+        ],
         (_, false) => &["tahoma.ttf", "verdana.ttf", "segoeui.ttf", "arial.ttf"],
     };
     for file in candidates {
@@ -702,7 +707,14 @@ fn windows_font(name: &str, bold: bool) -> Option<PathBuf> {
         }
     }
     let fallback: &[&str] = if bold {
-        &["tahomabd.ttf", "verdanab.ttf", "segoeuib.ttf", "arialbd.ttf", "tahoma.ttf", "arial.ttf"]
+        &[
+            "tahomabd.ttf",
+            "verdanab.ttf",
+            "segoeuib.ttf",
+            "arialbd.ttf",
+            "tahoma.ttf",
+            "arial.ttf",
+        ]
     } else {
         &["tahoma.ttf", "verdana.ttf", "segoeui.ttf", "arial.ttf"]
     };
@@ -972,14 +984,16 @@ impl Menu {
     }
 
     pub fn event(&mut self, event: &WindowEvent, session: Session) -> Option<Action> {
-        // TEMP-DEBUG (mouse click investigation): remove after the Windows bug is fixed.
-        if matches!(
-            event,
-            WindowEvent::MouseInput { .. }
-                | WindowEvent::Focused(_)
-                | WindowEvent::CursorLeft { .. }
-                | WindowEvent::CursorEntered { .. }
-        ) {
+        // Mouse click investigation: enable with RUSTCLIENT_DEBUG_MOUSE=1.
+        if crate::menu_shell::debug_mouse()
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. }
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::CursorEntered { .. }
+            )
+        {
             eprintln!(
                 "[debug-mouse] menu.event {event:?} hover={:?} pressed={:?} focus={:?} targets={} utility_open={} game_ui={}",
                 self.input.hover,

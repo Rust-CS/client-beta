@@ -883,6 +883,12 @@ impl<'a> Shell<'a> {
     }
 }
 
+/// Verbose mouse/focus logging for the Windows click bug, off unless `RUSTCLIENT_DEBUG_MOUSE` is set.
+pub(crate) fn debug_mouse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTCLIENT_DEBUG_MOUSE").is_some_and(|v| v != "0"))
+}
+
 impl ApplicationHandler for Shell<'_> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -998,14 +1004,16 @@ impl ApplicationHandler for Shell<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        // TEMP-DEBUG (mouse click investigation): remove after the Windows bug is fixed.
-        if matches!(
-            event,
-            WindowEvent::MouseInput { .. }
-                | WindowEvent::Focused(_)
-                | WindowEvent::CursorLeft { .. }
-                | WindowEvent::CursorEntered { .. }
-        ) {
+        // Mouse click investigation: enable with RUSTCLIENT_DEBUG_MOUSE=1.
+        if debug_mouse()
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. }
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::CursorEntered { .. }
+            )
+        {
             eprintln!(
                 "[debug-mouse] shell {event:?} menu_open={} utility_open={} game_ui={} pending={} app={}",
                 self.menu_open,
