@@ -348,6 +348,8 @@ pub struct LiveHud {
     feed: VecDeque<Notice>,
     center: Option<Notice>,
     channels: BTreeMap<u8, (TextMessage, Notice, Instant)>,
+    /// Next DHUD slot; director messages carry no channel, so they rotate over several.
+    dhud_next: u8,
     scores: BTreeMap<u8, Score>,
     pub chat: Option<String>,
     /// When true, Enter sends `say_team` instead of `say`.
@@ -584,6 +586,7 @@ impl LiveHud {
             feed: VecDeque::new(),
             center: None,
             channels: BTreeMap::new(),
+            dhud_next: 0,
             scores: BTreeMap::new(),
             chat: None,
             chat_team: false,
@@ -834,6 +837,14 @@ impl LiveHud {
         }
     }
 
+    /// Shows a DHUD message on one of `DHUD_CHANNELS` rotating slots, so several can coexist.
+    pub fn director_text(&mut self, mut message: TextMessage) {
+        const DHUD_CHANNELS: u8 = 8;
+        message.channel = protocol::client::DIRECTOR_TEXT_CHANNEL + self.dhud_next % DHUD_CHANNELS;
+        self.dhud_next = self.dhud_next.wrapping_add(1) % DHUD_CHANNELS;
+        self.timed_text(message);
+    }
+
     pub fn timed_text(&mut self, message: TextMessage) {
         // Effect 2 spends `fade_in` seconds per character writing the text out.
         let fade_in = if message.effect == 2 {
@@ -848,7 +859,8 @@ impl LiveHud {
             segments: Vec::new(),
             expires,
         };
-        self.channels.insert(message.channel, (message, notice, Instant::now()));
+        self.channels
+            .insert(message.channel, (message, notice, Instant::now()));
     }
 
     pub fn set_status(&mut self, status: PlayerStatus) {

@@ -256,7 +256,12 @@ fn chat_font() -> Option<&'static FontArc> {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
             let fonts = windir.join("Fonts");
-            for file in ["verdanab.ttf", "tahomabd.ttf", "segoeuib.ttf", "arialbd.ttf"] {
+            for file in [
+                "verdanab.ttf",
+                "tahomabd.ttf",
+                "segoeuib.ttf",
+                "arialbd.ttf",
+            ] {
                 if let Ok(bytes) = std::fs::read(fonts.join(file))
                     && let Ok(font) = FontArc::try_from_vec(bytes)
                 {
