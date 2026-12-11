@@ -8,7 +8,10 @@ use protocol::temp_entity::TextMessage;
 
 use crate::demo_player::info_value;
 use crate::game_files::GameFiles;
-use crate::hud::{HudRect, chat_font_height, chat_text, chat_text_width, number, text, text_width};
+use crate::hud::{
+    HudRect, chat_font_height, chat_text, chat_text_width, message_font_height, number, text,
+    text_width,
+};
 use crate::hud_sprites::HudSprites;
 use crate::kill_feed::{
     self, CustomIcon, DeathNotice, MAX_NOTICES, NOTICE_SECONDS, parse_death, rarity,
@@ -65,6 +68,130 @@ struct Notice {
     text: String,
     segments: Vec<ChatSegment>,
     expires: Instant,
+}
+
+/// Draws a GoldSrc `client_textmessage` the way the stock `CHudMessage` does, with the
+/// engine font and additive blending: effect 0 fades in, holds and fades out; effect 1
+/// is the same with an occasional whole-message flicker in the second color; effect 2
+/// writes the text out one character per `fade_in` seconds, each character cooling from
+/// the second color to the first over `effect_time`.
+fn draw_text_message(
+    rects: &mut Vec<HudRect>,
+    message: &TextMessage,
+    text: &str,
+    size: [f32; 2],
+    px: f32,
+    t: f32,
+    flicker: bool,
+) {
+    let base = message.color.map(|n| f32::from(n) / 255.0);
+    let high = message.highlight.map(|n| f32::from(n) / 255.0);
+    let lines: Vec<&str> = text.lines().collect();
+    let widths: Vec<f32> = lines.iter().map(|l| chat_text_width(l, px)).collect();
+    let total_width = widths.iter().copied().fold(0.0, f32::max);
+    let total_height = lines.len() as f32 * px;
+    let [mx, my] = message.position;
+
+    let y0 = if my == -1.0 {
+        (size[1] - total_height) * 0.5
+    } else if my < 0.0 {
+        (1.0 + my) * size[1] - total_height
+    } else {
+        my * size[1]
+    }
+    .min(size[1] - total_height)
+    .max(0.0);
+
+    let chars = text.chars().count() as f32;
+    let (fade_time, blend_all) = match message.effect {
+        2 => {
+            let fade_time = message.fade_in * chars + message.hold;
+            let blend = if t > fade_time && message.fade_out > 0.0 {
+                (t - fade_time) / message.fade_out
+            } else {
+                0.0
+            };
+            (fade_time, blend)
+        }
+        _ => {
+            let fade_time = message.fade_in + message.hold;
+            let blend = if t < message.fade_in {
+                (message.fade_in - t) / message.fade_in
+            } else if t > fade_time {
+                if message.fade_out > 0.0 {
+                    (t - fade_time) / message.fade_out
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
+            (fade_time, blend)
+        }
+    };
+    let scale = |color: [f32; 4], blend: f32| {
+        let k = 1.0 - blend.clamp(0.0, 1.0);
+        [color[0] * k, color[1] * k, color[2] * k, 1.0]
+    };
+
+    let mut char_time = 0.0f32;
+    for (row, line) in lines.iter().enumerate() {
+        let width = widths[row];
+        let x = if mx == -1.0 {
+            (size[0] - width) * 0.5
+        } else if mx < 0.0 {
+            (1.0 + mx) * size[0] - total_width
+        } else {
+            mx * size[0]
+        };
+        let mut pen = x.min(size[0] - width).max(0.0);
+        let y = (y0 + row as f32 * px).round();
+        for ch in line.chars() {
+            let mut buf = [0u8; 4];
+            let glyph = ch.encode_utf8(&mut buf);
+            let advance = chat_text_width(glyph, px);
+            let color = match message.effect {
+                2 => {
+                    char_time += message.fade_in;
+                    if char_time > t {
+                        None
+                    } else if t > fade_time {
+                        Some(scale(base, blend_all))
+                    } else {
+                        let delta = t - char_time;
+                        if delta > message.effect_time {
+                            Some(base)
+                        } else {
+                            // Second color cooling into the first.
+                            let k = if message.effect_time > 0.0 {
+                                (delta / message.effect_time).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            Some([
+                                high[0] * (1.0 - k) + base[0] * k,
+                                high[1] * (1.0 - k) + base[1] * k,
+                                high[2] * (1.0 - k) + base[2] * k,
+                                1.0,
+                            ])
+                        }
+                    }
+                }
+                _ => Some(scale(base, blend_all)),
+            };
+            let start = rects.len();
+            if let Some(color) = color {
+                chat_text(rects, glyph, [pen, y], px, color);
+            }
+            if message.effect == 1 && flicker {
+                chat_text(rects, glyph, [pen, y], px, [high[0], high[1], high[2], 1.0]);
+            }
+            for rect in &mut rects[start..] {
+                rect.additive = true;
+            }
+            pen += advance;
+        }
+    }
 }
 
 fn parse_chat_segments(raw: &str, team_color: [f32; 4]) -> (String, Vec<ChatSegment>) {
@@ -220,7 +347,7 @@ pub struct LiveHud {
     sentences: HashMap<String, String>,
     feed: VecDeque<Notice>,
     center: Option<Notice>,
-    channels: BTreeMap<u8, (TextMessage, Notice)>,
+    channels: BTreeMap<u8, (TextMessage, Notice, Instant)>,
     scores: BTreeMap<u8, Score>,
     pub chat: Option<String>,
     /// When true, Enter sends `say_team` instead of `say`.
@@ -249,7 +376,7 @@ pub struct LiveHud {
     round_deadline: Option<Instant>,
     show_timer: bool,
     menu: Option<ServerMenu>,
-    menu_chunks: String,
+    menu_chunks: Vec<u8>,
     pub status: PlayerStatus,
     buy_zone: bool,
     icons: BTreeMap<String, [u8; 3]>,
@@ -480,7 +607,7 @@ impl LiveHud {
             round_deadline: None,
             show_timer: true,
             menu: None,
-            menu_chunks: String::new(),
+            menu_chunks: Vec::new(),
             status: PlayerStatus::default(),
             buy_zone: false,
             icons: BTreeMap::new(),
@@ -708,14 +835,20 @@ impl LiveHud {
     }
 
     pub fn timed_text(&mut self, message: TextMessage) {
+        // Effect 2 spends `fade_in` seconds per character writing the text out.
+        let fade_in = if message.effect == 2 {
+            message.text.chars().count() as f32 * message.fade_in
+        } else {
+            message.fade_in
+        };
         let expires = Instant::now()
-            + Duration::from_secs_f32((message.fade_in + message.hold + message.fade_out).max(0.1));
+            + Duration::from_secs_f32((fade_in + message.hold + message.fade_out).max(0.1));
         let notice = Notice {
             text: message.text.clone(),
             segments: Vec::new(),
             expires,
         };
-        self.channels.insert(message.channel, (message, notice));
+        self.channels.insert(message.channel, (message, notice, Instant::now()));
     }
 
     pub fn set_status(&mut self, status: PlayerStatus) {
@@ -833,18 +966,8 @@ impl LiveHud {
         &self.server_name
     }
 
-    pub fn team_score(&self) -> (i16, i16) {
-        self.team_score
-    }
-
     pub fn player_count(&self) -> usize {
         self.scores.len()
-    }
-
-    pub fn player_kd(&self, player_id: u8) -> Option<(i16, i16)> {
-        self.scores
-            .get(&player_id)
-            .map(|score| (score.frags, score.deaths))
     }
 
     pub fn carries_bomb(&self, player_id: u8) -> bool {
@@ -1773,20 +1896,14 @@ impl LiveHud {
         let slots = u16::from_le_bytes([data[0], data[1]]);
         let hold = data[2] as i8;
         let more = data[3] != 0;
-        let chunk = String::from_utf8_lossy(&data[4..])
-            .trim_end_matches('\0')
-            .to_owned();
+        // Chunks may split a multi-byte UTF-8 character, so decode only after reassembly.
+        let bytes = &data[4..];
+        let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+        self.menu_chunks.extend_from_slice(bytes);
         if more {
-            self.menu_chunks.push_str(&chunk);
             return;
         }
-        let raw = if self.menu_chunks.is_empty() {
-            chunk
-        } else {
-            let mut body = std::mem::take(&mut self.menu_chunks);
-            body.push_str(&chunk);
-            body
-        };
+        let raw = String::from_utf8_lossy(&std::mem::take(&mut self.menu_chunks)).into_owned();
         if slots == 0 {
             self.clear_menu();
             return;
@@ -1896,7 +2013,6 @@ impl LiveHud {
         // Continuous YRES factor (GoldSrc: y * ScreenHeight/480); do not round the factor.
         let scale = (size[1] / 480.0).max(1.0);
         let margin = 25.0;
-        let line = 12.0 * TEXT_SCALE;
         let columns = ((size[0] - 2.0 * margin) / (6.0 * TEXT_SCALE)).max(1.0) as usize;
 
         if self.hide & HIDE_ALL == 0 {
@@ -2003,38 +2119,25 @@ impl LiveHud {
         if let Some(msg) = self.center.as_ref().filter(|msg| msg.expires > now) {
             for (row, value) in msg.text.lines().enumerate() {
                 let value: String = value.chars().take(columns).collect();
-                let x = (size[0] - text_width(&value, TEXT_SCALE)) * 0.5;
-                text(
+                let px = message_font_height(size[1]);
+                let x = (size[0] - chat_text_width(&value, px)) * 0.5;
+                chat_text(
                     rects,
                     &value,
-                    [x, size[1] * 0.34 + row as f32 * line],
-                    TEXT_SCALE,
+                    [x, size[1] * 0.34 + row as f32 * (px + 2.0)],
+                    px,
                     [hud_color[0], hud_color[1], hud_color[2], 1.0],
                 );
             }
         }
-        // Keep server/channel captions clear of the radar disc.
-        let radar_clear_y = if self.radar_enabled && self.status.playable {
-            136.0
-        } else {
-            0.0
-        };
-        for (message, notice) in self.channels.values().filter(|(_, msg)| msg.expires > now) {
-            let [x, y] = message.position;
-            let x = (x >= 0.0).then_some(x * size[0]);
-            let y = if y < 0.0 { 0.5 } else { y };
-            let mut py = y * size[1];
-            if x.is_some_and(|px| px < size[0] * 0.35) && py < radar_clear_y {
-                py = radar_clear_y;
-            }
-            let [r, g, b, _] = message.color.map(|n| f32::from(n) / 255.0);
-            // Larger than the other captions, and shadowed.
-            for (row, value) in notice.text.lines().enumerate() {
-                let x = x.unwrap_or((size[0] - text_width(value, 1.9)) * 0.5);
-                let y = py + row as f32 * 26.0;
-                text(rects, value, [x + 1.0, y + 1.0], 1.9, [0.0, 0.0, 0.0, 0.8]);
-                text(rects, value, [x, y], 1.9, [r, g, b, 1.0]);
-            }
+        for (message, notice, started) in self.channels.values().filter(|(_, n, _)| n.expires > now)
+        {
+            let t = now.saturating_duration_since(*started).as_secs_f32();
+            let px = message_font_height(size[1]);
+            // ~10% of frames flicker (effect 1), decided once per message per frame.
+            let tick = (t * 60.0) as u32;
+            let flicker = tick.wrapping_mul(2_654_435_761).rotate_left(11) % 100 < 10;
+            draw_text_message(rects, message, &notice.text, size, px, t, flicker);
         }
         if !self.status.playable {
             if self.status.spectator_mode != 0 {
@@ -3976,9 +4079,9 @@ impl LiveHud {
         // EngineFont (Verdana Bold + 1px dropshadow) on the left, vertically centered,
         // no background box, with \w/\r/\y/\d color codes and \R right-alignment.
         const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-        const RED: [f32; 4] = [210.0 / 255.0, 24.0 / 255.0, 0.0, 1.0];
-        const YELLOW: [f32; 4] = [1.0, 210.0 / 255.0, 64.0 / 255.0, 1.0];
-        const DIM: [f32; 4] = [100.0 / 255.0, 100.0 / 255.0, 100.0 / 255.0, 1.0];
+        const RED: [f32; 4] = [1.0, 76.0 / 255.0, 50.0 / 255.0, 1.0];
+        const YELLOW: [f32; 4] = [1.0, 235.0 / 255.0, 100.0 / 255.0, 1.0];
+        const DIM: [f32; 4] = [170.0 / 255.0, 170.0 / 255.0, 170.0 / 255.0, 1.0];
 
         let trimmed = menu.body.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
@@ -3989,7 +4092,7 @@ impl LiveHud {
             .map(|l| l.trim_end_matches('\r'))
             .collect();
 
-        let px = chat_font_height(size[1]);
+        let px = message_font_height(size[1]);
         let line_height = px + 2.0;
         let total_height = lines.len() as f32 * line_height;
         let left_x = 20.0;

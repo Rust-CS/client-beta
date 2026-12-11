@@ -77,7 +77,8 @@ impl HudRect {
 }
 
 /// Stock HUD amber (`255 160 0`) with classic `MIN_ALPHA` (~100/255) feel.
-pub const HUD_COLOR: [f32; 4] = [1.0, 160.0 / 255.0, 0.0, 100.0 / 255.0];
+#[cfg(test)]
+const HUD_COLOR: [f32; 4] = [1.0, 160.0 / 255.0, 0.0, 100.0 / 255.0];
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct CrosshairStyle {
@@ -299,17 +300,14 @@ fn chat_font() -> Option<&'static FontArc> {
 
 /// Pixel height of `EngineFont` in `TrackerScheme.res` for the given screen height.
 pub fn chat_font_height(screen_height: f32) -> f32 {
-    if screen_height < 600.0 {
-        12.0
-    } else if screen_height < 768.0 {
-        13.0
-    } else if screen_height < 1024.0 {
-        14.0
-    } else if screen_height < 1200.0 {
-        20.0
-    } else {
-        24.0
-    }
+    // Measured against stock CS 1.6 at 1080p (~23px chat line pitch); scales smoothly.
+    (screen_height / 48.0).round().max(12.0)
+}
+
+/// Font height for server menus and `HudText`/DHUD messages, which stock CS 1.6
+/// draws larger than chat (~26px at windowed FHD).
+pub fn message_font_height(screen_height: f32) -> f32 {
+    (screen_height / 39.0).round().max(13.0)
 }
 
 /// Draws NextClient / CS 1.6 `EngineFont` chat text with a 1px drop shadow.
@@ -345,7 +343,7 @@ pub fn chat_text(
             let origin_y = (baseline + bounds.min.y).round();
             outline.draw(|gx, gy, coverage| {
                 let c = coverage.clamp(0.0, 1.0);
-                let alpha = (c.powf(0.7) * (0.25 + 0.75 * c)).clamp(0.0, 1.0);
+                let alpha = c.powf(0.5).clamp(0.0, 1.0);
                 if alpha < 0.08 {
                     return;
                 }
