@@ -31,7 +31,7 @@ impl fmt::Display for ProtocolError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             ProtocolError::Overflow => write!(f, "read past the end of the message"),
-            ProtocolError::BadProtocol(version) => write!(f, "protocol {version}, not 48"),
+            ProtocolError::BadProtocol(version) => write!(f, "protocol {version}, not 48 or 248"),
             ProtocolError::Bad(what) => write!(f, "bad {what}"),
             ProtocolError::BadDelta(name) => write!(f, "bad delta field {name:?}"),
             ProtocolError::MissingTable(name) => write!(f, "no delta description {name}"),

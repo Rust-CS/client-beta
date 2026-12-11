@@ -1258,9 +1258,7 @@ impl Settings {
                 return Ok(Changed);
             }
             ("connect", [address]) => {
-                return Ok(Response::Effect(Effect::Connect(
-                    parse_address(address).map_err(|error| error.to_string())?,
-                )));
+                return Ok(Response::Effect(Effect::Connect(resolve_address(address)?)));
             }
             ("reconnect" | "retry", []) => return Ok(Response::Effect(Effect::Reconnect)),
             ("disconnect", []) => return Ok(Response::Effect(Effect::Disconnect)),
@@ -1409,6 +1407,29 @@ pub fn parse_address(text: &str) -> Result<SocketAddr, &'static str> {
                 .map(|ip| SocketAddr::new(ip, 27015))
         })
         .map_err(|_| "Enter a numeric IP address with an optional port.")
+}
+
+/// Like [`parse_address`], but also resolves a host name (`host` or `host:port`, default
+/// port 27015). Blocks on DNS, so it is for explicit `connect` requests only.
+pub fn resolve_address(text: &str) -> Result<SocketAddr, String> {
+    use std::net::ToSocketAddrs;
+    let text = text.trim();
+    if let Ok(address) = parse_address(text) {
+        return Ok(address);
+    }
+    let with_port = if text
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok())
+    {
+        text.to_owned()
+    } else {
+        format!("{text}:27015")
+    };
+    with_port
+        .to_socket_addrs()
+        .map_err(|error| format!("Cannot resolve {text}: {error}"))?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| format!("Cannot resolve {text} to an IPv4 address."))
 }
 
 fn words(line: &str) -> Result<Vec<String>, &'static str> {

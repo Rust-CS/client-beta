@@ -266,7 +266,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [--lang CODE] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|controls|keyboard|mouse|audio|video|voice|game|hud|crosshair|other|language|windows] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [--lang CODE] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|controls|keyboard|mouse|audio|video|voice|game|hud|crosshair|other|language|windows] | --connect HOST[:PORT]] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -311,7 +311,7 @@ fn run_live(
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
     let files = menu_files(game_dir)?;
-    let address = address.parse()?;
+    let address = settings::resolve_address(address)?;
     if !options.check {
         let mut shell = menu_shell::Shell::new(files, None, options, None);
         shell.connect_on_start(address);

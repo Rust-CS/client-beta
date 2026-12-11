@@ -11,6 +11,19 @@ use crate::state::{ENTITY_BEAM, EntityState, Fields};
 use crate::temp_entity::{self, TempEntity};
 
 pub const PROTOCOL_VERSION: i32 = 48;
+/// GoldRust extended-player-limit protocol (33..=100 slots).
+pub const EXTENDED_PROTOCOL_VERSION: i32 = 248;
+/// Largest player roster the extended protocol carries.
+pub const MAX_PLAYERS: usize = 100;
+
+fn supported_protocol(version: i32) -> bool {
+    version == PROTOCOL_VERSION || version == EXTENDED_PROTOCOL_VERSION
+}
+
+/// Bits of a zero-based player slot in `svc_pings`.
+fn ping_slot_bits(protocol: i32) -> u32 {
+    if protocol == EXTENDED_PROTOCOL_VERSION { 7 } else { CLIENT_BITS }
+}
 /// Packets the client keeps for deltas to refer back to.
 pub const UPDATE_BACKUP: usize = 64;
 const UPDATE_MASK: usize = UPDATE_BACKUP - 1;
@@ -104,11 +117,13 @@ mod svc {
     pub const EXEC: u8 = 59;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerInfo {
     pub server_count: i32,
     pub map_checksum: i32,
     pub max_clients: u8,
+    /// Negotiated protocol: 48, or 248 for servers with more than 32 slots.
+    pub protocol: i32,
     pub player_number: u8,
     pub game_dir: String,
     pub host_name: String,
@@ -411,7 +426,7 @@ impl Client {
             svc::EVENT => self.read_events(reader, events)?,
             svc::VERSION => {
                 let version = reader.i32()?;
-                if version != PROTOCOL_VERSION {
+                if !supported_protocol(version) {
                     return Err(ProtocolError::BadProtocol(version));
                 }
             }
@@ -469,8 +484,11 @@ impl Client {
                 });
             }
             svc::PINGS => {
+                let slot_bits = ping_slot_bits(
+                    self.server.as_ref().map_or(PROTOCOL_VERSION, |server| server.protocol),
+                );
                 while reader.bit()? {
-                    let slot = reader.bits(CLIENT_BITS)? as u8;
+                    let slot = reader.bits(slot_bits)? as u8;
                     let ping = reader.bits(12)? as u16;
                     self.pings.insert(slot, ping);
                     let _loss = reader.bits(7)?;
@@ -704,7 +722,7 @@ impl Client {
 
     fn read_server_info(&mut self, reader: &mut BitReader) -> Result<(), ProtocolError> {
         let protocol = reader.i32()?;
-        if protocol != PROTOCOL_VERSION {
+        if !supported_protocol(protocol) {
             return Err(ProtocolError::BadProtocol(protocol));
         }
         let server_count = reader.i32()?;
@@ -718,6 +736,7 @@ impl Client {
             server_count,
             map_checksum,
             max_clients,
+            protocol,
             player_number,
             game_dir: reader.string()?,
             host_name: reader.string()?,
@@ -1220,4 +1239,64 @@ fn parse_director_message(data: &[u8]) -> Option<crate::temp_entity::TextMessage
         effect_time: float(26),
         text: String::from_utf8_lossy(text_bytes).into_owned(),
     })
+}
+
+#[cfg(test)]
+mod protocol_248_tests {
+    use super::*;
+    use crate::bits::BitWriter;
+
+    fn pings(slot_bits: u32, slots: &[u32]) -> Vec<u8> {
+        let mut writer = BitWriter::default();
+        for &slot in slots {
+            writer.bits(1, 1);
+            writer.bits(slot, slot_bits);
+            writer.bits(40, 12);
+            writer.bits(0, 7);
+        }
+        writer.bits(0, 1);
+        let mut bytes = vec![svc::PINGS];
+        bytes.extend(writer.into_bytes());
+        bytes
+    }
+
+    fn client_with_protocol(protocol: i32) -> Client {
+        let mut client = Client::default();
+        client.server = Some(ServerInfo {
+            max_clients: 100,
+            protocol,
+            ..ServerInfo::default()
+        });
+        client
+    }
+
+    #[test]
+    fn extended_protocol_reads_seven_bit_ping_slots() {
+        let mut client = client_with_protocol(EXTENDED_PROTOCOL_VERSION);
+        client.read_message(&pings(7, &[0, 32, 99]), 1).unwrap();
+        assert_eq!(client.pings.get(&99), Some(&40));
+        assert_eq!(client.pings.get(&32), Some(&40));
+    }
+
+    #[test]
+    fn legacy_protocol_keeps_five_bit_ping_slots() {
+        let mut client = client_with_protocol(PROTOCOL_VERSION);
+        client.read_message(&pings(5, &[0, 31]), 1).unwrap();
+        assert_eq!(client.pings.get(&31), Some(&40));
+    }
+
+    #[test]
+    fn director_message_becomes_dhud_text() {
+        let mut data = vec![6u8, 0];
+        data.extend(0x0033_66FFu32.to_le_bytes());
+        for value in [0.25f32, -1.0, 0.5, 1.0, 5.0, 0.0] {
+            data.extend(value.to_le_bytes());
+        }
+        data.extend(b"hello\0");
+        let message = parse_director_message(&data).unwrap();
+        assert_eq!(message.color, [0xFF, 0x66, 0x33, 255]);
+        assert_eq!(message.position, [0.25, -1.0]);
+        assert_eq!(message.hold, 5.0);
+        assert_eq!(message.text, "hello");
+    }
 }

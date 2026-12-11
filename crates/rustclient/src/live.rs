@@ -139,6 +139,8 @@ pub struct Live {
     channel: Channel,
     stage: Stage,
     handshake: Vec<u8>,
+    /// Protocol sent in `connect`: 48, switched to 248 if the server demands it.
+    protocol: i32,
     /// Set once a Steam ticket was attached to the connect packet.
     steam_ticket: bool,
     vac_secure: bool,
@@ -250,6 +252,7 @@ impl Live {
             channel: Channel::default(),
             stage: Stage::Challenge,
             handshake: b"getchallenge steam\n".to_vec(),
+            protocol: protocol::client::PROTOCOL_VERSION,
             steam_ticket: false,
             vac_secure: false,
             received_at: Instant::now(),
@@ -663,7 +666,8 @@ impl Live {
             }
         }
         let now = Instant::now();
-        let mut packet = [0u8; 8192];
+        // Protocol 248 servers send datagrams up to 16 KiB including the netchan header.
+        let mut packet = [0u8; 17 * 1024];
         for _ in 0..128 {
             match self.socket.recv(&mut packet) {
                 Ok(length) => {
@@ -838,8 +842,8 @@ impl Live {
                     format!("\\_pw\\{pw}")
                 };
                 self.handshake = format!(
-                    "connect 48 {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{pw_field}{USERINFO}\"\n",
-                    challenge.number
+                    "connect {} {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{pw_field}{USERINFO}\"\n",
+                    self.protocol, challenge.number
                 )
                 .into_bytes();
                 let ticket = if challenge.server_steam_id == 0 && !challenge.secure {
@@ -859,7 +863,7 @@ impl Live {
                         }
                         Err(error) => {
                             return Err(format!(
-                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit Steam API library (libsteam_api.so or steam_api64.dll) is findable (or set RUSTCLIENT_STEAM_API)."
+                                "Steam auth failed: {error}. Start the Steam client and stay logged in. This server needs a Steam ticket and a 64-bit Steam API library: copy steam_api64.dll (Windows) or libsteam_api.so (Linux) from any installed Steam game next to the RustClient executable, or set RUSTCLIENT_STEAM_API to its path."
                             )
                             .into());
                         }
@@ -879,6 +883,17 @@ impl Live {
                 if self.steam_ticket {
                     crate::steam::terminate_connection(self.address);
                     self.steam_ticket = false;
+                }
+                // A server with more than 32 slots refuses protocol 48 and names 248: retry once.
+                if self.protocol == protocol::client::PROTOCOL_VERSION
+                    && text.contains(&protocol::client::EXTENDED_PROTOCOL_VERSION.to_string())
+                {
+                    println!("Server requires protocol 248, retrying");
+                    self.protocol = protocol::client::EXTENDED_PROTOCOL_VERSION;
+                    self.handshake = b"getchallenge steam\n".to_vec();
+                    self.stage = Stage::Challenge;
+                    self.sent_at = None;
+                    return Ok(());
                 }
                 return Err(format!(
                     "Connection rejected: {}",
@@ -1051,7 +1066,7 @@ impl Live {
                         self.hud.timed_text(text);
                     }
                 }
-                Event::DirectorMessage(message) => self.hud.timed_text(message),
+                Event::DirectorMessage(message) => self.hud.director_text(message),
                 Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
                 Event::SetView(entity) => self.view_entity = Some(entity),
                 Event::UserMessage { name, data } if name == "WeaponList" => {
