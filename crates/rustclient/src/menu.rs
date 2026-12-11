@@ -972,6 +972,24 @@ impl Menu {
     }
 
     pub fn event(&mut self, event: &WindowEvent, session: Session) -> Option<Action> {
+        // TEMP-DEBUG (mouse click investigation): remove after the Windows bug is fixed.
+        if matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::Focused(_)
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        ) {
+            eprintln!(
+                "[debug-mouse] menu.event {event:?} hover={:?} pressed={:?} focus={:?} targets={} utility_open={} game_ui={}",
+                self.input.hover,
+                self.input.pressed,
+                self.input.focus,
+                self.targets.len(),
+                self.utility_open(),
+                self.game_ui.is_some(),
+            );
+        }
         self.utility.track(event);
         if let Some(ui) = &mut self.game_ui {
             return match ui.event(event) {

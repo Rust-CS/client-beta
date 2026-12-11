@@ -998,6 +998,23 @@ impl ApplicationHandler for Shell<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // TEMP-DEBUG (mouse click investigation): remove after the Windows bug is fixed.
+        if matches!(
+            event,
+            WindowEvent::MouseInput { .. }
+                | WindowEvent::Focused(_)
+                | WindowEvent::CursorLeft { .. }
+                | WindowEvent::CursorEntered { .. }
+        ) {
+            eprintln!(
+                "[debug-mouse] shell {event:?} menu_open={} utility_open={} game_ui={} pending={} app={}",
+                self.menu_open,
+                self.menu.utility_open(),
+                self.menu.game_ui_open(),
+                self.pending.is_some(),
+                self.app.is_some(),
+            );
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             event_loop.exit();
             return;
