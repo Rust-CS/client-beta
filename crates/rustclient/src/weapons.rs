@@ -1006,7 +1006,11 @@ impl Weapons {
                 ducking: shooter.ducking,
                 float_params: [x * spread, y * spread],
                 int_params: [(kick.x * 100.0) as i32, (kick.y * 100.0) as i32],
-                bool_params: crate::weapon_events::ShotFlags { empty: last, silenced }.event_bools(script),
+                bool_params: crate::weapon_events::ShotFlags {
+                    empty: last,
+                    silenced,
+                }
+                .event_bools(script),
             },
         })
     }
@@ -1161,7 +1165,8 @@ impl Weapons {
             transition: None,
             number: None,
             view_model: true,
-            mirror_view: right_hand,
+            mirror_view: right_hand
+                != crate::demo_player::built_right_handed(self.kind().view_model),
             render: Default::default(),
         })
     }
@@ -1315,7 +1320,10 @@ mod tests {
     fn pistol_accuracy_recovers_using_the_previous_round_timestamp() {
         let mut guns = weapons();
         guns.deploy(slot("usp"), 0.0);
-        let fire = WeaponInput { fire: true, ..WeaponInput::default() };
+        let fire = WeaponInput {
+            fire: true,
+            ..WeaponInput::default()
+        };
         guns.update(1.0, 0.01, fire, &standing()).unwrap();
         let initial = guns.accuracy;
         guns.update(1.08, 0.01, WeaponInput::default(), &standing());
@@ -1330,11 +1338,17 @@ mod tests {
     fn automatic_fire_does_not_lose_its_fractional_cadence_every_frame() {
         let mut guns = weapons();
         guns.deploy(slot("m4a1"), 0.0);
-        let fire = WeaponInput { fire: true, ..WeaponInput::default() };
+        let fire = WeaponInput {
+            fire: true,
+            ..WeaponInput::default()
+        };
         let step = 1.0 / 60.0;
-        let shots = (0..60).filter(|frame| {
-            guns.update(1.0 + *frame as f32 * step, step, fire, &standing()).is_some()
-        }).count();
+        let shots = (0..60)
+            .filter(|frame| {
+                guns.update(1.0 + *frame as f32 * step, step, fire, &standing())
+                    .is_some()
+            })
+            .count();
         assert_eq!(shots, 12);
     }
 
@@ -1343,8 +1357,14 @@ mod tests {
         let mut guns = weapons();
         let m4a1 = slot("m4a1");
         guns.deploy(m4a1, 0.0);
-        let fire = WeaponInput { fire: true, ..WeaponInput::default() };
-        let secondary = WeaponInput { secondary: true, ..WeaponInput::default() };
+        let fire = WeaponInput {
+            fire: true,
+            ..WeaponInput::default()
+        };
+        let secondary = WeaponInput {
+            secondary: true,
+            ..WeaponInput::default()
+        };
 
         let Some(WeaponEvent::Fire { args, .. }) = guns.update(1.0, 0.01, fire, &standing()) else {
             panic!("unsilenced M4A1 should fire");

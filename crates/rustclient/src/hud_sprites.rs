@@ -17,6 +17,7 @@ struct Entry {
     uv: [f32; 4],
     /// Source pixel size (before HUD scale).
     size: [f32; 2],
+    additive: bool,
 }
 
 /// Loaded `hud.txt` glyphs packed into one RGBA atlas.
@@ -83,72 +84,68 @@ impl HudSprites {
             }
         }
 
-        // Weapon ammo icons (`sprites/weapon_*.txt` → atlas key `ammo_<stem>`).
-        if let Some(dir) = files.find("sprites") {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        // `sprites/weapon_*.txt` → atlas keys `ammo_<stem>`, `weapon_<stem>`.
+        for path in files.list("sprites") {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(weapon) = stem.strip_prefix("weapon_") else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for kind in ["ammo", "weapon"] {
+                let mut best: Option<(u16, String, [u32; 4])> = None;
+                for line in text.lines() {
+                    let mut parts = line.split_whitespace();
+                    let Some(name) = parts.next() else {
                         continue;
                     };
-                    let Some(weapon) = stem.strip_prefix("weapon_") else {
+                    if !name.eq_ignore_ascii_case(kind) {
+                        continue;
+                    }
+                    let Ok(res) = parts.next().unwrap_or("").parse::<u16>() else {
                         continue;
                     };
-                    let Ok(text) = std::fs::read_to_string(&path) else {
+                    let Some(sheet) = parts.next() else {
                         continue;
                     };
-                    let mut best: Option<(u16, String, [u32; 4])> = None;
-                    for line in text.lines() {
-                        let mut parts = line.split_whitespace();
-                        let Some(name) = parts.next() else {
-                            continue;
-                        };
-                        if !name.eq_ignore_ascii_case("ammo") {
-                            continue;
-                        }
-                        let Ok(res) = parts.next().unwrap_or("").parse::<u16>() else {
-                            continue;
-                        };
-                        let Some(sheet) = parts.next() else {
-                            continue;
-                        };
-                        let Ok(left) = parts.next().unwrap_or("0").parse::<u32>() else {
-                            continue;
-                        };
-                        let Ok(top) = parts.next().unwrap_or("0").parse::<u32>() else {
-                            continue;
-                        };
-                        let Ok(width) = parts.next().unwrap_or("0").parse::<u32>() else {
-                            continue;
-                        };
-                        let Ok(height) = parts.next().unwrap_or("0").parse::<u32>() else {
-                            continue;
-                        };
-                        if width == 0 || height == 0 {
-                            continue;
-                        }
-                        let sheet = sheet.to_ascii_lowercase();
-                        if !sheets.contains_key(&sheet) {
-                            let spr = format!("sprites/{sheet}.spr");
-                            if let Some(bytes) =
-                                files.find(&spr).and_then(|p| std::fs::read(p).ok())
-                                && let Ok(sprite) = sprite::parse(&bytes)
-                            {
-                                sheets.insert(sheet.clone(), sprite);
-                            }
-                        }
-                        if best.as_ref().is_none_or(|(r, ..)| res >= *r) {
-                            best = Some((res, sheet, [left, top, width, height]));
+                    let Ok(left) = parts.next().unwrap_or("0").parse::<u32>() else {
+                        continue;
+                    };
+                    let Ok(top) = parts.next().unwrap_or("0").parse::<u32>() else {
+                        continue;
+                    };
+                    let Ok(width) = parts.next().unwrap_or("0").parse::<u32>() else {
+                        continue;
+                    };
+                    let Ok(height) = parts.next().unwrap_or("0").parse::<u32>() else {
+                        continue;
+                    };
+                    if width == 0 || height == 0 {
+                        continue;
+                    }
+                    let sheet = sheet.to_ascii_lowercase();
+                    if !sheets.contains_key(&sheet) {
+                        let spr = format!("sprites/{sheet}.spr");
+                        if let Some(bytes) = files.find(&spr).and_then(|p| std::fs::read(p).ok())
+                            && let Ok(sprite) = sprite::parse(&bytes)
+                        {
+                            sheets.insert(sheet.clone(), sprite);
                         }
                     }
-                    if let Some((_, sheet, rect)) = best {
-                        pending.push((
-                            format!("ammo_{}", weapon.to_ascii_lowercase()),
-                            640,
-                            sheet,
-                            rect,
-                        ));
+                    if best.as_ref().is_none_or(|(r, ..)| res >= *r) {
+                        best = Some((res, sheet, [left, top, width, height]));
                     }
+                }
+                if let Some((_, sheet, rect)) = best {
+                    pending.push((
+                        format!("{kind}_{}", weapon.to_ascii_lowercase()),
+                        640,
+                        sheet,
+                        rect,
+                    ));
                 }
             }
         }
@@ -166,9 +163,6 @@ impl HudSprites {
             }
         }
 
-        // Pack crops into a simple row atlas.
-        let mut atlas_w = 0_u32;
-        let mut atlas_h = 0_u32;
         let mut placements = Vec::new();
         for (name, (sheet, [left, top, width, height])) in &chosen {
             let Some(sprite) = sheets.get(sheet) else {
@@ -177,36 +171,69 @@ impl HudSprites {
             let Some(rgba) = crop_sprite(sprite, *left, *top, *width, *height) else {
                 continue;
             };
-            placements.push((name.clone(), *width, *height, rgba));
-            atlas_w = atlas_w.max(*width);
-            atlas_h += *height;
+            let additive = matches!(
+                sprite.format,
+                TextureFormat::Normal | TextureFormat::Additive
+            ) && name != "radaropaque";
+            placements.push((name.clone(), *width, *height, rgba, additive));
         }
-        // Sniper scope arcs (not in hud.txt).
-        for (name, path) in [
-            ("scope_nw", "sprites/scope_arc_nw.tga"),
-            ("scope_ne", "sprites/scope_arc_ne.tga"),
-            ("scope_se", "sprites/scope_arc.tga"),
-            ("scope_sw", "sprites/scope_arc_sw.tga"),
+        placements.extend(rarity_icons(files));
+        // Sniper scope arcs and classic VGUI voice status icons (not in hud.txt).
+        for (name, paths) in [
+            ("scope_nw", ["sprites/scope_arc_nw.tga", ""].as_slice()),
+            ("scope_ne", ["sprites/scope_arc_ne.tga", ""].as_slice()),
+            ("scope_se", ["sprites/scope_arc.tga", ""].as_slice()),
+            ("scope_sw", ["sprites/scope_arc_sw.tga", ""].as_slice()),
+            (
+                "voice_speaker",
+                ["gfx/vgui/640_speaker4.tga", "gfx/vgui/speaker4.tga"].as_slice(),
+            ),
+            ("voice_local", ["gfx/vgui/icntlk_pl.tga", ""].as_slice()),
+            ("voice_server", ["gfx/vgui/icntlk_sv.tga", ""].as_slice()),
         ] {
-            if let Some(bytes) = files.find(path).and_then(|p| std::fs::read(p).ok())
-                && let Ok(image) = Tga::parse(&bytes)
-            {
-                placements.push((name.to_owned(), image.width, image.height, image.rgba));
-                atlas_w = atlas_w.max(image.width);
-                atlas_h += image.height;
+            for &path in paths {
+                if path.is_empty() {
+                    continue;
+                }
+                if let Some(bytes) = files.find(path).and_then(|p| std::fs::read(p).ok())
+                    && let Ok(image) = Tga::parse(&bytes)
+                {
+                    placements.push((
+                        name.to_owned(),
+                        image.width,
+                        image.height,
+                        image.rgba,
+                        false,
+                    ));
+                    break;
+                }
             }
         }
-        if placements.is_empty() || atlas_w == 0 || atlas_h == 0 {
+        if placements.is_empty() {
             return None;
         }
 
+        // Rows, tallest first; one column would outgrow the texture limit.
+        placements.sort_by(|a, b| (b.2, &a.0).cmp(&(a.2, &b.0)));
+        let atlas_w = placements.iter().map(|p| p.1).max()?.max(1024);
+        let (mut x, mut y, mut row_h) = (0_u32, 0_u32, 0_u32);
+        let mut corners = Vec::with_capacity(placements.len());
+        for (_, width, height, ..) in &placements {
+            if x + width > atlas_w {
+                (x, y, row_h) = (0, y + row_h, 0);
+            }
+            corners.push([x, y]);
+            x += width;
+            row_h = row_h.max(*height);
+        }
+        let atlas_h = y + row_h;
+
         let mut atlas = vec![0_u8; (atlas_w * atlas_h * 4) as usize];
         let mut entries = HashMap::new();
-        let mut y = 0_u32;
-        for (name, width, height, rgba) in placements {
+        for ((name, width, height, rgba, additive), [x, y]) in placements.into_iter().zip(corners) {
             for row in 0..height {
                 let src = (row * width * 4) as usize;
-                let dst = ((y + row) * atlas_w * 4) as usize;
+                let dst = (((y + row) * atlas_w + x) * 4) as usize;
                 let span = (width * 4) as usize;
                 atlas[dst..dst + span].copy_from_slice(&rgba[src..src + span]);
             }
@@ -214,15 +241,15 @@ impl HudSprites {
                 name,
                 Entry {
                     uv: [
-                        0.0,
+                        x as f32 / atlas_w as f32,
                         y as f32 / atlas_h as f32,
-                        width as f32 / atlas_w as f32,
+                        (x + width) as f32 / atlas_w as f32,
                         (y + height) as f32 / atlas_h as f32,
                     ],
                     size: [width as f32, height as f32],
+                    additive,
                 },
             );
-            y += height;
         }
 
         Some(Self {
@@ -255,6 +282,9 @@ impl HudSprites {
             color,
             uv: Some(entry.uv),
             overview: false,
+            avatar: false,
+            additive: entry.additive,
+            disc: None,
         })
     }
 
@@ -284,6 +314,9 @@ impl HudSprites {
             color,
             uv: Some([u0, v0, u_end, v1]),
             overview: false,
+            avatar: false,
+            additive: entry.additive,
+            disc: None,
         })
     }
 
@@ -315,6 +348,9 @@ impl HudSprites {
             color,
             uv: Some([u0, v_start, u1, v1]),
             overview: false,
+            avatar: false,
+            additive: entry.additive,
+            disc: None,
         })
     }
 
@@ -350,6 +386,9 @@ impl HudSprites {
                 color,
                 uv: Some(entry.uv),
                 overview: false,
+                avatar: false,
+                additive: entry.additive,
+                disc: None,
             });
             // Stock DrawHudNumber advances by glyph width only (no gap).
             x += w;
@@ -396,6 +435,9 @@ impl HudSprites {
                         color,
                         uv: Some(entry.uv),
                         overview: false,
+                        avatar: false,
+                        additive: entry.additive,
+                        disc: None,
                     });
                 }
             }
@@ -404,6 +446,41 @@ impl HudSprites {
         }
         (rects, x)
     }
+}
+
+/// The kill feed's extra icons, from the game's `kill_rarity.spr` or the one
+/// NextClient ships, shrunk to the size they are drawn at.
+fn rarity_icons(files: &GameFiles) -> Vec<(String, u32, u32, Vec<u8>, bool)> {
+    const SHIPPED: &[u8] = include_bytes!("../assets/kill_rarity.spr");
+    let bytes = files
+        .find("sprites/kill_rarity.spr")
+        .and_then(|path| std::fs::read(path).ok())
+        .unwrap_or_else(|| SHIPPED.to_vec());
+    let Ok(sprite) = sprite::parse(&bytes) else {
+        return Vec::new();
+    };
+    let side = crate::kill_feed::ICON;
+    let mut icons = Vec::new();
+    for (index, image) in sprite.images.iter().enumerate() {
+        let mut rgba = Vec::with_capacity((side * side * 4) as usize);
+        for y in 0..side {
+            for x in 0..side {
+                // The mean of the source pixels under this one.
+                let (mut sum, mut count) = (0u32, 0u32);
+                for sy in y * image.height / side..(y + 1) * image.height / side {
+                    for sx in x * image.width / side..(x + 1) * image.width / side {
+                        let pixel = image.pixels[(sy * image.width + sx) as usize];
+                        let rgb = sprite.palette[usize::from(pixel)];
+                        sum += u32::from(rgb[0].max(rgb[1]).max(rgb[2]));
+                        count += 1;
+                    }
+                }
+                rgba.extend([255, 255, 255, (sum / count.max(1)) as u8]);
+            }
+        }
+        icons.push((format!("rarity_{index}"), side, side, rgba, true));
+    }
+    icons
 }
 
 fn crop_sprite(sprite: &Sprite, left: u32, top: u32, width: u32, height: u32) -> Option<Vec<u8>> {
@@ -454,7 +531,8 @@ mod tests {
         assert!(hud.blit("number_0", [0.0, 0.0], 1.0, [1.0; 4]).is_some());
         assert!(hud.blit("cross", [0.0, 0.0], 1.0, [1.0; 4]).is_some());
         assert!(hud.blit("dollar", [0.0, 0.0], 1.0, [1.0; 4]).is_some());
-        assert!(hud.atlas_size[0] > 0 && hud.atlas_size[1] > 0);
+        assert!(hud.atlas_size.iter().all(|&side| side > 0 && side <= 8192));
+        assert!(hud.contains("ammo_usp") && hud.contains("weapon_knife"));
         let (digits, _) = hud.number_field(100, 0.0, 10.0, 1.0, [1.0; 4], 3, true);
         assert_eq!(digits.len(), 3);
         let (fifty, _) = hud.number_field(53, 0.0, 10.0, 1.0, [1.0; 4], 3, true);

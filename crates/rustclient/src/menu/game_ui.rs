@@ -51,6 +51,7 @@ pub struct GameUi {
     language: Localization,
     scheme: Scheme,
     page: String,
+    motd: Option<(String, String)>,
     controls: Vec<Panel>,
     costs: Vec<Option<u32>>,
     team: Team,
@@ -64,16 +65,25 @@ pub struct GameUi {
 }
 
 impl GameUi {
-    pub fn open_buy(files: &GameFiles, team: Team, fonts: &mut super::Fonts) -> Self {
-        Self::open(files, "UI/MainBuyMenu.res", team, fonts)
+    pub fn open_buy(
+        files: &GameFiles,
+        team: Team,
+        fonts: &mut super::Fonts,
+        language: &Localization,
+    ) -> Self {
+        Self::open(files, "UI/MainBuyMenu.res", team, fonts, language)
     }
 
-    pub fn open_team(files: &GameFiles, fonts: &mut super::Fonts) -> Self {
-        Self::open(files, "UI/Teammenu.res", Team::Terrorist, fonts)
+    pub fn open_team(files: &GameFiles, fonts: &mut super::Fonts, language: &Localization) -> Self {
+        Self::open(files, "UI/Teammenu.res", Team::Terrorist, fonts, language)
     }
 
-    pub fn open_spectator(files: &GameFiles, fonts: &mut super::Fonts) -> Self {
-        Self::open(files, "UI/Spectator.res", Team::Terrorist, fonts)
+    pub fn open_spectator(
+        files: &GameFiles,
+        fonts: &mut super::Fonts,
+        language: &Localization,
+    ) -> Self {
+        Self::open(files, "UI/Spectator.res", Team::Terrorist, fonts, language)
     }
 
     pub fn open_motd(
@@ -81,33 +91,51 @@ impl GameUi {
         title: &str,
         body: &str,
         fonts: &mut super::Fonts,
+        language: &Localization,
     ) -> Self {
-        let mut ui = Self::open(files, "UI/MOTD.res", Team::Terrorist, fonts);
-        if let Some(panel) = ui
+        let mut ui = Self::open(files, "UI/MOTD.res", Team::Terrorist, fonts, language);
+        ui.motd = Some((title.to_owned(), body.to_owned()));
+        ui.apply_motd();
+        ui
+    }
+
+    fn apply_motd(&mut self) {
+        let Some((title, body)) = &self.motd else {
+            return;
+        };
+
+        if let Some(panel) = self
             .controls
             .iter_mut()
             .find(|panel| panel.name.eq_ignore_ascii_case("serverName"))
         {
             panel.label = title.to_owned();
         }
-        if let Some(panel) = ui
+        if let Some(panel) = self
             .controls
             .iter_mut()
             .find(|panel| panel.name.eq_ignore_ascii_case("Message"))
         {
             panel.kind = PanelKind::Label;
             panel.label = if body.trim().is_empty() {
-                "Welcome. Press OK to continue.".into()
+                self.language.resolve("#RustClient_MotdFallback").into()
             } else {
-                body.chars().filter(|ch| *ch == '\n' || !ch.is_control()).take(1200).collect()
+                body.chars()
+                    .filter(|ch| *ch == '\n' || !ch.is_control())
+                    .take(1200)
+                    .collect()
             };
         }
-        ui
     }
 
-    fn open(files: &GameFiles, path: &str, team: Team, fonts: &mut super::Fonts) -> Self {
+    fn open(
+        files: &GameFiles,
+        path: &str,
+        team: Team,
+        fonts: &mut super::Fonts,
+        language: &Localization,
+    ) -> Self {
         let files = files.clone();
-        let language = crate::localization::load_game_tokens(&files);
         let mut scheme = Scheme::default();
         if let Some(value) = load_resource(&files, "ClientScheme.res") {
             scheme.import(&value);
@@ -121,9 +149,10 @@ impl GameUi {
             .or_else(|| fonts.interface(20, 700));
         let mut ui = Self {
             files,
-            language,
+            language: language.clone(),
             scheme,
             page: path.into(),
+            motd: None,
             controls: Vec::new(),
             costs: Vec::new(),
             team,
@@ -139,11 +168,21 @@ impl GameUi {
         ui
     }
 
+    pub fn set_language(&mut self, language: &Localization) {
+        self.language = language.clone();
+        let page = self.page.clone();
+        self.load_page(&page);
+        self.apply_motd();
+        self.input = Input::default();
+        self.targets.clear();
+    }
+
     pub fn set_team(&mut self, team: Team) {
         if self.team != team {
             self.team = team;
             let page = self.page.clone();
             self.load_page(&page);
+            self.apply_motd();
         }
     }
 
@@ -155,7 +194,9 @@ impl GameUi {
             .unwrap_or(&path);
         let resolved = team_path(path, self.team)
             .into_iter()
-            .find_map(|candidate| load_resource(&self.files, &candidate).map(|value| (candidate, value)));
+            .find_map(|candidate| {
+                load_resource(&self.files, &candidate).map(|value| (candidate, value))
+            });
         let Some((page, value)) = resolved else {
             self.page = path.into();
             self.controls.clear();
@@ -424,10 +465,7 @@ impl GameUi {
                     PhysicalKey::Code(KeyCode::Tab | KeyCode::ArrowDown | KeyCode::ArrowUp) => {
                         self.input.cycle(
                             &self.targets,
-                            matches!(
-                                event.physical_key,
-                                PhysicalKey::Code(KeyCode::ArrowUp)
-                            ),
+                            matches!(event.physical_key, PhysicalKey::Code(KeyCode::ArrowUp)),
                         );
                     }
                     _ => {}
@@ -554,9 +592,7 @@ fn load_resource(files: &GameFiles, name: &str) -> Option<Value> {
 }
 
 fn fit_area(screen: Rect) -> Rect {
-    let scale = (screen.w / VIRTUAL[0])
-        .min(screen.h / VIRTUAL[1])
-        .min(1.35);
+    let scale = (screen.w / VIRTUAL[0]).min(screen.h / VIRTUAL[1]).min(1.35);
     let w = VIRTUAL[0] * scale;
     let h = VIRTUAL[1] * scale;
     rect(
@@ -609,7 +645,15 @@ fn draw_text(
     {
         out.push(Draw {
             clip,
-            paint: Paint::Text(bounds, value.to_owned(), face, color, align, None, underline),
+            paint: Paint::Text(
+                bounds,
+                value.to_owned(),
+                face,
+                color,
+                align,
+                None,
+                underline,
+            ),
         });
     }
 }
@@ -642,7 +686,13 @@ mod tests {
             return;
         }
         let mut fonts = Fonts::default();
-        let mut ui = GameUi::open_motd(&files, "RustClient LAN", "Hello players", &mut fonts);
+        let mut ui = GameUi::open_motd(
+            &files,
+            "RustClient LAN",
+            "Hello players",
+            &mut fonts,
+            &Localization::default(),
+        );
         assert!(
             ui.controls
                 .iter()
@@ -662,7 +712,7 @@ mod tests {
             return;
         }
         let mut fonts = Fonts::default();
-        let mut ui = GameUi::open_buy(&files, Team::Ct, &mut fonts);
+        let mut ui = GameUi::open_buy(&files, Team::Ct, &mut fonts, &Localization::default());
         assert!(
             ui.controls
                 .iter()
@@ -671,7 +721,10 @@ mod tests {
         ui.run_command("Resource/UI/BuyPistols.res");
         assert!(
             ui.page.ends_with("BuyPistols_CT.res")
-                || ui.controls.iter().any(|panel| panel.command.as_deref() == Some("glock"))
+                || ui
+                    .controls
+                    .iter()
+                    .any(|panel| panel.command.as_deref() == Some("glock"))
         );
         let glock = ui
             .controls

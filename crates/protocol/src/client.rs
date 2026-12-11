@@ -293,6 +293,8 @@ pub struct Client {
     pub time: f32,
     /// Player info strings by slot.
     pub user_info: HashMap<u8, String>,
+    /// Last `svc_pings` latency in milliseconds by slot.
+    pub pings: HashMap<u8, u16>,
     pub decal_names: HashMap<u16, String>,
     tables: HashMap<String, DeltaTable>,
     user_messages: HashMap<u8, UserMessage>,
@@ -320,6 +322,7 @@ impl Default for Client {
             move_vars: MoveVars::default(),
             time: 0.0,
             user_info: HashMap::new(),
+            pings: HashMap::new(),
             decal_names: HashMap::new(),
             tables: HashMap::new(),
             user_messages: HashMap::new(),
@@ -465,8 +468,9 @@ impl Client {
             }
             svc::PINGS => {
                 while reader.bit()? {
-                    let _slot = reader.bits(CLIENT_BITS)?;
-                    let _ping = reader.bits(12)?;
+                    let slot = reader.bits(CLIENT_BITS)? as u8;
+                    let ping = reader.bits(12)? as u16;
+                    self.pings.insert(slot, ping);
                     let _loss = reader.bits(7)?;
                 }
                 reader.align();

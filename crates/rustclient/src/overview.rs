@@ -184,8 +184,8 @@ fn decode_bmp_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         for x in 0..width {
             let index = indices[y * stride + x] as usize;
             let [r, g, b] = palette[index];
-            // Index 0 is often the void / transparent green-screen in overviews.
-            let a = if index == 0 { 0 } else { 255 };
+            // Pure green marks what is not the map.
+            let a = if [r, g, b] == [0, 255, 0] { 0 } else { 255 };
             rgba.extend_from_slice(&[r, g, b, a]);
         }
     }

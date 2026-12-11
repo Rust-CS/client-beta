@@ -16,7 +16,8 @@ const TRACER_COLORS: [[u8; 3]; 6] = [
     [255, 0, 0],
     [0, 255, 0],
     [0, 0, 255],
-    [204, 204, 102],
+    // `tracerred/green/blue` at `traceralpha` 0.5.
+    [102, 102, 51],
     [255, 167, 17],
 ];
 /// `tracerlength`: a streak trails this share of a tenth of a second of
@@ -38,6 +39,9 @@ struct Particle {
     die: f32,
     /// Drawn as a streak along its motion instead of a speck.
     tracer: bool,
+    /// An impact spark: the share of its velocity the streak reaches
+    /// ahead, fading as it dies.
+    spark: Option<f32>,
 }
 
 pub struct Particles {
@@ -77,6 +81,7 @@ impl Particles {
                 color: palette[shade],
                 die: time + SPECK_LIFE,
                 tracer: false,
+                spark: None,
             });
         }
     }
@@ -96,6 +101,7 @@ impl Particles {
                 color: TRACER_COLORS[5],
                 die: time + life,
                 tracer: true,
+                spark: Some(0.5),
             });
         }
     }
@@ -116,11 +122,8 @@ impl Particles {
     ) {
         let base = direction * speed;
         for _ in 0..count {
-            let scatter = Vec3::new(
-                self.random.float(low, high),
-                self.random.float(low, high),
-                self.random.float(low, high),
-            );
+            // One number for all three axes.
+            let scatter = Vec3::splat(self.random.float(low, high));
             let life = self.random.float(0.1, 0.5);
             self.push(Particle {
                 origin: point,
@@ -128,6 +131,7 @@ impl Particles {
                 color: TRACER_COLORS[color.min(TRACER_COLORS.len() - 1)],
                 die: time + life,
                 tracer: true,
+                spark: Some(1.0),
             });
         }
     }
@@ -148,6 +152,7 @@ impl Particles {
                 color,
                 die,
                 tracer: false,
+                spark: None,
             });
         }
     }
@@ -168,6 +173,7 @@ impl Particles {
             color: TRACER_COLORS[4],
             die: time + (len / speed).max(0.05),
             tracer: true,
+            spark: None,
         });
     }
 
@@ -186,6 +192,7 @@ impl Particles {
             color: TRACER_COLORS[color.min(TRACER_COLORS.len() - 1)],
             die: time + life.max(0.05),
             tracer: true,
+            spark: None,
         });
     }
 
@@ -203,6 +210,7 @@ impl Particles {
                 color: palette[0],
                 die: time + SPECK_LIFE,
                 tracer: false,
+                spark: None,
             });
         }
         self.spark_streaks(point, 3, -100.0, 100.0, time);
@@ -237,6 +245,7 @@ impl Particles {
                         color: [170, 185, 210],
                         die,
                         tracer: true,
+                        spark: None,
                     });
                 }
             }
@@ -262,6 +271,7 @@ impl Particles {
                         color: [shade, shade, 255],
                         die,
                         tracer: false,
+                        spark: None,
                     });
                 }
             }
@@ -303,6 +313,7 @@ impl Particles {
                 color: palette[tint],
                 die,
                 tracer: false,
+                spark: None,
             });
         }
     }
@@ -326,6 +337,7 @@ impl Particles {
                     color,
                     die,
                     tracer: false,
+                    spark: None,
                 });
             }
         }
@@ -352,6 +364,7 @@ impl Particles {
                         color,
                         die,
                         tracer: false,
+                        spark: None,
                     });
                 }
             }
@@ -384,6 +397,7 @@ impl Particles {
                 color: palette[color],
                 die,
                 tracer: false,
+                spark: None,
             });
         }
     }
@@ -417,6 +431,7 @@ impl Particles {
                 color: palette[color],
                 die: time + 0.3,
                 tracer: false,
+                spark: None,
             });
         }
     }
@@ -438,6 +453,7 @@ impl Particles {
                 color: TRACER_COLORS[4],
                 die: time + life,
                 tracer: true,
+                spark: None,
             });
         }
     }
@@ -491,27 +507,43 @@ impl Particles {
             particle.origin += particle.velocity * elapsed;
             // `pt_grav`.
             particle.velocity.z -= gravity * elapsed;
+            if particle.spark.is_some() {
+                let drag = 1.0 - elapsed * 0.9;
+                particle.velocity.x *= drag;
+                particle.velocity.y *= drag;
+            }
         }
     }
 
     /// The triangles of every particle seen from `eye` with `right` and
     /// `up` the view's axes.
     pub fn vertices(&self, eye: Vec3, forward: Vec3, right: Vec3, up: Vec3) -> Vec<ParticleVertex> {
+        let now = self.stepped_at.unwrap_or(0.0);
         let mut vertices = Vec::with_capacity(self.particles.len() * 6);
         for particle in &self.particles {
             let color = particle.color.map(|channel| f32::from(channel) / 255.0);
-            let color = [color[0], color[1], color[2], 1.0];
-            let corners = if particle.tracer {
-                // A streak from where it was a moment ago to where it is.
-                let tail = particle.origin - particle.velocity * (TRACER_LENGTH * 0.1);
-                let along = particle.origin - tail;
-                let side = along.cross(particle.origin - eye).normalize_or_zero() * TRACER_WIDTH;
-                [
-                    tail - side,
-                    tail + side,
-                    particle.origin + side,
-                    particle.origin - side,
-                ]
+            let left = (particle.die - now).max(0.0);
+            let (corners, uvs, alpha, additive) = if particle.tracer {
+                let (tail, head, width, alpha) = match particle.spark {
+                    Some(reach) => {
+                        let ahead = particle.velocity * (reach * left.min(0.1));
+                        let alpha = (left * 2.0).min(1.0);
+                        (particle.origin, particle.origin + ahead, 0.5, alpha)
+                    }
+                    // A streak from where it was a moment ago to where it is.
+                    None => {
+                        let behind = particle.velocity * (TRACER_LENGTH * 0.1);
+                        (particle.origin - behind, particle.origin, TRACER_WIDTH, 1.0)
+                    }
+                };
+                let side = (head - tail).cross(head - eye).normalize_or_zero() * width;
+                (
+                    [tail - side, tail + side, head + side, head - side],
+                    // Soft across, solid along.
+                    [[-1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]],
+                    alpha,
+                    1.0,
+                )
             } else {
                 // The engine grows specks with distance so they stay
                 // visible.
@@ -523,17 +555,24 @@ impl Particles {
                 };
                 let half = 0.75 * scale;
                 let (r, u) = (right * half, up * half);
-                [
-                    particle.origin - r - u,
-                    particle.origin + r - u,
-                    particle.origin + r + u,
-                    particle.origin - r + u,
-                ]
+                (
+                    [
+                        particle.origin - r - u,
+                        particle.origin + r - u,
+                        particle.origin + r + u,
+                        particle.origin - r + u,
+                    ],
+                    [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                    (left * 16.0).min(1.0),
+                    0.0,
+                )
             };
             for corner in [0, 1, 2, 0, 2, 3] {
                 vertices.push(ParticleVertex {
                     position: corners[corner].to_array(),
-                    color,
+                    color: [color[0], color[1], color[2], alpha],
+                    uv: uvs[corner],
+                    additive,
                 });
             }
         }
@@ -546,6 +585,9 @@ impl Particles {
 pub struct ParticleVertex {
     position: [f32; 3],
     color: [f32; 4],
+    /// From the middle of the dot, one at its rim.
+    uv: [f32; 2],
+    additive: f32,
 }
 
 const SHADER: &str = "
@@ -555,19 +597,30 @@ struct Frame { view_projection: mat4x4<f32> }
 struct Out {
     @builtin(position) position: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) additive: f32,
 }
 
 @vertex
-fn vs_main(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>) -> Out {
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) additive: f32,
+) -> Out {
     var out: Out;
     out.position = frame.view_projection * vec4<f32>(position, 1.0);
     out.color = color;
+    out.uv = uv;
+    out.additive = additive;
     return out;
 }
 
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
-    return in.color;
+    // A round dot with a soft rim; premultiplied, so zero alpha adds.
+    let alpha = in.color.a * (1.0 - smoothstep(0.5, 1.0, length(in.uv)));
+    return vec4<f32>(in.color.rgb * alpha, alpha * (1.0 - in.additive));
 }
 ";
 
@@ -631,7 +684,7 @@ impl ParticleRenderer {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<ParticleVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4, 2 => Float32x2, 3 => Float32],
                 })],
             },
             primitive: wgpu::PrimitiveState::default(),
@@ -649,7 +702,7 @@ impl ParticleRenderer {
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),

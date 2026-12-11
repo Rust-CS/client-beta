@@ -1,4 +1,5 @@
 use crate::binds;
+use crate::server_commands::ServerCommand;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -26,6 +27,8 @@ pub const CVARS: &[(&str, &str)] = &[
     ("mp3volume", "0.5"),
     ("hisound", "1"),
     ("vid_renderer", "wgpu"),
+    ("vid_display", "auto"),
+    ("vid_display_mode", "windowed"),
     ("vid_resolution", "auto"),
     ("vid_aspect", "4:3"),
     ("vid_windowed", "1"),
@@ -38,10 +41,24 @@ pub const CVARS: &[(&str, &str)] = &[
     ("voice_scale", "0.75"),
     ("voice_volume", "0.75"),
     ("voice_boost", "0"),
+    ("voice_input", ""),
+    ("audio_output", ""),
     ("ui_color_scheme", "Classic"),
     ("ui_server_tab", "Internet"),
     ("ui_server_columns", ""),
     ("ui_disable_auto_browser", "1"),
+    ("ui_startup_dialog", "none"),
+    ("ui_default_config", "config.cfg"),
+    ("ui_config_autoexec", ""),
+    ("ui_language", "auto"),
+    ("ui_remember_windows", "1"),
+    ("ui_window_layout", ""),
+    ("discord_rpc", "0"),
+    ("discord_rpc_localize", "0"),
+    ("discord_rpc_show_server", "1"),
+    ("discord_rpc_show_score", "1"),
+    ("discord_rpc_show_players", "1"),
+    ("discord_rpc_show_elapsed", "1"),
     ("hud_radar", "1"),
     ("cl_radartype", "0"),
     ("net_graph", "0"),
@@ -62,6 +79,7 @@ pub const CVARS: &[(&str, &str)] = &[
     ("cl_observercrosshair", "1"),
     ("cl_hdmodels", "1"),
     ("cl_allowdownload", "0"),
+    ("cl_server_redirect", "1"),
     ("volume", "0.7"),
     ("fov", "90"),
     ("name", "RustPlayer"),
@@ -69,82 +87,99 @@ pub const CVARS: &[(&str, &str)] = &[
     ("vsync", "1"),
     ("crosshair_size", "small"),
     ("crosshair_color", "50 250 50"),
+    ("crosshair_length", "5"),
+    ("crosshair_gap", "6"),
+    ("crosshair_thickness", "1"),
+    ("crosshair_opacity", "90"),
+    ("crosshair_shadow", "0"),
+    ("crosshair_outline", "0"),
+    ("crosshair_t_shape", "0"),
+    ("crosshair_dot", "0"),
+    ("crosshair_arms", "1"),
+    ("hud_color", "255 160 0"),
+    ("hud_opacity", "40"),
+    ("hud_scale", "100"),
 ];
 
 /// Stock CS 1.6 keys (a fresh Steam config.cfg, plus kb_def.lst's backslash),
 /// under this client's command names.
-pub const BINDS: &[(&str, &str, &str)] = &[
-    ("ArrowUp", "+forward", "Move forward"),
-    ("KeyW", "+forward", "Move forward"),
-    ("ArrowDown", "+back", "Move backward"),
-    ("KeyS", "+back", "Move backward"),
-    ("ArrowLeft", "+left", "Turn left"),
-    ("ArrowRight", "+right", "Turn right"),
-    ("KeyA", "+moveleft", "Move left"),
-    ("KeyD", "+moveright", "Move right"),
-    ("KeyH", "+commandmenu", "Command menu"),
-    ("KeyK", "+voicerecord", "Voice transmit"),
-    ("KeyB", "buy", "Buy menu"),
-    ("Comma", "primammo", "Buy primary ammo"),
-    ("Period", "secammo", "Buy secondary ammo"),
-    ("KeyO", "buyequip", "Buy equipment"),
-    ("F1", "autobuy", "Auto-buy"),
-    ("F2", "rebuy", "Re-buy"),
-    ("KeyM", "chooseteam", "Choose team"),
-    ("KeyZ", "radio1", "Radio commands"),
-    ("KeyX", "radio2", "Group radio"),
-    ("KeyC", "radio3", "Radio responses"),
-    ("KeyG", "drop", "Drop weapon"),
-    ("KeyN", "nightvision", "Night vision"),
-    ("Space", "+jump", "Jump"),
-    ("Ctrl", "+duck", "Duck"),
-    ("Tab", "+showscores", "Scoreboard"),
-    ("KeyI", "showbriefing", "Mission briefing"),
-    ("KeyE", "+use", "Use"),
-    ("Quote", "+moveup", "Swim up"),
-    ("Slash", "+movedown", "Swim down"),
-    ("PageUp", "+lookup", "Look up"),
-    ("PageDown", "+lookdown", "Look down"),
-    ("End", "force_centerview", "Look straight ahead"),
-    ("Alt", "+strafe", "Strafe modifier"),
-    ("Insert", "+klook", "Keyboard look"),
-    ("Semicolon", "+mlook", "Mouse look"),
-    ("KeyR", "+reload", "Reload"),
-    ("Shift", "+walk", "Walk"),
-    ("Mouse1", "+attack", "Fire"),
-    ("Enter", "+attack", "Fire"),
-    ("Mouse2", "+attack2", "Secondary fire"),
-    ("Backslash", "+attack2", "Secondary fire"),
-    ("KeyF", "impulse 100", "Flashlight"),
-    ("KeyT", "impulse 201", "Spray logo"),
-    ("Digit1", "slot1", "Primary weapon"),
-    ("Digit2", "slot2", "Secondary weapon"),
-    ("Digit3", "slot3", "Knife"),
-    ("Digit4", "slot4", "Grenades"),
-    ("Digit5", "slot5", "Bomb"),
-    ("Digit6", "slot6", "Slot 6"),
-    ("Digit7", "slot7", "Slot 7"),
-    ("Digit8", "slot8", "Slot 8"),
-    ("Digit9", "slot9", "Slot 9"),
-    ("Digit0", "slot10", "Slot 10"),
-    ("WheelUp", "invprev", "Previous weapon"),
-    ("BracketLeft", "invprev", "Previous weapon"),
-    ("WheelDown", "invnext", "Next weapon"),
-    ("BracketRight", "invnext", "Next weapon"),
-    ("KeyQ", "lastinv", "Last weapon"),
-    ("F5", "snapshot", "Screenshot"),
-    ("F10", "quit prompt", "Quit"),
-    ("Equal", "sizeup", "Increase screen size"),
-    ("Minus", "sizedown", "Decrease screen size"),
-    ("Pause", "pause", "Pause"),
-    ("Escape", "togglemenu", "Toggle menu"),
-    ("Backquote", "toggleconsole", "Toggle console"),
-    ("KeyY", "messagemode", "Chat"),
-    ("KeyU", "messagemode2", "Team chat"),
+pub const BINDS: &[(&str, &str, i18n::Key)] = &[
+    ("ArrowUp", "+forward", i18n::Key::BindsMoveForward),
+    ("KeyW", "+forward", i18n::Key::BindsMoveForward),
+    ("ArrowDown", "+back", i18n::Key::BindsMoveBackward),
+    ("KeyS", "+back", i18n::Key::BindsMoveBackward),
+    ("ArrowLeft", "+left", i18n::Key::BindsTurnLeft),
+    ("ArrowRight", "+right", i18n::Key::BindsTurnRight),
+    ("KeyA", "+moveleft", i18n::Key::BindsMoveLeft),
+    ("KeyD", "+moveright", i18n::Key::BindsMoveRight),
+    ("KeyH", "+commandmenu", i18n::Key::BindsCommandMenu),
+    ("KeyK", "+voicerecord", i18n::Key::BindsVoiceTransmit),
+    ("KeyB", "buy", i18n::Key::BindsBuyMenu),
+    ("Comma", "primammo", i18n::Key::BindsBuyPrimaryAmmo),
+    ("Period", "secammo", i18n::Key::BindsBuySecondaryAmmo),
+    ("KeyO", "buyequip", i18n::Key::BindsBuyEquipment),
+    ("F1", "autobuy", i18n::Key::BindsAutoBuy),
+    ("F2", "rebuy", i18n::Key::BindsReBuy),
+    ("KeyM", "chooseteam", i18n::Key::BindsChooseTeam),
+    ("KeyZ", "radio1", i18n::Key::BindsRadioCommands),
+    ("KeyX", "radio2", i18n::Key::BindsGroupRadio),
+    ("KeyC", "radio3", i18n::Key::BindsRadioResponses),
+    ("KeyG", "drop", i18n::Key::BindsDropWeapon),
+    ("KeyN", "nightvision", i18n::Key::BindsNightVision),
+    ("Space", "+jump", i18n::Key::BindsJump),
+    ("Ctrl", "+duck", i18n::Key::BindsDuck),
+    ("Tab", "+showscores", i18n::Key::BindsScoreboard),
+    ("KeyI", "showbriefing", i18n::Key::BindsMissionBriefing),
+    ("KeyE", "+use", i18n::Key::BindsUse),
+    ("Quote", "+moveup", i18n::Key::BindsSwimUp),
+    ("Slash", "+movedown", i18n::Key::BindsSwimDown),
+    ("PageUp", "+lookup", i18n::Key::BindsLookUp),
+    ("PageDown", "+lookdown", i18n::Key::BindsLookDown),
+    ("End", "force_centerview", i18n::Key::BindsLookStraightAhead),
+    ("Alt", "+strafe", i18n::Key::BindsStrafeModifier),
+    ("Insert", "+klook", i18n::Key::BindsKeyboardLook),
+    ("Semicolon", "+mlook", i18n::Key::BindsMouseLook),
+    ("KeyR", "+reload", i18n::Key::BindsReload),
+    ("Shift", "+walk", i18n::Key::BindsWalk),
+    ("Mouse1", "+attack", i18n::Key::BindsFire),
+    ("Enter", "+attack", i18n::Key::BindsFire),
+    ("Mouse2", "+attack2", i18n::Key::BindsSecondaryFire),
+    ("Backslash", "+attack2", i18n::Key::BindsSecondaryFire),
+    ("KeyF", "impulse 100", i18n::Key::BindsFlashlight),
+    ("KeyT", "impulse 201", i18n::Key::BindsSprayLogo),
+    ("Digit1", "slot1", i18n::Key::BindsPrimaryWeapon),
+    ("Digit2", "slot2", i18n::Key::BindsSecondaryWeapon),
+    ("Digit3", "slot3", i18n::Key::BindsKnife),
+    ("Digit4", "slot4", i18n::Key::BindsGrenades),
+    ("Digit5", "slot5", i18n::Key::BindsBomb),
+    ("Digit6", "slot6", i18n::Key::BindsSlot6),
+    ("Digit7", "slot7", i18n::Key::BindsSlot7),
+    ("Digit8", "slot8", i18n::Key::BindsSlot8),
+    ("Digit9", "slot9", i18n::Key::BindsSlot9),
+    ("Digit0", "slot10", i18n::Key::BindsSlot10),
+    ("WheelUp", "invprev", i18n::Key::BindsPreviousWeapon),
+    ("BracketLeft", "invprev", i18n::Key::BindsPreviousWeapon),
+    ("WheelDown", "invnext", i18n::Key::BindsNextWeapon),
+    ("BracketRight", "invnext", i18n::Key::BindsNextWeapon),
+    ("KeyQ", "lastinv", i18n::Key::BindsLastWeapon),
+    ("F5", "snapshot", i18n::Key::BindsScreenshot),
+    ("F10", "quit prompt", i18n::Key::BindsQuit),
+    ("Equal", "sizeup", i18n::Key::BindsIncreaseScreenSize),
+    ("Minus", "sizedown", i18n::Key::BindsDecreaseScreenSize),
+    ("Pause", "pause", i18n::Key::BindsPause),
+    ("Escape", "togglemenu", i18n::Key::BindsToggleMenu),
+    ("Backquote", "toggleconsole", i18n::Key::BindsToggleConsole),
+    ("KeyY", "messagemode", i18n::Key::BindsChat),
+    ("KeyU", "messagemode2", i18n::Key::BindsTeamChat),
 ];
 
 const COMMANDS: &[&str] = &[
+    "i18n_reload",
     "help",
+    "cvarlist",
+    "cmdlist",
+    "find",
+    "setinfo",
     "echo",
     "clear",
     "bind",
@@ -154,6 +189,7 @@ const COMMANDS: &[&str] = &[
     "writeconfig",
     "connect",
     "reconnect",
+    "retry",
     "disconnect",
     "toggleconsole",
     "togglemenu",
@@ -172,7 +208,15 @@ pub enum Effect {
     ToggleMute(u8),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConfigTrigger {
+    Manual,
+    ServerConnect(Vec<SocketAddr>),
+    Keybind(String),
+}
+
 pub struct Settings {
+    pub i18n: i18n::I18n,
     path: Option<PathBuf>,
     values: BTreeMap<&'static str, String>,
     binds: Vec<(String, String)>,
@@ -181,12 +225,15 @@ pub struct Settings {
     pub masters: Vec<String>,
     pub log: VecDeque<String>,
     pub log_revision: u64,
+    /// Recent server-initiated joins, kept across connections.
+    server_joins: Vec<std::time::Instant>,
     pub no_vsync: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            i18n: i18n::I18n::load("auto", None),
             path: None,
             values: CVARS
                 .iter()
@@ -200,24 +247,43 @@ impl Default for Settings {
             masters: Vec::new(),
             log: VecDeque::new(),
             log_revision: 0,
+            server_joins: Vec::new(),
             no_vsync: false,
         }
     }
 }
 
 impl Settings {
-    pub fn load(no_vsync: bool) -> Client {
+    pub fn load(no_vsync: bool, language: Option<&str>) -> Client {
         let mut settings = Self {
             path: config_dir().map(|path| path.join("config.toml")),
             no_vsync,
             ..Self::default()
         };
-        settings.print("RustClient console");
-        settings.print("Type help to list commands and variables.");
         if let Some(path) = settings.path.clone() {
             settings.open(&path);
         }
+        settings.i18n = i18n::I18n::load_from_config_dir(
+            language.unwrap_or_else(|| settings.get("ui_language")),
+            config_dir().as_deref(),
+        );
+        for key in [i18n::Key::ConsoleWelcome, i18n::Key::ConsoleHelp] {
+            let line = settings.i18n.t(key).to_owned();
+            settings.print(&line);
+        }
+        settings.print_locale_warnings();
         Rc::new(RefCell::new(settings))
+    }
+
+    pub fn reload_locales(&mut self) {
+        self.i18n.reload();
+        self.print_locale_warnings();
+    }
+
+    fn print_locale_warnings(&mut self) {
+        for warning in self.i18n.warnings().to_vec() {
+            self.print(&warning);
+        }
     }
 
     /// Reads `config.toml`, importing the old `config.cfg` the first time.
@@ -395,30 +461,59 @@ impl Settings {
         !self.no_vsync && self.get("vsync") == "1"
     }
 
-    pub fn color(&self) -> [f32; 4] {
-        let alpha = if self.get("cl_crosshair_translucent") == "1" {
-            0.55
-        } else {
-            0.9
-        };
-        let mut result = [1.0, 1.0, 1.0, alpha];
-        for (target, input) in result
-            .iter_mut()
-            .zip(self.get("crosshair_color").split_whitespace())
-            .take(3)
-        {
-            *target = input.parse::<f32>().unwrap_or(255.0) / 255.0;
-        }
-        result
+    pub fn rgb(&self, key: &str) -> [u8; 3] {
+        let mut channels = self.get(key).split_whitespace();
+        std::array::from_fn(|_| {
+            channels
+                .next()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(255)
+        })
     }
 
-    pub fn crosshair_scale(&self) -> f32 {
+    pub fn hud_color(&self) -> [f32; 4] {
+        let [r, g, b] = self.rgb("hud_color").map(|value| f32::from(value) / 255.0);
+        let alpha = (self.number("hud_opacity") / 100.0).clamp(0.0, 1.0);
+        [r, g, b, alpha]
+    }
+
+    pub fn hud_scale(&self) -> f32 {
+        (self.number("hud_scale") / 100.0).clamp(0.75, 1.5)
+    }
+
+    pub fn crosshair_style(&self, width: f32) -> crate::hud::CrosshairStyle {
+        let [r, g, b] = self
+            .rgb("crosshair_color")
+            .map(|value| f32::from(value) / 255.0);
+        let opacity = self.number("crosshair_opacity") / 100.0;
+        let alpha = if self.get("cl_crosshair_translucent") == "1" {
+            opacity * (0.55 / 0.9)
+        } else {
+            opacity
+        };
+        crate::hud::CrosshairStyle {
+            scale: width / self.crosshair_base(width),
+            length: self.number("crosshair_length"),
+            gap: self.number("crosshair_gap"),
+            thickness: self.number("crosshair_thickness"),
+            color: [r, g, b, alpha],
+            shadow: self.get("crosshair_shadow") == "1",
+            outline: self.number("crosshair_outline"),
+            t_shape: self.get("crosshair_t_shape") == "1",
+            dot: self.get("crosshair_dot") == "1",
+            arms: self.get("crosshair_arms") == "1",
+        }
+    }
+
+    /// The screen width `crosshair_size` is drawn 1:1 at.
+    pub fn crosshair_base(&self, width: f32) -> f32 {
         match self.get("crosshair_size") {
-            "auto" | "0" | "0.0" => 1.0,
-            "small" | "1" | "1.0" => 1.0,
-            "medium" | "2" | "2.0" => 2.0,
-            "large" | "3" | "3.0" => 3.0,
-            other => other.parse::<f32>().unwrap_or(1.0).clamp(0.5, 3.0),
+            "small" | "1" | "1.0" => 1024.0,
+            "medium" | "2" | "2.0" => 800.0,
+            "large" | "3" | "3.0" => 640.0,
+            _ if width >= 1024.0 => 1024.0,
+            _ if width >= 800.0 => 800.0,
+            _ => 640.0,
         }
     }
 
@@ -440,7 +535,7 @@ impl Settings {
                     "Enter a name of 1–31 bytes without quotes, backslashes or semicolons.",
                 );
             }
-            "crosshair_color" => {
+            "crosshair_color" | "hud_color" => {
                 let channels: Result<Vec<u8>, _> =
                     value.split_whitespace().map(str::parse).collect();
                 let [r, g, b] = channels
@@ -448,6 +543,17 @@ impl Settings {
                     .and_then(|v| v.try_into().ok())
                     .ok_or("Enter three RGB values from 0 to 255.")?;
                 format!("{r} {g} {b}")
+            }
+            "ui_language" => {
+                let code = value.trim().replace('_', "-").to_ascii_lowercase();
+                if code.len() > 64
+                    || !code.split('-').all(|part| {
+                        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+                {
+                    return Err("Enter auto or a valid language code.");
+                }
+                code
             }
             "crosshair_size" => {
                 let v = value.trim().to_ascii_lowercase();
@@ -460,10 +566,24 @@ impl Settings {
                     _ => return Err("Enter auto, small, medium, or large."),
                 }
             }
-            "_pw" | "cl_logofile" | "cl_logocolor" | "vid_renderer" | "vid_resolution"
-            | "vid_aspect" | "ui_color_scheme" | "ui_server_tab" | "ui_server_columns" => {
+            "_pw" | "cl_logofile" | "cl_logocolor" | "vid_renderer" | "vid_display"
+            | "vid_display_mode" | "vid_resolution" | "vid_aspect" | "ui_color_scheme"
+            | "ui_server_tab" | "ui_server_columns" | "voice_input" | "ui_startup_dialog"
+            | "ui_default_config" => {
                 if value.len() > 128 || value.chars().any(char::is_control) {
                     return Err("Enter at most 128 bytes without control characters.");
+                }
+                value.into()
+            }
+            "audio_output" => {
+                if value.len() > 255 || value.chars().any(char::is_control) {
+                    return Err("Enter at most 255 bytes without control characters.");
+                }
+                value.into()
+            }
+            "ui_window_layout" | "ui_config_autoexec" => {
+                if value.len() > 1024 || value.chars().any(char::is_control) {
+                    return Err("Enter at most 1024 bytes without control characters.");
                 }
                 value.into()
             }
@@ -483,6 +603,12 @@ impl Settings {
             | "voice_enable"
             | "voice_boost"
             | "ui_disable_auto_browser"
+            | "ui_remember_windows"
+            | "discord_rpc"
+            | "discord_rpc_localize"
+            | "discord_rpc_show_server"
+            | "discord_rpc_show_score"
+            | "discord_rpc_show_players"
             | "hud_radar"
             | "cl_radartype"
             | "cl_dynamiccrosshair"
@@ -490,6 +616,10 @@ impl Settings {
             | "cl_autowepswitch"
             | "cl_righthand"
             | "cl_crosshair_translucent"
+            | "crosshair_shadow"
+            | "crosshair_t_shape"
+            | "crosshair_dot"
+            | "crosshair_arms"
             | "cl_centername"
             | "cl_autohelp"
             | "cl_endgamescreenshot"
@@ -497,10 +627,13 @@ impl Settings {
             | "cl_hdmodels"
             | "cl_allowdownload"
             | "cl_buymenu"
-            | "cl_smoke_quality" => match value {
+            | "cl_smoke_quality"
+            | "discord_rpc_show_elapsed" => match value {
                 "1" | "true" | "on" => "1".into(),
                 "0" | "false" | "off" => "0".into(),
-                "2" if name == "cl_smoke_quality" => "2".into(),
+                "2" if matches!(name, "cl_smoke_quality" | "discord_rpc_show_elapsed") => {
+                    "2".into()
+                }
                 _ => return Err("Enter 0 or 1."),
             },
             "rate" => value
@@ -517,6 +650,12 @@ impl Settings {
                     "brightness" => (0.0, 2.0),
                     "gamma" => (1.0, 3.0),
                     "fov" => (60.0, 120.0),
+                    "crosshair_length" => (1.0, 30.0),
+                    "crosshair_gap" => (-15.0, 30.0),
+                    "crosshair_thickness" => (1.0, 8.0),
+                    "crosshair_opacity" | "hud_opacity" => (0.0, 100.0),
+                    "hud_scale" => (75.0, 150.0),
+                    "crosshair_outline" => (0.0, 3.0),
                     "net_graph" => (0.0, 3.0),
                     "cl_corpsestay" => (0.0, 600.0),
                     "mp_decals" | "max_shells" | "max_smokepuffs" => (0.0, 4096.0),
@@ -531,6 +670,10 @@ impl Settings {
             }
         };
         *slot = value;
+        if name == "ui_language" {
+            let code = slot.clone();
+            self.i18n.set_language(&code);
+        }
         Ok(())
     }
 
@@ -546,7 +689,7 @@ impl Settings {
         for (&key, value) in &draft.values {
             if before.values.get(key) != Some(value) {
                 self.values.insert(key, value.clone());
-                if matches!(key, "gamma" | "brightness" | "gl_texture_filter") {
+                if matches!(key, "cl_hdmodels" | "cl_allowdownload") {
                     self.print(&format!("{key} saved (applies on the next map load)"));
                 } else if !matches!(
                     key,
@@ -560,16 +703,33 @@ impl Settings {
                         | "sensitivity"
                         | "fov"
                         | "vsync"
+                        | "hud_color"
+                        | "hud_opacity"
+                        | "hud_scale"
                         | "crosshair_color"
+                        | "crosshair_length"
+                        | "crosshair_gap"
+                        | "crosshair_thickness"
+                        | "crosshair_opacity"
+                        | "crosshair_shadow"
+                        | "crosshair_outline"
+                        | "crosshair_t_shape"
+                        | "crosshair_dot"
+                        | "crosshair_arms"
                         | "crosshair_size"
                         | "cl_crosshair_translucent"
                         | "m_reverse"
                         | "mlook"
                         | "m_rawinput"
                         | "m_filter"
+                        | "vid_display"
+                        | "vid_display_mode"
                         | "vid_resolution"
                         | "vid_windowed"
                         | "vid_aspect"
+                        | "gl_texture_filter"
+                        | "gamma"
+                        | "brightness"
                         | "cl_dynamiccrosshair"
                         | "cl_minmodels"
                         | "cl_autowepswitch"
@@ -578,11 +738,24 @@ impl Settings {
                         | "ui_server_columns"
                         | "ui_color_scheme"
                         | "ui_disable_auto_browser"
+                        | "ui_startup_dialog"
+                        | "ui_default_config"
+                        | "ui_config_autoexec"
+                        | "ui_remember_windows"
+                        | "ui_window_layout"
+                        | "discord_rpc"
+                        | "discord_rpc_localize"
+                        | "discord_rpc_show_server"
+                        | "discord_rpc_show_score"
+                        | "discord_rpc_show_players"
+                        | "discord_rpc_show_elapsed"
                         | "cl_widescreen_fov"
                         | "voice_enable"
                         | "voice_scale"
                         | "voice_volume"
                         | "voice_boost"
+                        | "voice_input"
+                        | "audio_output"
                         | "hud_radar"
                         | "cl_radartype"
                         | "net_graph"
@@ -694,25 +867,264 @@ impl Settings {
                 None
             }
             Err(error) => {
-                self.print(&error);
+                let message = localized_error(self.i18n.active(), &error).to_owned();
+                self.print(&message);
                 None
             }
         }
     }
 
-    pub fn server_text(&mut self, text: &str) -> Vec<String> {
-        let mut commands = Vec::new();
-        for line in text.lines() {
-            self.print(&format!("[server command] {line}"));
-            if let Some(command) = line
-                .trim()
-                .strip_prefix("cmd ")
-                .filter(|s| !s.contains(['\0', ';']) && s.len() <= 512)
-            {
-                commands.push(command.to_owned());
+    /// Applies the server command policy to a `svc_stufftext` from `server`,
+    /// returning what the connection has to do itself.
+    pub fn server_text(&mut self, text: &str, server: SocketAddr) -> Vec<ServerCommand> {
+        let mut actions = Vec::new();
+        for command in crate::server_commands::parse(text) {
+            let target = match &command {
+                ServerCommand::Forward(forward) => {
+                    self.print(&format!("[server command] cmd {forward}"));
+                    actions.push(command);
+                    continue;
+                }
+                ServerCommand::Echo(line) => {
+                    self.print(line);
+                    continue;
+                }
+                ServerCommand::Blocked(line) => {
+                    self.print(&format!("[blocked server command] {line}"));
+                    continue;
+                }
+                ServerCommand::Reconnect => server,
+                ServerCommand::Connect(target) => *target,
+            };
+            let allowed = if target != server && self.get("cl_server_redirect") == "0" {
+                Err("cl_server_redirect is 0")
+            } else {
+                crate::server_commands::allow_join(
+                    server,
+                    target,
+                    &mut self.server_joins,
+                    std::time::Instant::now(),
+                )
+            };
+            match allowed {
+                Ok(()) => {
+                    self.print(&format!("[server command] connect {target}"));
+                    actions.push(ServerCommand::Connect(target));
+                    // The session ends here: the rest of the batch is moot.
+                    break;
+                }
+                Err(reason) => self.print(&format!(
+                    "[blocked server command] connect {target}: {reason}"
+                )),
             }
         }
-        commands
+        actions
+    }
+
+    /// Lists `.cfg` files available in the RustClient config directory for `exec`.
+    pub fn available_configs(&self) -> Vec<String> {
+        let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let is_cfg = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cfg"));
+                if is_cfg && path.is_file() {
+                    entry.file_name().into_string().ok()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort_by_key(|name| name.to_ascii_lowercase());
+        names
+    }
+
+    /// Default config filename restored when disconnecting from a server with a custom autoexec.
+    pub fn default_config(&self) -> &str {
+        let v = self.get("ui_default_config").trim();
+        if v.is_empty() { "config.cfg" } else { v }
+    }
+
+    /// Parses the serialized `ui_config_autoexec` table into a map of `filename -> ConfigTrigger`.
+    pub fn config_triggers(&self) -> BTreeMap<String, ConfigTrigger> {
+        let mut map = BTreeMap::new();
+        for entry in self.get("ui_config_autoexec").split(';') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let Some((file, spec)) = entry.split_once('=') else {
+                continue;
+            };
+            let file = file.trim();
+            if file.is_empty() {
+                continue;
+            }
+            let trigger = if let Some(rest) = spec.strip_prefix("server:") {
+                let addrs: Vec<SocketAddr> = rest
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<SocketAddr>().ok())
+                    .collect();
+                ConfigTrigger::ServerConnect(addrs)
+            } else if let Some(key) = spec.strip_prefix("key:") {
+                ConfigTrigger::Keybind(key.trim().to_owned())
+            } else {
+                ConfigTrigger::Manual
+            };
+            if trigger != ConfigTrigger::Manual {
+                map.insert(file.to_owned(), trigger);
+            }
+        }
+        map
+    }
+
+    pub fn config_trigger(&self, file: &str) -> ConfigTrigger {
+        self.config_triggers()
+            .remove(file)
+            .unwrap_or(ConfigTrigger::Manual)
+    }
+
+    pub fn set_config_trigger(&mut self, file: &str, trigger: ConfigTrigger) {
+        let mut map = self.config_triggers();
+        // Remove any previous exec bind for this config.
+        let exec_cmd = format!("exec {file}");
+        self.binds
+            .retain(|(_, cmd)| !cmd.eq_ignore_ascii_case(&exec_cmd));
+
+        match &trigger {
+            ConfigTrigger::Manual => {
+                map.remove(file);
+            }
+            ConfigTrigger::ServerConnect(_) => {
+                map.insert(file.to_owned(), trigger);
+            }
+            ConfigTrigger::Keybind(key) => {
+                if !key.trim().is_empty() {
+                    let norm = binds::normalize(key.trim());
+                    self.binds.retain(|(k, _)| !k.eq_ignore_ascii_case(&norm));
+                    self.binds.push((norm, exec_cmd));
+                }
+                map.insert(file.to_owned(), trigger);
+            }
+        }
+
+        let encoded = map
+            .into_iter()
+            .filter_map(|(name, trig)| match trig {
+                ConfigTrigger::Manual => None,
+                ConfigTrigger::ServerConnect(addrs) => {
+                    let list = addrs
+                        .into_iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    Some(format!("{name}=server:{list}"))
+                }
+                ConfigTrigger::Keybind(key) => Some(format!("{name}=key:{key}")),
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        self.values.insert("ui_config_autoexec", encoded);
+    }
+
+    pub fn remember_windows(&self) -> bool {
+        self.get("ui_remember_windows") != "0"
+    }
+
+    /// Returns the saved `(offset, extent)` for a named UI window if window
+    /// layout persistence is enabled and an entry exists.
+    pub fn window_layout(&self, name: &str) -> Option<([f32; 2], [f32; 2])> {
+        if !self.remember_windows() {
+            return None;
+        }
+        for entry in self.get("ui_window_layout").split(';') {
+            let Some((key, rest)) = entry.split_once(':') else {
+                continue;
+            };
+            if key != name {
+                continue;
+            }
+            let mut nums = rest.split(',').filter_map(|v| v.parse::<f32>().ok());
+            let (Some(ox), Some(oy), Some(ex), Some(ey)) =
+                (nums.next(), nums.next(), nums.next(), nums.next())
+            else {
+                continue;
+            };
+            if ox.is_finite() && oy.is_finite() && ex.is_finite() && ey.is_finite() {
+                return Some(([ox, oy], [ex, ey]));
+            }
+        }
+        None
+    }
+
+    /// Saves `(offset, extent)` for a named UI window when `ui_remember_windows` is enabled.
+    pub fn set_window_layout(&mut self, name: &str, offset: [f32; 2], extent: [f32; 2]) {
+        if !self.remember_windows() {
+            return;
+        }
+        let mut entries: Vec<(String, String)> = self
+            .get("ui_window_layout")
+            .split(';')
+            .filter_map(|entry| {
+                let (k, v) = entry.split_once(':')?;
+                if k.is_empty() || v.is_empty() {
+                    return None;
+                }
+                Some((k.to_string(), v.to_string()))
+            })
+            .collect();
+        let val = format!(
+            "{},{},{},{}",
+            offset[0].round() as i32,
+            offset[1].round() as i32,
+            extent[0].round() as i32,
+            extent[1].round() as i32
+        );
+        if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == name) {
+            if *existing == val {
+                return;
+            }
+            *existing = val;
+        } else {
+            entries.push((name.to_string(), val));
+        }
+        let encoded = entries
+            .into_iter()
+            .map(|(k, v)| format!("{k}:{v}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        if self.set("ui_window_layout", &encoded).is_ok() && self.path.is_some() {
+            self.persist();
+        }
+    }
+
+    /// Clears all saved UI window positions and sizes.
+    #[allow(dead_code)]
+    pub fn reset_window_layouts(&mut self) {
+        if self.set("ui_window_layout", "").is_ok() && self.path.is_some() {
+            self.persist();
+        }
+    }
+
+    /// Returns the first `.cfg` configured to auto-execute when connecting to `addr`.
+    pub fn config_for_server(&self, addr: SocketAddr) -> Option<String> {
+        for (file, trig) in self.config_triggers() {
+            if let ConfigTrigger::ServerConnect(addrs) = trig
+                && addrs.contains(&addr)
+            {
+                return Some(file);
+            }
+        }
+        None
     }
 
     fn execute(&mut self, line: &str) -> Result<Response, String> {
@@ -723,12 +1135,83 @@ impl Settings {
         };
         let command = command.to_ascii_lowercase();
         match (command.as_str(), args) {
+            ("i18n_reload", []) => self.reload_locales(),
             ("echo", args) => self.print(&args.join(" ")),
             ("clear", []) => {
                 self.log.clear();
                 self.log_revision = self.log_revision.wrapping_add(1);
             }
             ("help", []) => self.print(&Self::complete("").join("  ")),
+            ("cvarlist", args) if args.len() <= 1 => {
+                let prefix = args
+                    .first()
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mut lines: Vec<String> = self
+                    .values
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(&prefix))
+                    .map(|(k, v)| format!("{k:<24} : {v}"))
+                    .collect();
+                let count = lines.len();
+                lines.push(format!("{count} total cvars"));
+                self.print(&lines.join("\n"));
+            }
+            ("cmdlist", args) if args.len() <= 1 => {
+                let prefix = args
+                    .first()
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let mut cmds: Vec<&str> = COMMANDS
+                    .iter()
+                    .copied()
+                    .filter(|c| c.starts_with(&prefix))
+                    .collect();
+                cmds.sort_unstable();
+                let count = cmds.len();
+                let mut lines: Vec<String> = cmds.into_iter().map(str::to_owned).collect();
+                lines.push(format!("{count} total commands"));
+                self.print(&lines.join("\n"));
+            }
+            ("find", [substr]) => {
+                let needle = substr.to_ascii_lowercase();
+                let mut lines = Vec::new();
+                for &cmd in COMMANDS {
+                    if cmd.contains(&needle) {
+                        lines.push(format!("{cmd:<24} : [command]"));
+                    }
+                }
+                for (k, v) in &self.values {
+                    if k.contains(&needle) {
+                        lines.push(format!("{k:<24} : {v}"));
+                    }
+                }
+                lines.sort();
+                if lines.is_empty() {
+                    self.print(&format!("No commands or cvars matching '{substr}'"));
+                } else {
+                    self.print(&lines.join("\n"));
+                }
+            }
+            ("setinfo", []) => {
+                const USERINFO: &[&str] = &[
+                    "name",
+                    "rate",
+                    "cl_updaterate",
+                    "cl_cmdrate",
+                    "cl_lc",
+                    "cl_lw",
+                    "cl_dlmax",
+                    "model",
+                    "topcolor",
+                    "bottomcolor",
+                ];
+                let lines: Vec<String> = USERINFO
+                    .iter()
+                    .filter_map(|&k| self.values.get(k).map(|v| format!("{k:<20} {v}")))
+                    .collect();
+                self.print(&lines.join("\n"));
+            }
             ("bind", [key, cmd @ ..]) if !cmd.is_empty() => {
                 let key = binds::normalize(key);
                 self.remove_bind(&key);
@@ -779,13 +1262,13 @@ impl Settings {
                     parse_address(address).map_err(|error| error.to_string())?,
                 )));
             }
-            ("reconnect", []) => return Ok(Response::Effect(Effect::Reconnect)),
+            ("reconnect" | "retry", []) => return Ok(Response::Effect(Effect::Reconnect)),
             ("disconnect", []) => return Ok(Response::Effect(Effect::Disconnect)),
             ("toggleconsole", []) => return Ok(Response::Effect(Effect::ToggleConsole)),
             ("togglemenu", []) => return Ok(Response::Effect(Effect::ToggleMenu)),
             ("_pw", []) => self.print("Admin/VIP password is hidden."),
             (name, []) if self.values.contains_key(name) => {
-                self.print(&format!("{name} = {}", self.get(name)))
+                self.print(&format!("\"{name}\" is \"{}\"", self.get(name)))
             }
             (name, args) if self.values.contains_key(name) => {
                 self.set(name, &args.join(" "))?;
@@ -895,11 +1378,14 @@ enum Response {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
+    #[cfg(windows)]
+    let base = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|path| path.join("rustclient"))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    base.map(|path| path.join("rustclient"))
 }
 
 pub fn mouse_key(button: winit::event::MouseButton) -> String {
@@ -970,6 +1456,37 @@ mod tests {
     }
 
     #[test]
+    fn language_command_saves_and_reload_refreshes_the_catalog() {
+        let dir = temp_dir("language");
+        let locales = dir.join("locales");
+        fs::create_dir(&locales).unwrap();
+        let locale = locales.join("ru.toml");
+        fs::write(&locale, "[common]\nok = \"Принять\"").unwrap();
+
+        let path = dir.join("config.toml");
+        let mut settings = Settings {
+            path: Some(path.clone()),
+            i18n: i18n::I18n::load_from_config_dir("auto", Some(&dir)),
+            ..Settings::default()
+        };
+        assert_eq!(settings.get("ui_language"), "auto");
+        assert!(settings.set("ui_language", "../ru").is_err());
+        settings.user_command("ui_language RU");
+        assert_eq!(settings.i18n.active_code(), "ru");
+        assert_eq!(settings.i18n.t(i18n::Key::CommonOk), "Принять");
+        let mut restored = Settings::default();
+        restored
+            .read_toml(&fs::read_to_string(&path).unwrap())
+            .unwrap();
+        assert_eq!(restored.get("ui_language"), "ru");
+
+        fs::write(locale, "[common]\nok = \"Хорошо\"").unwrap();
+        settings.user_command("i18n_reload");
+        assert_eq!(settings.i18n.t(i18n::Key::CommonOk), "Хорошо");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn config_round_trips_chords_and_unbound_commands() {
         let dir = temp_dir("toml");
         let path = dir.join("config.toml");
@@ -983,6 +1500,12 @@ mod tests {
         original.user_command(r#"bind x "say \"hi there\"""#);
         original.user_command(r#"name "Jane Doe""#);
         original.user_command("sensitivity 2.5");
+        original.set("hud_color", "90 150 210").unwrap();
+        original.set("crosshair_thickness", "3").unwrap();
+        original.set("crosshair_t_shape", "1").unwrap();
+        original
+            .set("audio_output", "alsa_output.usb.Headphones")
+            .unwrap();
         original
             .favourites
             .insert("127.0.0.1:27015".parse().unwrap());
@@ -1008,7 +1531,11 @@ mod tests {
     fn old_cfg_is_imported_once_and_a_broken_file_is_kept() {
         let dir = temp_dir("import");
         let path = dir.join("config.toml");
-        fs::write(dir.join("config.cfg"), "name Old\nunbindall\nbind CTRL +duck\n").unwrap();
+        fs::write(
+            dir.join("config.cfg"),
+            "name Old\nunbindall\nbind CTRL +duck\n",
+        )
+        .unwrap();
         let mut settings = Settings {
             path: Some(path.clone()),
             ..Settings::default()
@@ -1026,5 +1553,36 @@ mod tests {
         broken.open(&path);
         assert!(dir.join("config.toml.bad").exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+pub fn localized_error<'a>(catalog: &'a i18n::Catalog, error: &'a str) -> &'a str {
+    match error {
+        "Unknown variable" => catalog.t(i18n::Key::ValidationUnknownVariable),
+        "Enter a name of 1–31 bytes without quotes, backslashes or semicolons." => {
+            catalog.t(i18n::Key::ValidationEnterANameOf131BytesWithoutQuotesBackslashesOrSemicolons)
+        }
+        "Enter three RGB values from 0 to 255." => {
+            catalog.t(i18n::Key::ValidationEnterThreeRgbValuesFrom0To255)
+        }
+        "Enter auto or a valid language code." => {
+            catalog.t(i18n::Key::ValidationEnterAutoOrAValidLanguageCode)
+        }
+        "Enter auto, small, medium, or large." => {
+            catalog.t(i18n::Key::ValidationEnterAutoSmallMediumOrLarge)
+        }
+        "Enter at most 128 bytes without control characters." => {
+            catalog.t(i18n::Key::ValidationEnterAtMost128BytesWithoutControlCharacters)
+        }
+        "Enter at most 1024 bytes without control characters." => {
+            catalog.t(i18n::Key::ValidationEnterAtMost1024BytesWithoutControlCharacters)
+        }
+        "Enter 0 or 1." => catalog.t(i18n::Key::ValidationEnter0Or1),
+        "Enter an integer rate." => catalog.t(i18n::Key::ValidationEnterAnIntegerRate),
+        "Enter a finite number." => catalog.t(i18n::Key::ValidationEnterAFiniteNumber),
+        "Enter a numeric IP address with an optional port." => {
+            catalog.t(i18n::Key::ValidationEnterANumericIpAddressWithAnOptionalPort)
+        }
+        _ => error,
     }
 }

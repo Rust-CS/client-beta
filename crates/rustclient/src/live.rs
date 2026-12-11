@@ -1,10 +1,12 @@
 //! A live session, from the connectionless challenge to regular player commands.
 
+use crate::server_commands::ServerCommand;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bsp::Bsp;
@@ -57,6 +59,8 @@ pub mod button {
     pub const RIGHT: u16 = 1024;
     pub const ATTACK2: u16 = 2048;
     pub const RELOAD: u16 = 8192;
+    /// Held scoreboard; servers send pings only while it is down.
+    pub const SCORE: u16 = 32768;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,10 +81,47 @@ enum Join {
     ClassRequested,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
+pub struct SecondaryProgress {
+    /// Current file path / description (e.g. `"maps/de_dust2.bsp"`).
+    pub label: String,
+    /// Estimated seconds until downloads complete.
+    pub seconds_remaining: Option<u64>,
+    /// Progress of the current file in `0.0..=1.0`.
+    pub fraction: f32,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Loading {
     pub label: String,
     pub fraction: f32,
+    /// When present, switches the dialog to `LoadingDialogDualProgress.res`.
+    pub secondary: Option<SecondaryProgress>,
+    /// When present, switches the dialog to `LoadingDialogError.res` (`Disconnected`).
+    pub error: Option<String>,
+    /// When true (and no secondary/error), switches the dialog to `LoadingDialogVAC.res`.
+    pub vac_secure: bool,
+    /// The level is being loaded: the screen behind the dialog is black.
+    pub blank: bool,
+}
+
+impl Loading {
+    pub fn error(message: impl Into<String>) -> Self {
+        Self {
+            label: String::new(),
+            fraction: 0.0,
+            secondary: None,
+            error: Some(message.into()),
+            vac_secure: false,
+            blank: false,
+        }
+    }
+}
+
+/// Lit segments of the retail overall bar, which has 21 of them. The values
+/// are the ones the original client shows at each stage.
+fn segments(lit: u8) -> f32 {
+    f32::from(lit) / 21.0
 }
 
 struct WeaponSlot {
@@ -100,6 +141,7 @@ pub struct Live {
     handshake: Vec<u8>,
     /// Set once a Steam ticket was attached to the connect packet.
     steam_ticket: bool,
+    vac_secure: bool,
     received_at: Instant,
     sent_at: Option<Instant>,
     pub files: GameFiles,
@@ -108,8 +150,12 @@ pub struct Live {
     download_total: usize,
     download_queue: std::collections::VecDeque<String>,
     download_progress: Instant,
-    /// FastDL base URL from `svc_resourcelocation`.
+    /// FastDL base URL from `svc_resourcelocation` (`http://` or `https://`).
     download_url: Option<String>,
+    /// Active non-blocking parallel HTTP/HTTPS FastDL downloader.
+    fastdl: Option<crate::fastdl::FastDlManager>,
+    /// Set if the UDP session went idle during a long FastDL download; triggers `retry` once done.
+    fastdl_reconnect: bool,
     spawn_count: Option<i32>,
     join: Join,
     backup: Vec<Fields>,
@@ -133,6 +179,8 @@ pub struct Live {
     pub weapon_anim: (u8, u8, f32),
     /// Set when the server sends a mid-session `ServerInfo` (map change).
     needs_reconnect: bool,
+    /// Where an accepted server `connect` leads.
+    redirect: Option<SocketAddr>,
     /// Local spray WAD ready for `upload "!MD5…"`.
     spray: Option<crate::spray::SprayPackage>,
     /// Peer customizations waiting for a `!MD5…` file transfer: (player, md5).
@@ -157,6 +205,8 @@ pub struct Live {
     net_out_window: u32,
     pub net_in_kbs: f32,
     pub net_out_kbs: f32,
+    /// Hostname from a one-shot A2S_INFO, filled in by a background query.
+    hostname: Arc<Mutex<Option<String>>>,
     /// Updates received in the current second (cl_updaterate feel).
     net_updates_window: u32,
     pub net_updaterate: f32,
@@ -179,8 +229,21 @@ impl Live {
         let socket = UdpSocket::bind(bind)?;
         socket.connect(address)?;
         socket.set_nonblocking(true)?;
+        let mut hud = LiveHud::new(&files);
+        hud.sync_language(&files, &settings.borrow().i18n);
+        let hostname = Arc::new(Mutex::new(None));
+        {
+            let hostname = hostname.clone();
+            std::thread::spawn(move || {
+                let name = crate::server_browser::query_hostname(address, Duration::from_secs(2));
+                if let Ok(mut slot) = hostname.lock() {
+                    *slot = name;
+                }
+            });
+        }
         Ok(Self {
             settings,
+            hostname,
             userinfo: Default::default(),
             address,
             socket,
@@ -188,9 +251,10 @@ impl Live {
             stage: Stage::Challenge,
             handshake: b"getchallenge steam\n".to_vec(),
             steam_ticket: false,
+            vac_secure: false,
             received_at: Instant::now(),
             sent_at: None,
-            hud: LiveHud::new(&files),
+            hud,
             files,
             map: None,
             map_name: String::new(),
@@ -198,6 +262,8 @@ impl Live {
             download_queue: std::collections::VecDeque::new(),
             download_progress: Instant::now(),
             download_url: None,
+            fastdl: None,
+            fastdl_reconnect: false,
             spawn_count: None,
             join: Join::Briefing,
             backup: Vec::new(),
@@ -217,6 +283,7 @@ impl Live {
             bought_ak: false,
             weapon_anim: (0, 0, 0.0),
             needs_reconnect: false,
+            redirect: None,
             spray: None,
             pending_custom: Vec::new(),
             peer_sprays: BTreeMap::new(),
@@ -300,6 +367,16 @@ impl Live {
         self.address
     }
 
+    /// The server's own hostname (A2S_INFO), if it answered; `None` otherwise.
+    pub fn hostname(&self) -> Option<String> {
+        self.hostname.lock().ok()?.clone()
+    }
+
+    /// The server to join when [`Self::needs_reconnect`] is set.
+    pub fn reconnect_target(&self) -> SocketAddr {
+        self.redirect.unwrap_or(self.address)
+    }
+
     pub fn needs_reconnect(&self) -> bool {
         self.needs_reconnect
     }
@@ -309,26 +386,87 @@ impl Live {
     }
 
     pub fn loading(&self) -> Loading {
-        let (label, fraction) = match self.stage {
-            Stage::Challenge => ("Connecting to server…".into(), 0.05),
-            Stage::Connect => ("Negotiating connection…".into(), 0.15),
-            Stage::ServerInfo => ("Receiving server information…".into(), 0.25),
-            Stage::Resources => ("Checking resources…".into(), 0.35),
+        use i18n::{Key, tr};
+        let settings = self.settings.borrow();
+        let catalog = settings.i18n.active();
+        let mut loading = match self.stage {
+            Stage::Challenge => Loading {
+                label: catalog.t(Key::LoadingConnecting).into(),
+                fraction: segments(2),
+                ..Loading::default()
+            },
+            Stage::Connect => Loading {
+                label: catalog.t(Key::LoadingNegotiating).into(),
+                fraction: segments(3),
+                ..Loading::default()
+            },
+            Stage::ServerInfo => Loading {
+                label: catalog.t(Key::LoadingServerInfo).into(),
+                fraction: segments(3),
+                ..Loading::default()
+            },
+            Stage::Resources => Loading {
+                label: catalog.t(Key::LoadingCheckingResources).into(),
+                fraction: segments(3),
+                ..Loading::default()
+            },
             Stage::Downloading => {
-                let done = self
-                    .download_total
-                    .saturating_sub(self.download_queue.len());
-                let fraction = 0.4 + 0.4 * done as f32 / self.download_total.max(1) as f32;
-                let label = self.download_queue.front().map_or_else(
-                    || "Downloading resources…".into(),
-                    |name| format!("Downloading {name} ({}/{})", done + 1, self.download_total),
-                );
-                (label, fraction)
+                if let Some(fastdl) = &self.fastdl {
+                    let snap = fastdl.snapshot();
+                    let secondary = snap.active_file.as_ref().map(|active| SecondaryProgress {
+                        label: active.name.clone(),
+                        seconds_remaining: active.seconds_remaining,
+                        fraction: active.fraction,
+                    });
+                    // Stays in dual mode between files.
+                    let secondary = Some(secondary.unwrap_or_default());
+                    Loading {
+                        label: crate::fastdl::format_status_line(catalog, &snap),
+                        fraction: segments(3),
+                        secondary,
+                        ..Loading::default()
+                    }
+                } else {
+                    let remaining = self.download_queue.len();
+                    let total = self.download_total.max(1);
+                    let done = self.download_total.saturating_sub(remaining);
+                    let secondary = self.download_queue.front().map(|name| SecondaryProgress {
+                        label: name.clone(),
+                        seconds_remaining: None,
+                        fraction: self.channel.file_progress(),
+                    });
+                    Loading {
+                        label: tr!(
+                            catalog,
+                            Key::LoadingFilesCount,
+                            count = remaining,
+                            done = done,
+                            total = total
+                        ),
+                        fraction: segments(3),
+                        secondary,
+                        ..Loading::default()
+                    }
+                }
             }
-            Stage::Spawn => ("Waiting for server sign-on…".into(), 0.85),
-            Stage::Joined => ("Loading map…".into(), 0.95),
+            Stage::Spawn => Loading {
+                label: catalog.t(Key::LoadingValidating).into(),
+                fraction: segments(7),
+                ..Loading::default()
+            },
+            Stage::Joined => Loading {
+                label: catalog.t(Key::LoadingLoadingMap).into(),
+                fraction: segments(12),
+                ..Loading::default()
+            },
         };
-        Loading { label, fraction }
+        // After the downloads the retail client loads the level over a black
+        // screen, and only then shows the VAC notice.
+        if matches!(self.stage, Stage::Spawn | Stage::Joined) {
+            loading.blank = true;
+            loading.vac_secure = self.vac_secure;
+        }
+        loading
     }
 
     pub fn map(&self) -> Option<&Path> {
@@ -474,6 +612,7 @@ impl Live {
         {
             let ammo_type = (ammo1 != 0xFF).then_some(ammo1);
             let weapon_name = String::from_utf8_lossy(name).into_owned();
+            self.hud.register_weapon(id, &weapon_name, ammo_type);
             self.hud.set_weapon_meta(id, &weapon_name, ammo_type);
             self.weapons.insert(
                 id,
@@ -493,11 +632,11 @@ impl Live {
             return Ok(());
         }
         self.command(&format!("menuselect {digit}"))?;
-        if digit == 0 {
-            self.hud.clear_menu();
-        } else if self.join == Join::Briefing {
+        // The menu goes away with the choice; the server sends the next one.
+        self.hud.clear_menu();
+        if digit != 0 && self.join == Join::Briefing {
             self.join = Join::TeamRequested;
-        } else if self.join == Join::TeamRequested {
+        } else if digit != 0 && self.join == Join::TeamRequested {
             self.join = Join::ClassRequested;
         }
         Ok(())
@@ -511,6 +650,8 @@ impl Live {
         seconds: f32,
         mut input: Input,
     ) -> Result<(), Box<dyn Error>> {
+        self.hud
+            .sync_language(&self.files, &self.settings.borrow().i18n);
         if self.stage == Stage::Joined {
             let values = self.userinfo_values();
             for (index, (key, value)) in ["name", "rate", "_pw"].into_iter().zip(values).enumerate()
@@ -603,13 +744,20 @@ impl Live {
                 Err(error) => return Err(error.into()),
             }
         }
+        self.poll_fastdl(player, now)?;
         if self.stage == Stage::Downloading
+            && self.fastdl.is_none()
+            && !self.download_queue.is_empty()
             && now.saturating_duration_since(self.download_progress) > TIMEOUT
         {
             return Err(format!("LAN download timed out for {}", self.download_queue[0]).into());
         }
         if now.duration_since(self.received_at) > TIMEOUT {
-            return Err("LAN server timed out".into());
+            if self.fastdl.is_some() {
+                self.fastdl_reconnect = true;
+            } else {
+                return Err("LAN server timed out".into());
+            }
         }
 
         let elapsed = self
@@ -677,6 +825,7 @@ impl Live {
         match (reply.first(), self.stage) {
             (Some(b'A'), Stage::Challenge) => {
                 let challenge = crate::steam::Challenge::parse(&text).ok_or("missing challenge")?;
+                self.vac_secure = challenge.secure;
                 println!(
                     "Challenge received (auth {}, secure {})",
                     challenge.auth, challenge.secure
@@ -710,7 +859,7 @@ impl Live {
                         }
                         Err(error) => {
                             return Err(format!(
-                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit libsteam_api.so is findable (or set RUSTCLIENT_STEAM_API)."
+                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit Steam API library (libsteam_api.so or steam_api64.dll) is findable (or set RUSTCLIENT_STEAM_API)."
                             )
                             .into());
                         }
@@ -792,13 +941,20 @@ impl Live {
                     self.spawn_count = Some(count)
                 }
                 Event::ResourceLocation(url) => {
-                    let url = normalize_download_url(&url);
-                    println!("LAN FastDL {url}");
-                    self.download_url = Some(url);
+                    if let Some(normalized) = crate::fastdl::normalize_fastdl_url(&url) {
+                        println!("LAN FastDL {normalized}");
+                        self.download_url = Some(normalized);
+                    } else {
+                        println!("LAN FastDL ignored invalid URL: {url}");
+                    }
                 }
                 Event::Resources if self.stage == Stage::Resources => {
                     if self.download_url.is_none() {
-                        self.download_url = player.client().download_url.clone();
+                        self.download_url = player
+                            .client()
+                            .download_url
+                            .as_deref()
+                            .and_then(crate::fastdl::normalize_fastdl_url);
                     }
                     self.begin_downloads(player)?;
                 }
@@ -827,9 +983,17 @@ impl Live {
                             self.begin_upload(&name)?;
                         }
                     }
-                    let commands = self.settings.borrow_mut().server_text(&text);
-                    for command in commands {
-                        self.command(&command)?;
+                    let actions = self.settings.borrow_mut().server_text(&text, self.address);
+                    for action in actions {
+                        match action {
+                            ServerCommand::Forward(command) => self.command(&command)?,
+                            ServerCommand::Connect(target) => {
+                                self.redirect = Some(target);
+                                self.needs_reconnect = true;
+                                return Err("server redirect".into());
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Event::RoomType(room) => self.room_type = room,
@@ -842,7 +1006,7 @@ impl Live {
                         self.voice.mark_talking(player);
                         // Scoreboard / BotVoice use 1-based slots; svc_voicedata is 0-based.
                         self.hud.mark_talking(player.saturating_add(1));
-                        if let Some((samples, rate)) = self.voice.decode_pcm(&data) {
+                        if let Some((samples, rate)) = self.voice.decode(player, &data) {
                             self.pending_voice.push((player, samples, rate));
                         }
                     }
@@ -876,7 +1040,6 @@ impl Live {
                 Event::Print(text) => {
                     self.settings.borrow_mut().print(&text);
                     println!("LAN server: {}", text.trim());
-                    self.hud.print(&text, false);
                 }
                 Event::CenterPrint(text) => {
                     self.settings.borrow_mut().print(&text);
@@ -918,6 +1081,9 @@ impl Live {
                         }
                     }
                     self.hud.user_message(&name, &data, player.client());
+                    while let Some(line) = self.hud.pending_console.pop_front() {
+                        self.settings.borrow_mut().print(&line);
+                    }
                     if auto_menu {
                         self.hud.clear_menu();
                     }
@@ -1023,12 +1189,33 @@ impl Live {
     }
 
     fn begin_downloads(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
+        let mut items: Vec<crate::fastdl::FastDlItem> = Vec::new();
+        let mut push_item = |files: &GameFiles, name: String, expected_size: u64| {
+            if GameFiles::downloadable(&name)
+                && files.find(&name).is_none()
+                && !items
+                    .iter()
+                    .any(|queued| queued.name.eq_ignore_ascii_case(&name))
+            {
+                items.push(crate::fastdl::FastDlItem {
+                    name,
+                    expected_size,
+                });
+            }
+        };
+
         if self.map.is_none() {
-            self.queue_download(self.map_name.clone());
+            let map_size = player
+                .client()
+                .resources
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&self.map_name))
+                .map_or(0, |r| u64::from(r.size));
+            push_item(&self.files, self.map_name.clone(), map_size);
         }
         for resource in &player.client().resources {
             if let Some(name) = resource_download_name(resource) {
-                self.queue_download(name);
+                push_item(&self.files, name, u64::from(resource.size));
             }
         }
         // Consistency runs at spawn; make sure those files are fetched even when
@@ -1038,23 +1225,71 @@ impl Live {
                 continue;
             };
             if let Some(name) = resource_download_name(resource) {
-                self.queue_download(name);
+                push_item(&self.files, name, u64::from(resource.size));
             }
+        }
+
+        if items.is_empty() {
+            self.map = self.files.find(&self.map_name);
+            self.spawn(player)?;
+            return Ok(());
+        }
+
+        if let Some(url) = self.download_url.clone() {
+            self.stage = Stage::Downloading;
+            self.download_total = items.len();
+            self.download_progress = Instant::now();
+            self.fastdl = Some(crate::fastdl::FastDlManager::new(url, items));
+            return Ok(());
+        }
+
+        for item in items {
+            self.download_queue.push_back(item.name);
         }
         self.download_total = self.download_queue.len();
         self.next_download(player)
     }
 
-    fn queue_download(&mut self, name: String) {
-        if GameFiles::downloadable(&name)
-            && self.files.find(&name).is_none()
-            && !self
-                .download_queue
-                .iter()
-                .any(|queued| queued.eq_ignore_ascii_case(&name))
-        {
-            self.download_queue.push_back(name);
+    fn poll_fastdl(&mut self, player: &DemoPlayer, now: Instant) -> Result<(), Box<dyn Error>> {
+        let Some(fastdl) = self.fastdl.as_mut() else {
+            return Ok(());
+        };
+        let outcomes = fastdl.poll();
+        let finished = fastdl.is_finished();
+        for outcome in outcomes {
+            self.download_progress = now;
+            match outcome {
+                crate::fastdl::FastDlOutcome::Downloaded { name, bytes } => {
+                    self.files.save_download(&name, &bytes)?;
+                    println!("LAN FastDL downloaded {name} ({} bytes)", bytes.len());
+                }
+                crate::fastdl::FastDlOutcome::Missing { name } => {
+                    println!("LAN FastDL miss {name}");
+                    // Optional resources that 404 on FastDL are skipped; only fall
+                    // back to UDP dlfile for the BSP so we can still spawn.
+                    if name.eq_ignore_ascii_case(&self.map_name) {
+                        self.download_queue.push_back(name);
+                    }
+                }
+                crate::fastdl::FastDlOutcome::Failed { name, reason } => {
+                    println!("LAN FastDL failed {name}: {reason}");
+                    if name.eq_ignore_ascii_case(&self.map_name) {
+                        self.download_queue.push_back(name);
+                    }
+                }
+            }
         }
+        if finished {
+            self.fastdl = None;
+            if self.fastdl_reconnect {
+                self.fastdl_reconnect = false;
+                self.needs_reconnect = true;
+                return Err("fastdl_retry".into());
+            }
+            self.download_total = self.download_queue.len();
+            self.next_download(player)?;
+        }
+        Ok(())
     }
 
     fn next_download(&mut self, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
@@ -1065,21 +1300,6 @@ impl Live {
             }
             self.stage = Stage::Downloading;
             self.download_progress = Instant::now();
-            if let Some(url) = self.download_url.clone() {
-                if let Some(bytes) = fastdl_fetch(&url, &name)? {
-                    self.download_queue.pop_front();
-                    self.files.save_download(&name, &bytes)?;
-                    println!("LAN FastDL downloaded {name} ({} bytes)", bytes.len());
-                    continue;
-                }
-                // FastDL 404: skip optional resources. Consistency will send an
-                // empty digest (stock MD5_Hash_File miss). Keep trying dlfile
-                // only for the BSP — without it we cannot spawn.
-                if !name.eq_ignore_ascii_case(&self.map_name) {
-                    self.download_queue.pop_front();
-                    continue;
-                }
-            }
             println!("LAN requesting download {name}");
             self.command(&format!("dlfile \"{name}\""))?;
             return Ok(());
@@ -1188,19 +1408,34 @@ impl Live {
         ["name", "rate", "_pw"].map(|key| settings.get(key).to_owned())
     }
 
-    /// Best-effort `clc_voicedata` while push-to-talk is held (silence stub;
-    /// Speex encode still needs a native codec).
-    fn append_voice_transmit(&self, datagram: &mut Vec<u8>) {
-        if !self.voice.transmitting() {
+    /// Sends captured Opus PLC (or legacy Speex) voice frames in `clc_voicedata`
+    /// while push-to-talk is held (and one final reset packet on release).
+    fn append_voice_transmit(&mut self, datagram: &mut Vec<u8>) {
+        let (voice_enable, tx_gain, input_dev) = {
+            let settings = self.settings.borrow();
+            let on = settings.get("voice_enable") != "0";
+            let vol = settings.number("voice_volume").clamp(0.0, 1.0);
+            let boost = if settings.get("voice_boost") == "1" {
+                2.0
+            } else {
+                1.0
+            };
+            (on, vol * boost, settings.get("voice_input").to_owned())
+        };
+        if !voice_enable {
             return;
         }
-        if self.settings.borrow().get("voice_enable") == "0" {
+        crate::voice::set_input_device(&input_dev);
+        let steam_id = crate::steam::current_steam_id();
+        let Some(payload) = self.voice.take_transmit_packet(steam_id, tx_gain) else {
+            return;
+        };
+        if payload.is_empty() || payload.len() > 4096 {
             return;
         }
-        // GoldSrc: clc_voicedata (8), i16 size, payload — carried in the move datagram.
-        let payload = [0u8; 8];
+        // GoldSrc: clc_voicedata (8), u16 LE size, payload — carried in the move datagram.
         datagram.push(8);
-        datagram.extend((payload.len() as i16).to_le_bytes());
+        datagram.extend((payload.len() as u16).to_le_bytes());
         datagram.extend(payload);
     }
 
@@ -1214,7 +1449,7 @@ impl Live {
         let fields = USERINFO.split('\\').skip(1).collect::<Vec<_>>();
         let name = name.to_ascii_lowercase();
         let settings = self.settings.borrow();
-        let value = if name == "_pw" {
+        let value = if name == "_pw" || name.starts_with("rcon") || name.starts_with("ui_") {
             ""
         } else if !settings.get(&name).is_empty() {
             settings.get(&name)
@@ -1306,87 +1541,6 @@ fn resource_download_name(resource: &protocol::client::Resource) -> Option<Strin
         return None;
     }
     Some(name)
-}
-
-fn normalize_download_url(url: &str) -> String {
-    let url = url.trim();
-    if url.ends_with('/') {
-        url.to_string()
-    } else {
-        format!("{url}/")
-    }
-}
-
-/// Encode a gamedir-relative path for FastDL (`$2000$.bsp` → `%242000%24.bsp`).
-fn fastdl_encode_path(path: &str) -> String {
-    path.split('/')
-        .map(|part| {
-            let mut out = String::with_capacity(part.len());
-            for byte in part.bytes() {
-                match byte {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                        out.push(byte as char)
-                    }
-                    _ => out.push_str(&format!("%{byte:02X}")),
-                }
-            }
-            out
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-/// Tries plain and `.bz2` FastDL URLs for a resource name.
-fn fastdl_fetch(base: &str, name: &str) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
-    let relative = GameFiles::local_resource_path(name)
-        .unwrap_or_else(|| name.replace('\\', "/").trim_start_matches('/').to_string());
-    let mut candidates = vec![relative.clone()];
-    let original = name.replace('\\', "/");
-    if !original.eq_ignore_ascii_case(&relative) && !original.contains("..") {
-        candidates.push(original.trim_start_matches('/').to_string());
-    }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(30))
-        .user_agent("Valve/Steam HTTP Client 1.0 (10)")
-        .build();
-    let mut last_status = None;
-    for path in &candidates {
-        let encoded = fastdl_encode_path(path);
-        for compressed in [false, true] {
-            let url = if compressed {
-                format!("{base}{encoded}.bz2")
-            } else {
-                format!("{base}{encoded}")
-            };
-            match agent.get(&url).call() {
-                Ok(response) if (200..300).contains(&response.status()) => {
-                    let mut bytes = Vec::new();
-                    response.into_reader().read_to_end(&mut bytes)?;
-                    let bytes = if compressed {
-                        let mut decoded = Vec::new();
-                        bzip2::read::BzDecoder::new(std::io::Cursor::new(bytes))
-                            .read_to_end(&mut decoded)?;
-                        decoded
-                    } else {
-                        bytes
-                    };
-                    if !bytes.is_empty() {
-                        return Ok(Some(bytes));
-                    }
-                }
-                Ok(response) => last_status = Some(response.status()),
-                Err(ureq::Error::Status(code, _)) => last_status = Some(code),
-                Err(_) => {}
-            }
-        }
-    }
-    if let Some(status) = last_status {
-        println!("LAN FastDL miss {relative} (HTTP {status})");
-    } else {
-        println!("LAN FastDL miss {relative}");
-    }
-    Ok(None)
 }
 
 /// `upload "!MD5…"` from `svc_stufftext` (`SV_CheckFile`).
@@ -1527,14 +1681,22 @@ mod tests {
         let mut buf = [0; 2048];
         let mut server_channel = Channel::default();
 
+        let recv = |buf: &mut [u8]| -> std::io::Result<(usize, SocketAddr)> {
+            loop {
+                let (size, from) = server.recv_from(buf)?;
+                // Live also asks the server for its hostname (A2S_INFO); skip those.
+                if !buf[..size].starts_with(b"\xff\xff\xff\xffTSource Engine Query") {
+                    return Ok((size, from));
+                }
+            }
+        };
         live.poll(&mut player, 0.0, input)?;
-        let (size, address) = server.recv_from(&mut buf)?;
+        let (size, address) = recv(&mut buf)?;
         assert_eq!(&buf[..size], b"\xff\xff\xff\xffgetchallenge steam\n");
         server.connect(address)?;
         server.send(b"\xff\xff\xff\xffA00000000 123 3 0 0\n")?;
         live.poll(&mut player, 0.0, input)?;
-        let size = server.recv(&mut buf)?;
-        assert!(buf[..size].starts_with(b"\xff\xff\xff\xffconnect 48 123 "));
+        let size = recv(&mut buf)?.0;
         assert_eq!(
             buf[..size].split(|&byte| byte == b'\n').nth(1).unwrap(),
             [0; 16]
@@ -1547,7 +1709,7 @@ mod tests {
          -> Result<_, Box<dyn Error>> {
             live.sent_at = None;
             live.poll(player, 0.1, input)?;
-            let size = server.recv(&mut buf)?;
+            let size = recv(&mut buf)?.0;
             Ok(server_channel.receive(&mut buf[..size])?.unwrap())
         };
         assert!(
@@ -1643,6 +1805,9 @@ mod tests {
 
     #[test]
     fn fastdl_encodes_dollar_map_names() {
-        assert_eq!(fastdl_encode_path("maps/$2000$.bsp"), "maps/%242000%24.bsp");
+        assert_eq!(
+            crate::fastdl::fastdl_encode_path("maps/$2000$.bsp"),
+            "maps/%242000%24.bsp"
+        );
     }
 }

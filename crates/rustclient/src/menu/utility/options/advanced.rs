@@ -51,12 +51,13 @@ impl Advanced {
         open_combo: Option<usize>,
         combo_scroll: usize,
         armed: Option<usize>,
+        catalog: &i18n::Catalog,
     ) -> Option<Rect> {
         let r = self.bounds(dialog);
         ui.hit(ADV_BODY, r, false, "");
         let (_, icon) = ui.frame_ex(
             r,
-            "Multiplayer Advanced",
+            catalog.t(i18n::Key::OptionsMultiplayerAdvanced),
             (ADV_DRAG, Some(ADV_CLOSE), None),
             1.0,
             true,
@@ -82,7 +83,7 @@ impl Advanced {
             let enabled = spec.4;
             let color = if enabled { GRAY } else { DISABLED };
             // Clip at list edge — never spill past the panel.
-            caption(ui, label_r, spec.1, color);
+            caption(ui, label_r, catalog.t(spec.1), color);
 
             let id = ADV_ROWS + index;
             let control = rect(control_x, y, control_w.max(80.0), 20.0);
@@ -126,7 +127,8 @@ impl Advanced {
                     let _ = (min, max);
                 }
                 Choice(values) => {
-                    let value = display_choice(spec.0, draft.get(spec.0));
+                    let value =
+                        translated_choice(catalog, display_choice(spec.0, draft.get(spec.0)));
                     let open = open_combo == Some(id);
                     ui.combo_box_enabled(id, control, value, open, enabled);
                     if open && !values.is_empty() {
@@ -145,7 +147,10 @@ impl Advanced {
         );
 
         if let Some((control, spec, values)) = menu {
-            let labels: Vec<&str> = values.iter().map(|v| display_choice(spec.0, v)).collect();
+            let labels: Vec<&str> = values
+                .iter()
+                .map(|v| translated_choice(catalog, display_choice(spec.0, v)))
+                .collect();
             let selected = values
                 .iter()
                 .position(|v| *v == draft.get(spec.0))
@@ -166,7 +171,7 @@ impl Advanced {
         ui.button_enabled(
             ADV_OK,
             rect(r.x + r.w - 168.0, by, 72.0, 24.0),
-            "OK",
+            catalog.t(i18n::Key::CommonOk),
             false,
             "",
             true,
@@ -175,7 +180,7 @@ impl Advanced {
         ui.button_enabled(
             ADV_CANCEL,
             rect(r.x + r.w - 88.0, by, 72.0, 24.0),
-            "Cancel",
+            catalog.t(i18n::Key::CommonCancel),
             false,
             "",
             true,

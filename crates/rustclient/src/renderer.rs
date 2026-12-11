@@ -101,7 +101,10 @@ pub struct Renderer {
     entity_bind_group: wgpu::BindGroup,
     /// Bytes between entity uniforms, the device's offset alignment.
     entity_stride: usize,
-    texture_bind_groups: Vec<wgpu::BindGroup>,
+    texture_bind_groups_linear: Vec<wgpu::BindGroup>,
+    texture_bind_groups_nearest: Vec<wgpu::BindGroup>,
+    texture_filter: bool,
+    gamma_params: (f32, f32),
     masked_textures: Vec<bool>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
@@ -213,6 +216,8 @@ pub struct FrameInput<'a> {
     pub hud_atlas: Option<(&'a [u8], [u32; 2])>,
     /// Optional spectator overview BMP layer (`overviews/<map>.bmp`) + generation.
     pub overview_atlas: Option<(&'a [u8], [u32; 2], u64)>,
+    /// Optional packed Steam player avatar atlas + generation.
+    pub avatar_atlas: Option<(&'a [u8], [u32; 2], u64)>,
     /// Additive world lights (`cl_dlights`), capped at `MAX_DLIGHTS`.
     pub dlights: &'a [ActiveLight],
     /// Linear fog: (rgb, density). Density 0 disables.
@@ -228,6 +233,30 @@ pub enum Translucent {
     Brush(usize),
     /// Index into `FrameInput::sprites`.
     Sprite(usize),
+}
+
+static ACTIVE_BACKEND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+pub fn active_backend_name() -> &'static str {
+    ACTIVE_BACKEND.get().copied().unwrap_or("Vulkan")
+}
+
+fn backend_label(backend: wgpu::Backend) -> &'static str {
+    match backend {
+        wgpu::Backend::Vulkan => "Vulkan",
+        wgpu::Backend::Gl => "OpenGL",
+        wgpu::Backend::Dx12 => "DirectX 12",
+        wgpu::Backend::Metal => "Metal",
+        wgpu::Backend::BrowserWebGpu => "WebGPU",
+        _ => "wgpu",
+    }
+}
+
+pub(crate) struct GpuOutput {
+    pub target: Target,
+    pub config: wgpu::SurfaceConfiguration,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
 }
 
 pub(crate) async fn open_output(
@@ -264,11 +293,15 @@ pub(crate) async fn open_output(
         })
         .await?;
     let info = adapter.get_info();
+    let _ = ACTIVE_BACKEND.set(backend_label(info.backend));
     println!("gpu: {} ({:?})", info.name, info.backend);
 
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("rustclient"),
+            // Ask for what this adapter actually offers: old GL/DX11 GPUs (e.g. Intel HD 4000)
+            // report 0 compute workgroups, and the wgpu defaults would fail validation.
+            required_limits: adapter.limits(),
             ..Default::default()
         })
         .await?;
@@ -407,6 +440,24 @@ impl Renderer {
         scene: &Scene,
         map: &MapState,
     ) -> Result<Self, Box<dyn Error>> {
+        let (target, config, device, queue) = open_output(output).await?;
+        Self::from_gpu(
+            GpuOutput {
+                target,
+                config,
+                device,
+                queue,
+            },
+            scene,
+            map,
+        )
+    }
+
+    pub(crate) fn from_gpu(
+        gpu: GpuOutput,
+        scene: &Scene,
+        map: &MapState,
+    ) -> Result<Self, Box<dyn Error>> {
         let Scene {
             mesh,
             images,
@@ -415,7 +466,12 @@ impl Renderer {
             gamma,
         } = scene;
 
-        let (target, config, device, queue) = open_output(output).await?;
+        let GpuOutput {
+            target,
+            config,
+            device,
+            queue,
+        } = gpu;
 
         let depth_view = create_depth_view(&device, &config);
 
@@ -497,43 +553,44 @@ impl Renderer {
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
         });
 
-        let (filter, mipmap, anisotropy_clamp) =
-            if map.settings.borrow().get("gl_texture_filter") == "1" {
-                (
-                    wgpu::FilterMode::Linear,
-                    wgpu::MipmapFilterMode::Linear,
-                    ANISOTROPY,
-                )
-            } else {
-                (
-                    wgpu::FilterMode::Nearest,
-                    wgpu::MipmapFilterMode::Nearest,
-                    1,
-                )
-            };
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("world"),
+        let texture_filter = map.settings.borrow().get("gl_texture_filter") != "0";
+        let sampler_linear = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world linear"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: filter,
-            min_filter: filter,
-            mipmap_filter: mipmap,
-            anisotropy_clamp,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: ANISOTROPY,
+            ..Default::default()
+        });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("world nearest"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            anisotropy_clamp: 1,
             ..Default::default()
         });
 
-        let texture_bind_groups = images
-            .iter()
-            .map(|image| {
-                let levels = image.levels.each_ref().map(Vec::as_slice);
-                let view = upload_levels(
-                    &device,
-                    &queue,
-                    &image.name,
-                    [image.width, image.height],
-                    &levels,
-                );
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let mut texture_bind_groups_linear = Vec::with_capacity(images.len());
+        let mut texture_bind_groups_nearest = Vec::with_capacity(images.len());
+        for image in images {
+            let levels = image.levels.each_ref().map(Vec::as_slice);
+            let view = upload_levels(
+                &device,
+                &queue,
+                &image.name,
+                [image.width, image.height],
+                &levels,
+            );
+            for (groups, sampler) in [
+                (&mut texture_bind_groups_linear, &sampler_linear),
+                (&mut texture_bind_groups_nearest, &sampler_nearest),
+            ] {
+                groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(&image.name),
                     layout: &texture_layout,
                     entries: &[
@@ -543,12 +600,12 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&sampler),
+                            resource: wgpu::BindingResource::Sampler(sampler),
                         },
                     ],
-                })
-            })
-            .collect();
+                }));
+            }
+        }
 
         let entity_stride = (size_of::<EntityUniform>() as u32)
             .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment)
@@ -691,7 +748,13 @@ impl Renderer {
             entity_buffer,
             entity_bind_group,
             entity_stride,
-            texture_bind_groups,
+            texture_bind_groups_linear,
+            texture_bind_groups_nearest,
+            texture_filter,
+            gamma_params: {
+                let s = map.settings.borrow();
+                (s.number("gamma"), s.number("brightness"))
+            },
             masked_textures: images.iter().map(|image| image.masked).collect(),
             vertex_buffer,
             index_buffer,
@@ -718,6 +781,41 @@ impl Renderer {
 
     pub fn set_vsync(&mut self, enabled: bool) {
         set_vsync(&self.target, &self.device, &mut self.config, enabled);
+    }
+
+    pub fn set_texture_filter(&mut self, linear: bool) {
+        self.texture_filter = linear;
+    }
+
+    pub fn set_gamma(&mut self, gamma: f32, brightness: f32) {
+        if (self.gamma_params.0 - gamma).abs() < 1e-4
+            && (self.gamma_params.1 - brightness).abs() < 1e-4
+        {
+            return;
+        }
+        self.gamma_params = (gamma, brightness);
+        let tables = GammaTables::adjusted(gamma, brightness);
+        self.lightmap.uniform.scale = [tables.light_scale, 0, 0, 0];
+        self.lightmap.uniform.table = tables.light.map(u32::from);
+        self.lightmap.built_with = None;
+        self.studio.set_gamma(&self.queue, &tables);
+    }
+
+    fn texture_bind_groups(&self) -> &[wgpu::BindGroup] {
+        if self.texture_filter {
+            &self.texture_bind_groups_linear
+        } else {
+            &self.texture_bind_groups_nearest
+        }
+    }
+
+    pub(crate) fn into_gpu(self) -> GpuOutput {
+        GpuOutput {
+            target: self.target,
+            config: self.config,
+            device: self.device,
+            queue: self.queue,
+        }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -805,6 +903,10 @@ impl Renderer {
         if let Some((rgba, atlas_size, revision)) = input.overview_atlas {
             self.hud
                 .set_overview(&self.device, &self.queue, rgba, atlas_size, revision);
+        }
+        if let Some((rgba, atlas_size, revision)) = input.avatar_atlas {
+            self.hud
+                .set_avatars(&self.device, &self.queue, rgba, atlas_size, revision);
         }
         self.hud
             .prepare(&self.device, &self.queue, self.size(), input.hud);
@@ -1108,7 +1210,7 @@ impl Renderer {
                 continue;
             }
             let frame = self.animations.frame(*texture, seconds, false);
-            pass.set_bind_group(1, &self.texture_bind_groups[frame], &[]);
+            pass.set_bind_group(1, &self.texture_bind_groups()[frame], &[]);
             pass.draw_indexed(range.clone(), 0, 0..1);
         }
         for (texture, range, bucket) in &self.pvs_draws {
@@ -1116,7 +1218,7 @@ impl Renderer {
                 continue;
             }
             let frame = self.animations.frame(*texture, seconds, false);
-            pass.set_bind_group(1, &self.texture_bind_groups[frame], &[]);
+            pass.set_bind_group(1, &self.texture_bind_groups()[frame], &[]);
             pass.draw_indexed(range.clone(), 0, 0..1);
         }
         if self
@@ -1137,7 +1239,7 @@ impl Renderer {
                 continue;
             }
             let frame = self.animations.frame(*texture, seconds, false);
-            pass.set_bind_group(1, &self.texture_bind_groups[frame], &[]);
+            pass.set_bind_group(1, &self.texture_bind_groups()[frame], &[]);
             pass.draw_indexed(range.clone(), 0, 0..1);
         }
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -1183,7 +1285,7 @@ impl Renderer {
     ) {
         for batch in batches {
             let texture = self.animations.frame(batch.texture, seconds, alternate);
-            pass.set_bind_group(1, &self.texture_bind_groups[texture], &[]);
+            pass.set_bind_group(1, &self.texture_bind_groups()[texture], &[]);
             pass.draw_indexed(batch.indices.clone(), 0, 0..1);
         }
     }

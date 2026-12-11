@@ -240,7 +240,7 @@ impl StudioRenderer {
         let gamma_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("studio light gamma"),
             contents: bytemuck::cast_slice(&gamma.light.map(u32::from)),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment);
         let instance_stride = (size_of::<InstanceUniform>() as u64).div_ceil(alignment) * alignment;
@@ -378,6 +378,14 @@ impl StudioRenderer {
             slots,
             models,
         }
+    }
+
+    pub fn set_gamma(&self, queue: &wgpu::Queue, gamma: &GammaTables) {
+        queue.write_buffer(
+            &self.gamma_buffer,
+            0,
+            bytemuck::cast_slice(&gamma.light.map(u32::from)),
+        );
     }
 
     /// Uploads this frame's poses and lights, making room for them first

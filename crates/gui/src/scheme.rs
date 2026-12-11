@@ -180,12 +180,16 @@ impl Scheme {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Localization(HashMap<String, String>);
 
 impl Localization {
     pub fn import(&mut self, root: &Value) {
         self.0.extend(strings(root.root().get("Tokens")));
+    }
+
+    pub fn insert(&mut self, key: &str, value: &str) {
+        self.0.insert(key.trim_start_matches('#').to_ascii_lowercase(), value.to_owned());
     }
 
     pub fn resolve<'a>(&'a self, label: &'a str) -> &'a str {

@@ -8,16 +8,20 @@ mod camera;
 mod decals;
 mod demo_player;
 mod demo_record;
+mod discord_rpc;
 mod dlights;
 mod effects;
 mod entity_tracks;
+mod fastdl;
 mod freetype;
 mod game_files;
 mod gamma;
 mod gui_renderer;
 mod hud;
+mod hud_preview;
 mod hud_sprites;
 mod impacts;
+mod kill_feed;
 mod light_styles;
 mod lightmaps;
 mod live;
@@ -35,7 +39,10 @@ mod render_fx;
 mod renderer;
 mod rgba_texture;
 mod server_browser;
+mod server_commands;
 mod settings;
+#[cfg(target_os = "linux")]
+mod single_instance;
 mod sky;
 mod sound;
 mod spray;
@@ -88,30 +95,56 @@ const CHECK_FRAMES: u32 = 120;
 const STANDING_VIEW_HEIGHT: f32 = 17.0;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).eq(["--register-url-handlers"]) {
+        return match discord_rpc::register_launch_handler() {
+            Ok(()) => {
+                println!("Registered RustClient URL handlers.");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Discord invite registration failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let mut path = None;
     let mut connect = None;
     let mut game_dir = None;
     let mut menu = false;
     let mut hover = None;
-    let mut options = Options {
-        settings: Default::default(),
-        window: None,
-        options_tab: None,
-        menu_size: None,
-        ui_scale: None,
-        dump_models: false,
-        check: false,
-        shot: None,
-        view: None,
-        start: 0.0,
-        fire: false,
-    };
+    let mut options = Options::default();
     let mut args = std::env::args().skip(1);
     let mut bad = false;
     let mut no_vsync = false;
+    let mut language = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--menu" => menu = true,
+            #[cfg(target_os = "linux")]
+            "--discord-launch" => {
+                options.discord_launch = args
+                    .next()
+                    .is_some_and(|url| discord_rpc::is_launch_url(&url));
+                bad |= !options.discord_launch;
+            }
+            #[cfg(target_os = "linux")]
+            "--rustclient-url" => {
+                let Some(url) = args.next() else {
+                    // Desktop launchers omit the %u field when opened from the app grid.
+                    menu = true;
+                    continue;
+                };
+                if discord_rpc::is_launch_url(&url) {
+                    options.discord_launch = true;
+                    continue;
+                }
+                match discord_rpc::parse_client_url(&url) {
+                    Some(Some(address)) => connect = Some(address.to_string()),
+                    Some(None) => menu = true,
+                    None => bad = true,
+                }
+            }
             "--hover" => {
                 hover = args.next().and_then(|value| value.parse::<usize>().ok());
                 bad |= hover.is_none();
@@ -123,6 +156,10 @@ fn main() -> ExitCode {
             "--game-dir" => {
                 game_dir = args.next();
                 bad |= game_dir.is_none();
+            }
+            "--lang" => {
+                language = args.next().filter(|code| !code.starts_with("--"));
+                bad |= language.is_none();
             }
             "--novsync" => no_vsync = true,
             "--window" => {
@@ -172,6 +209,7 @@ fn main() -> ExitCode {
         }
     }
 
+    bad |= options.discord_launch && (path.is_some() || connect.is_some() || options.check);
     bad |= (options.window.is_some() || options.menu_size.is_some() || options.ui_scale.is_some())
         && (!options.check || path.is_some() || connect.is_some());
     if options.options_tab.is_some() {
@@ -183,7 +221,41 @@ fn main() -> ExitCode {
                 .is_some_and(|window| !matches!(window, menu::UtilityKind::Options));
         options.window = Some(menu::UtilityKind::Options);
     }
-    options.settings = settings::Settings::load(no_vsync);
+    options.settings = settings::Settings::load(
+        no_vsync,
+        language.as_deref().or(options.check.then_some("en")),
+    );
+    if let Some(code) = language {
+        let settings = options.settings.borrow();
+        if settings.i18n.requested() != "auto"
+            && settings.i18n.active_code() != settings.i18n.requested()
+        {
+            eprintln!("Unknown interface language: {code}");
+            bad = true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let _instance_lock = if !bad && !options.check {
+        match single_instance::acquire() {
+            Ok(single_instance::Acquire::Primary(lock)) => Some(lock),
+            Ok(single_instance::Acquire::AlreadyRunning) => {
+                single_instance::show_already_running();
+                return ExitCode::SUCCESS;
+            }
+            Err(error) => {
+                eprintln!("Could not enforce single-instance mode: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    if !bad && !options.check {
+        let game_dir = game_dir.as_deref().map(std::path::Path::new);
+        if let Err(error) = steam::initialize_for_client(game_dir) {
+            eprintln!("Steam integration unavailable: {error}");
+        }
+    }
     let result = match (bad, path, connect) {
         (false, None, None) => run_menu(game_dir.as_deref(), hover, &options),
         (false, None, Some(address)) if !menu && hover.is_none() => {
@@ -194,7 +266,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|keyboard|mouse|audio|video|voice] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [--lang CODE] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|controls|keyboard|mouse|audio|video|voice|game|hud|crosshair|other|language|windows] | --connect IP:PORT] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -212,8 +284,9 @@ fn main() -> ExitCode {
 fn menu_files(game_dir: Option<&str>) -> Result<GameFiles, Box<dyn Error>> {
     let game_dir = match game_dir {
         Some(path) => path.into(),
-        None => std::path::PathBuf::from(std::env::var_os("HOME").ok_or("HOME is unset")?)
-            .join(".steam/steam/steamapps/common/Half-Life/cstrike"),
+        None => {
+            steam::default_game_dir().ok_or("Could not find a Steam install; pass --game-dir")?
+        }
     };
     Ok(GameFiles::for_game_dir(&game_dir))
 }
@@ -258,8 +331,10 @@ fn run_live(
     run_map(&path, files, Some(player), Some(live), options)
 }
 
+#[derive(Default)]
 struct Options {
     settings: settings::Client,
+    discord_launch: bool,
     window: Option<menu::UtilityKind>,
     options_tab: Option<usize>,
     menu_size: Option<[u32; 2]>,
@@ -380,12 +455,15 @@ fn load_map(
 ) -> Result<Option<LoadedMap>, Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let map = Bsp::parse(&data)?;
-    let gamma = {
+    let (gamma, hd_models, custom_addons) = {
         let settings = options.settings.borrow();
-        GammaTables::adjusted(settings.number("gamma"), settings.number("brightness"))
+        (
+            GammaTables::adjusted(settings.number("gamma"), settings.number("brightness")),
+            settings.get("cl_hdmodels") == "1",
+            settings.get("cl_allowdownload") == "1",
+        )
     };
-    let images = textures::load(&map, files, &gamma.texture)?;
-    let sky = SkyBox::load(&map, files);
+    let files = &files.with_content_flags(hd_models, custom_addons);
     let entity_list = bsp::parse_entities(&map.entities_text());
     let light_styles = LightStyles::for_map(&entity_list);
     // A demo's server places the entities; the map's own are left out.
@@ -395,44 +473,88 @@ fn load_map(
         None => BrushEntities::spawn(&entity_list, &map.models()?),
     };
     let tex_infos = map.tex_infos()?;
-
-    let mut parts = vec![Outlines::world(&map)?];
-    for entity in &entities.list {
-        parts.push(entity_outlines(&map, entity, &tex_infos, &images)?);
-    }
-    let (outlines, part_faces) = mesh::concat(parts);
-    let lightmaps = LightmapAtlas::build(&map, &outlines, &tex_infos)?;
-    let mesh = Mesh::build(&outlines, &part_faces, &tex_infos, &images, &lightmaps)?;
     let camera = match &options.view {
         Some(view) => Camera { ..*view },
         None => spawn_camera(&map),
     };
-    let world_light = WorldLight::build(&map, &entity_list)?;
-    let mut studio = StudioScene::spawn(spawned_entities, files, &world_light);
-    let mut sprites = SpriteScene::spawn(spawned_entities, files);
-    let mut demo = demo;
-    if let Some(demo) = &mut demo {
-        demo.load_models(files, &entities, &mut studio, &mut sprites);
-    }
-    let mut effects = Effects::load(files, &mut studio, &mut sprites);
-    effects.decals.bind_map(&map)?;
-    {
-        let settings = options.settings.borrow();
-        effects.decals.ensure_spray(
-            files,
-            &mut sprites,
-            &settings.get("cl_logofile"),
-            &settings.get("cl_logocolor"),
-        );
-    }
-    if !options.check {
-        let mut sound = Sound::start(files.clone());
-        if demo.is_none() && live.is_none() {
-            sound.start_map_ambience(&entity_list);
+
+    let (
+        (images, outlines, lightmaps, mesh),
+        sky,
+        world_light,
+        mut studio,
+        sprites,
+        effects,
+        weapons,
+        demo,
+    ) = std::thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+        let map_ref = &map;
+        let entities_ref = &entities;
+        let tex_infos_ref = &tex_infos;
+        let gamma_tex = &gamma.texture;
+
+        let geometry_task = scope.spawn(move || -> Result<_, String> {
+            let images = textures::load(map_ref, files, gamma_tex).map_err(|e| e.to_string())?;
+            let mut parts = vec![Outlines::world(map_ref).map_err(|e| e.to_string())?];
+            for entity in &entities_ref.list {
+                parts.push(
+                    entity_outlines(map_ref, entity, tex_infos_ref, &images)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            let (outlines, part_faces) = mesh::concat(parts);
+            let lightmaps = LightmapAtlas::build(map_ref, &outlines, tex_infos_ref)
+                .map_err(|e| e.to_string())?;
+            let mesh = Mesh::build(&outlines, &part_faces, tex_infos_ref, &images, &lightmaps)
+                .map_err(|e| e.to_string())?;
+            Ok((images, outlines, lightmaps, mesh))
+        });
+
+        let sky_task = scope.spawn(move || SkyBox::load(map_ref, files));
+
+        let world_light = WorldLight::build(&map, &entity_list)?;
+        let mut studio = StudioScene::spawn(spawned_entities, files, &world_light);
+        let mut sprites = SpriteScene::spawn(spawned_entities, files);
+        let mut demo = demo;
+        if let Some(demo) = &mut demo {
+            demo.load_models(files, &entities, &mut studio, &mut sprites);
         }
-        effects.sound = Some(sound);
-    }
-    let weapons = demo.is_none().then(|| Weapons::load(files, &mut studio));
+        let mut effects = Effects::load(files, &mut studio, &mut sprites);
+        effects.decals.bind_map(&map)?;
+        {
+            let settings = options.settings.borrow();
+            effects.decals.ensure_spray(
+                files,
+                &mut sprites,
+                &settings.get("cl_logofile"),
+                &settings.get("cl_logocolor"),
+            );
+        }
+        if !options.check {
+            let mut sound =
+                Sound::start(files.clone(), options.settings.borrow().get("audio_output"));
+            if demo.is_none() && live.is_none() {
+                sound.start_map_ambience(&entity_list);
+            }
+            effects.sound = Some(sound);
+        }
+        let weapons = demo.is_none().then(|| Weapons::load(files, &mut studio));
+
+        let geometry = geometry_task
+            .join()
+            .map_err(|_| "map geometry loader panicked")??;
+        let sky = sky_task.join().map_err(|_| "skybox loader panicked")?;
+        Ok((
+            geometry,
+            sky,
+            world_light,
+            studio,
+            sprites,
+            effects,
+            weapons,
+            demo,
+        ))
+    })?;
     println!(
         "sprites: {} entities, {} models",
         sprites.entities.len(),
@@ -546,6 +668,10 @@ fn spawn_camera(map: &Bsp) -> Camera {
         };
     };
 
+    camera_at_spawn(spawn)
+}
+
+fn camera_at_spawn(spawn: &bsp::Entity) -> Camera {
     let origin = Vec3::from_array(spawn.origin().unwrap_or_default());
     let yaw = spawn
         .get("angles")

@@ -1,0 +1,16 @@
+name: Validate translations
+
+on:
+  pull_request:
+    paths:
+      - "crates/i18n/**"
+      - "crowdin.yml"
+
+jobs:
+  i18n:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run i18n validation tests
+        run: cargo test -p i18n

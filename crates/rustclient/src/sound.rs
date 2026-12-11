@@ -4,7 +4,7 @@
 //! through `pacat`, `pw-cat` or `aplay`, whichever is there; without
 //! one the game is silent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -286,6 +286,8 @@ impl Dsp {
 
 struct Shared {
     voices: Vec<Voice>,
+    /// Continuous per-player voice chat FIFOs (already resampled to `OUTPUT_RATE`).
+    voice_streams: HashMap<usize, VecDeque<f32>>,
     listener: Vec3,
     right: Vec3,
     volume: Option<f32>,
@@ -301,6 +303,7 @@ impl Default for Shared {
     fn default() -> Self {
         Self {
             voices: Vec::new(),
+            voice_streams: HashMap::new(),
             listener: Vec3::ZERO,
             right: Vec3::X,
             volume: None,
@@ -326,35 +329,87 @@ pub struct Sound {
     files: GameFiles,
     shared: Arc<Mutex<Shared>>,
     clips: HashMap<String, Option<Arc<Clip>>>,
-    /// The sound server's process, kept so it lives as long as we do.
-    _output: Option<Child>,
+    output: Option<Output>,
+    device: String,
+    next_default_backend: usize,
+}
+
+struct Output {
+    child: Child,
+    mixer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(mixer) = self.mixer.take() {
+            let _ = mixer.join();
+        }
+    }
 }
 
 impl Sound {
-    /// Starts the mix. Without a way out the sounds are still tracked,
-    /// only nothing is heard.
-    pub fn start(files: GameFiles) -> Self {
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        let output = spawn_output();
-        let output = match output {
-            Some(mut child) => {
-                let stdin = child.stdin.take();
-                if let Some(stdin) = stdin {
-                    let shared = shared.clone();
-                    std::thread::spawn(move || mix_thread(&shared, stdin));
-                }
-                Some(child)
-            }
-            None => {
-                eprintln!("sound: no pacat, pw-cat or aplay found; playing silently");
-                None
-            }
-        };
-        Sound {
+    pub fn start(files: GameFiles, device: &str) -> Self {
+        let mut sound = Self {
             files,
-            shared,
+            shared: Arc::new(Mutex::new(Shared::default())),
             clips: HashMap::new(),
-            _output: output,
+            output: None,
+            device: device.to_owned(),
+            next_default_backend: 0,
+        };
+        sound.open_output(device);
+        sound.update_output(device);
+        sound
+    }
+
+    /// Switches the playback stream while keeping the mix and its queued sounds.
+    pub fn update_output(&mut self, device: &str) {
+        if self.device != device {
+            self.output = None;
+            self.device = device.to_owned();
+            self.next_default_backend = 0;
+            self.open_output(device);
+        }
+        if self.output.as_mut().is_some_and(|output| {
+            output.child.try_wait().ok().flatten().is_some()
+                || output
+                    .mixer
+                    .as_ref()
+                    .is_some_and(|mixer| mixer.is_finished())
+        }) {
+            self.output = None;
+            if !device.is_empty() && self.next_default_backend == 0 {
+                eprintln!("sound: output {device} unavailable, using the system default");
+            }
+        }
+        while self.output.is_none() && self.next_default_backend < OUTPUT_BACKENDS.len() {
+            let index = self.next_default_backend;
+            self.next_default_backend += 1;
+            self.open_backend(OUTPUT_BACKENDS[index], "");
+        }
+    }
+
+    fn open_output(&mut self, device: &str) {
+        if !device.is_empty() {
+            let (program, target) = output_target(device);
+            self.open_backend(program, target);
+            if self.output.is_none() {
+                eprintln!("sound: output {device} unavailable, using the system default");
+            }
+        }
+    }
+
+    fn open_backend(&mut self, program: &str, device: &str) {
+        if let Ok(mut child) = output_command(program, device).spawn() {
+            let stdin = child.stdin.take().expect("audio output has a piped stdin");
+            let shared = Arc::clone(&self.shared);
+            let mixer = std::thread::spawn(move || mix_thread(&shared, stdin));
+            self.output = Some(Output {
+                child,
+                mixer: Some(mixer),
+            });
         }
     }
 
@@ -384,28 +439,64 @@ impl Sound {
         }
     }
 
-    /// Short tone for the Options → Voice microphone test button.
+    /// Options → Audio microphone test: continuously captures from the mic,
+    /// updates the live volume meter, and loops audio back until `stop_mic_test()`
+    /// is called (falling back to a short tone if no capture tool is available).
     pub fn play_mic_test(&self) {
-        let rate = OUTPUT_RATE;
-        let samples: Vec<f32> = (0..rate as usize / 4)
-            .map(|i| {
-                let t = i as f32 / rate as f32;
-                (t * 880.0 * std::f32::consts::TAU).sin() * (1.0 - t * 4.0).clamp(0.0, 1.0) * 0.35
-            })
-            .collect();
-        let clip = Arc::new(Clip { rate, samples, loop_range: None });
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.push_voice(Voice {
-                clip,
-                position: 0.0,
-                step: 1.0,
-                entity: 0,
-                channel: -1,
-                origin: None,
-                volume: 1.0,
-                attenuation: 0.0,
-            });
-        }
+        let shared = Arc::clone(&self.shared);
+        let running = crate::voice::begin_mic_test_flag();
+        std::thread::spawn(move || {
+            if let Some(mic) = crate::voice::MicCapture::start() {
+                let mut pcm = Vec::with_capacity(crate::voice::STEAM_VOICE_FRAME_SAMPLES * 4);
+                let mut smoothed = 0.0f32;
+                while running.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    pcm.clear();
+                    mic.drain_samples(&mut pcm);
+                    if !pcm.is_empty() {
+                        let gain = crate::voice::mic_test_gain();
+                        crate::voice::VoiceChat::apply_transmit_gain(&mut pcm, gain);
+                        let peak = pcm
+                            .iter()
+                            .map(|&s| (f32::from(s) / 32768.0).abs())
+                            .fold(0.0f32, f32::max);
+                        smoothed = if peak > smoothed {
+                            peak
+                        } else {
+                            smoothed * 0.82 + peak * 0.18
+                        };
+                        crate::voice::set_mic_test_level(smoothed);
+                        append_voice_pcm(
+                            &shared,
+                            usize::MAX,
+                            &pcm,
+                            crate::voice::STEAM_VOICE_RATE,
+                            (OUTPUT_RATE as usize * 35) / 100,
+                        );
+                    } else {
+                        smoothed *= 0.85;
+                        crate::voice::set_mic_test_level(smoothed);
+                    }
+                }
+                drop(mic);
+                crate::voice::set_mic_test_level(0.0);
+                return;
+            }
+            crate::voice::stop_mic_test();
+            let clip = Arc::new(test_tone());
+            if let Ok(mut shared) = shared.lock() {
+                shared.push_voice(Voice {
+                    clip,
+                    position: 0.0,
+                    step: 1.0,
+                    entity: 0,
+                    channel: -1,
+                    origin: None,
+                    volume: 1.0,
+                    attenuation: 0.0,
+                });
+            }
+        });
     }
 
     pub fn set_suit_volume(&self, volume: f32) {
@@ -427,37 +518,12 @@ impl Sound {
         }
     }
 
-    /// Mix a short mono PCM16LE voice burst (Speex decode output or raw).
+    /// Appends decoded mono PCM16LE voice chat samples to the player's
+    /// continuous playback queue, resampled to `OUTPUT_RATE`.
     pub fn play_voice_pcm(&self, player: usize, samples: &[i16], rate: u32) {
-        if samples.is_empty() {
-            return;
-        }
-        let Ok(mut shared) = self.shared.lock() else {
-            return;
-        };
-        let scale = shared.voice_scale;
-        if scale <= 0.0 {
-            return;
-        }
-        let clip = Arc::new(Clip {
-            rate: rate.max(1),
-            samples: samples.iter().map(|&s| s as f32 / 32768.0).collect(),
-                loop_range: None,
-        });
-        let step = f64::from(clip.rate) / f64::from(OUTPUT_RATE);
-        shared
-            .voices
-            .retain(|voice| voice.entity != player || voice.channel != -1);
-        shared.push_voice(Voice {
-            clip,
-            position: 0.0,
-            step,
-            entity: player,
-            channel: -1,
-            origin: None,
-            volume: scale,
-            attenuation: 0.0,
-        });
+        // Cap live voice per player to ~350 ms to avoid unbounded lag.
+        let max_queued = (OUTPUT_RATE as usize * 35) / 100;
+        append_voice_pcm(&self.shared, player, samples, rate, max_queued);
     }
 
     /// Plays `sound/<name>`. `pitch` is in percent, 100 for the
@@ -507,12 +573,18 @@ impl Sound {
         volume: Option<f32>,
         pitch: Option<i32>,
     ) -> bool {
-        let Some(clip) = self.clip(name) else { return false };
-        let Ok(mut shared) = self.shared.lock() else { return false };
+        let Some(clip) = self.clip(name) else {
+            return false;
+        };
+        let Ok(mut shared) = self.shared.lock() else {
+            return false;
+        };
         let gain = volume.map(|volume| volume * bus_scale(name, &shared));
         let Some(index) = shared.voices.iter().position(|voice| {
             voice.entity == entity && voice.channel == channel && Arc::ptr_eq(&voice.clip, &clip)
-        }) else { return false };
+        }) else {
+            return false;
+        };
         if stop {
             shared.voices.remove(index);
         } else {
@@ -532,12 +604,18 @@ impl Sound {
             if entity.class_name() != Some("ambient_generic") {
                 continue;
             }
-            let flags = entity.get("spawnflags").and_then(|flags| flags.parse::<u32>().ok()).unwrap_or(0);
+            let flags = entity
+                .get("spawnflags")
+                .and_then(|flags| flags.parse::<u32>().ok())
+                .unwrap_or(0);
             // Only active, looping ambient entities start as the map loads.
             if flags & ((1 << 4) | (1 << 5)) != 0 {
                 continue;
             }
-            let Some(name) = entity.get("message").filter(|name| !name.is_empty() && !name.starts_with('!')) else {
+            let Some(name) = entity
+                .get("message")
+                .filter(|name| !name.is_empty() && !name.starts_with('!'))
+            else {
                 continue;
             };
             let attenuation = if flags & 1 != 0 {
@@ -551,12 +629,23 @@ impl Sound {
             } else {
                 1.25
             };
-            let volume = entity.get("health").and_then(|value| value.parse::<f32>().ok()).unwrap_or(0.0);
-            let pitch = entity.get("pitch").and_then(|value| value.parse::<i32>().ok())
-                .filter(|pitch| *pitch > 0).unwrap_or(100);
+            let volume = entity
+                .get("health")
+                .and_then(|value| value.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            let pitch = entity
+                .get("pitch")
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|pitch| *pitch > 0)
+                .unwrap_or(100);
             self.play(
-                name, usize::MAX - index, channel::STATIC,
-                entity.origin().map(Vec3::from_array), (volume / 10.0).clamp(0.0, 1.0), attenuation, pitch,
+                name,
+                usize::MAX - index,
+                channel::STATIC,
+                entity.origin().map(Vec3::from_array),
+                (volume / 10.0).clamp(0.0, 1.0),
+                attenuation,
+                pitch,
             );
         }
     }
@@ -586,13 +675,75 @@ impl Sound {
     }
 }
 
-/// The first player there is for raw 16-bit stereo samples.
-fn spawn_output() -> Option<Child> {
+const OUTPUT_BACKENDS: [&str; 3] = ["pacat", "pw-cat", "aplay"];
+
+fn output_target(device: &str) -> (&str, &str) {
+    if let Some(pcm) = device.strip_prefix("alsa:") {
+        ("aplay", pcm)
+    } else {
+        ("pacat", device)
+    }
+}
+
+fn test_tone() -> Clip {
+    let samples = (0..OUTPUT_RATE / 4)
+        .map(|i| {
+            let t = i as f32 / OUTPUT_RATE as f32;
+            (t * 880.0 * std::f32::consts::TAU).sin() * (1.0 - t * 4.0).clamp(0.0, 1.0) * 0.35
+        })
+        .collect();
+    Clip {
+        rate: OUTPUT_RATE,
+        samples,
+        loop_range: None,
+    }
+}
+
+/// Plays a short sample on a separate stream so the game mix stays on its current output.
+pub fn test_playback(files: &GameFiles, device: &str, volume: f32) -> bool {
+    let clip = files
+        .find("sound/radio/go.wav")
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|data| read_wav(&data))
+        .filter(|clip| clip.rate > 0 && !clip.samples.is_empty())
+        .unwrap_or_else(test_tone);
+
+    let mut stereo = Vec::new();
+    let step = f64::from(clip.rate) / f64::from(OUTPUT_RATE);
+    let mut position = 0.0;
+    while let Some(&sample) = clip.samples.get(position as usize) {
+        let pcm = (sample * volume.clamp(0.0, 1.0) * f32::from(i16::MAX)) as i16;
+        let bytes = pcm.to_le_bytes();
+        stereo.extend_from_slice(&bytes);
+        stereo.extend_from_slice(&bytes);
+        position += step;
+    }
+
+    let play = |program, target| {
+        let Ok(mut child) = output_command(program, target).spawn() else {
+            return false;
+        };
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(&stereo).is_ok());
+        let exited = child.wait().is_ok_and(|status| status.success());
+        written && exited
+    };
+    if device.is_empty() {
+        OUTPUT_BACKENDS.into_iter().any(|program| play(program, ""))
+    } else {
+        let (program, target) = output_target(device);
+        play(program, target)
+    }
+}
+
+fn output_command(program: &str, device: &str) -> Command {
     let rate = OUTPUT_RATE.to_string();
-    let candidates: [(&str, Vec<&str>); 3] = [
-        (
-            "pacat",
-            vec![
+    let mut command = Command::new(program);
+    match program {
+        "pacat" => {
+            command.args([
                 "--raw",
                 "--format=s16le",
                 "--channels=2",
@@ -600,11 +751,13 @@ fn spawn_output() -> Option<Child> {
                 &rate,
                 "--latency-msec=40",
                 "--client-name=rustclient",
-            ],
-        ),
-        (
-            "pw-cat",
-            vec![
+            ]);
+            if !device.is_empty() {
+                command.arg(format!("--device={device}"));
+            }
+        }
+        "pw-cat" => {
+            command.args([
                 "--playback",
                 "--format=s16",
                 "--channels=2",
@@ -612,11 +765,13 @@ fn spawn_output() -> Option<Child> {
                 &rate,
                 "--latency=40ms",
                 "-",
-            ],
-        ),
-        (
-            "aplay",
-            vec![
+            ]);
+        }
+        "aplay" => {
+            if !device.is_empty() {
+                command.args(["-D", device]);
+            }
+            command.args([
                 "-q",
                 "-t",
                 "raw",
@@ -627,21 +782,86 @@ fn spawn_output() -> Option<Child> {
                 "-r",
                 &rate,
                 "--buffer-time=60000",
-            ],
-        ),
-    ];
-    candidates.into_iter().find_map(|(program, args)| {
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            ]);
+        }
+        _ => unreachable!(),
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Lists PulseAudio/PipeWire sinks, or ALSA hardware devices when no sinks are available.
+pub fn list_output_devices() -> Vec<(String, String)> {
+    let mut devices = crate::voice::list_pulse_outputs();
+    if devices.len() == 1
+        && let Ok(out) = Command::new("aplay")
+            .arg("-L")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .ok()
-    })
+            .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            let Some(pcm) = line.strip_prefix("plughw:") else {
+                continue;
+            };
+            let label = lines
+                .peek()
+                .filter(|line| line.starts_with(char::is_whitespace))
+                .map_or(pcm, |line| line.trim());
+            devices.push((label.to_owned(), format!("alsa:{line}")));
+        }
+    }
+    devices
 }
 
 /// Mixes forever; the pipe's back pressure keeps the pace.
+fn append_voice_pcm(
+    shared: &Mutex<Shared>,
+    player: usize,
+    samples: &[i16],
+    rate: u32,
+    max_queued: usize,
+) {
+    if samples.is_empty() || rate == 0 {
+        return;
+    }
+    let Ok(mut shared) = shared.lock() else {
+        return;
+    };
+    if shared.voice_scale <= 0.0 {
+        return;
+    }
+    let queue = shared.voice_streams.entry(player).or_default();
+    if rate == OUTPUT_RATE {
+        for &s in samples {
+            queue.push_back(f32::from(s) / 32768.0);
+        }
+    } else {
+        let ratio = f64::from(rate) / f64::from(OUTPUT_RATE);
+        let out_len = ((samples.len() as f64) / ratio).ceil() as usize;
+        for i in 0..out_len {
+            let src = i as f64 * ratio;
+            let idx = src as usize;
+            let frac = (src - idx as f64) as f32;
+            let a = f32::from(*samples.get(idx).unwrap_or(&0)) / 32768.0;
+            let b =
+                f32::from(*samples.get(idx + 1).unwrap_or(samples.last().unwrap_or(&0))) / 32768.0;
+            queue.push_back(a + (b - a) * frac);
+        }
+    }
+    if queue.len() > max_queued {
+        let excess = queue.len() - max_queued;
+        queue.drain(..excess);
+    }
+}
+
 fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
     let mut mix = vec![0.0f32; CHUNK * 2];
     let mut bytes = vec![0u8; CHUNK * 4];
@@ -669,9 +889,25 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
                     mix[frame * 2] += sample * left_gain;
                     mix[frame * 2 + 1] += sample * right_gain;
                 }
-                voice.clip.loop_range.is_some() || (voice.position as usize) < voice.clip.samples.len()
+                voice.clip.loop_range.is_some()
+                    || (voice.position as usize) < voice.clip.samples.len()
             });
             shared.dsp.process(&mut mix);
+            // Mix voice chat after room DSP so VoIP stays dry and intelligible.
+            let voice_gain = shared.voice_scale * volume;
+            if voice_gain > 0.0 && !shared.voice_streams.is_empty() {
+                shared.voice_streams.retain(|_, queue| {
+                    for frame in 0..CHUNK {
+                        let Some(sample) = queue.pop_front() else {
+                            break;
+                        };
+                        let s = sample * voice_gain;
+                        mix[frame * 2] += s;
+                        mix[frame * 2 + 1] += s;
+                    }
+                    !queue.is_empty()
+                });
+            }
             if !shared.high_quality {
                 // Cheap low-pass for `hisound 0`: average neighbouring frames.
                 for frame in 1..CHUNK {
@@ -766,7 +1002,9 @@ fn read_wav(data: &[u8]) -> Option<Clip> {
                 let mut children = &body[4..];
                 while children.len() >= 8 {
                     let len = u32::from_le_bytes(children[4..8].try_into().ok()?) as usize;
-                    let Some(chunk) = children.get(8..8 + len) else { break };
+                    let Some(chunk) = children.get(8..8 + len) else {
+                        break;
+                    };
                     if &children[..4] == b"ltxt" && chunk.len() >= 12 && &chunk[8..12] == b"mark" {
                         let id = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
                         let length = u32::from_le_bytes(chunk[4..8].try_into().ok()?) as usize;
@@ -809,7 +1047,11 @@ fn read_wav(data: &[u8]) -> Option<Clip> {
             .min(samples.len());
         (start < end).then_some(start..end)
     });
-    Some(Clip { rate, samples, loop_range })
+    Some(Clip {
+        rate,
+        samples,
+        loop_range,
+    })
 }
 
 #[cfg(test)]
@@ -863,10 +1105,18 @@ mod tests {
         let clip = Arc::new(read_wav(&data).unwrap());
         assert_eq!(clip.loop_range, Some(1..3));
         let mut voice = Voice {
-            clip, position: 0.0, step: 1.0, entity: 3, channel: channel::STATIC,
-            origin: None, volume: 1.0, attenuation: 0.0,
+            clip,
+            position: 0.0,
+            step: 1.0,
+            entity: 3,
+            channel: channel::STATIC,
+            origin: None,
+            volume: 1.0,
+            attenuation: 0.0,
         };
-        let samples = (0..6).map(|_| voice.next_sample().unwrap()).collect::<Vec<_>>();
+        let samples = (0..6)
+            .map(|_| voice.next_sample().unwrap())
+            .collect::<Vec<_>>();
         assert_eq!(samples, [0.0, 0.25, 0.5, 0.25, 0.5, 0.25]);
     }
 
@@ -877,22 +1127,35 @@ mod tests {
             samples: vec![0.5; 12],
             loop_range: Some(4..12),
         });
-        let files = GameFiles::for_game_dir(std::path::Path::new("/nonexistent/rustclient-sound-test"));
+        let files =
+            GameFiles::for_game_dir(std::path::Path::new("/nonexistent/rustclient-sound-test"));
         let name = "ambience/loop.wav";
         let mut sound = Sound {
             files,
             shared: Arc::new(Mutex::new(Shared::default())),
             clips: HashMap::from([(name.into(), Some(clip))]),
-            _output: None,
+            output: None,
+            device: String::new(),
+            next_default_backend: 0,
         };
         for entity in [17, 18] {
-            sound.play(name, entity, channel::STATIC, None, 1.0, ATTENUATION_NORMAL, 100);
+            sound.play(
+                name,
+                entity,
+                channel::STATIC,
+                None,
+                1.0,
+                ATTENUATION_NORMAL,
+                100,
+            );
         }
         sound.shared.lock().unwrap().voices[0].position = 6.0;
         assert!(sound.alter(name, 17, channel::STATIC, false, Some(0.4), Some(80)));
         {
             let shared = sound.shared.lock().unwrap();
-            let [changed, untouched] = shared.voices.as_slice() else { panic!("expected two voices") };
+            let [changed, untouched] = shared.voices.as_slice() else {
+                panic!("expected two voices")
+            };
             assert_eq!(changed.position, 6.0);
             assert_eq!(changed.volume, 0.4);
             assert_eq!(changed.step, 0.8);
@@ -902,6 +1165,27 @@ mod tests {
         assert!(sound.alter(name, 17, channel::STATIC, true, None, None));
         assert!(!sound.alter(name, 17, channel::STATIC, true, None, None));
         assert_eq!(sound.shared.lock().unwrap().voices[0].entity, 18);
+    }
+
+    #[test]
+    fn output_command_targets_the_selected_device() {
+        let pulse = output_command("pacat", "alsa_output.usb.Headphones");
+        assert!(
+            pulse
+                .get_args()
+                .any(|arg| arg == "--device=alsa_output.usb.Headphones")
+        );
+
+        let alsa = output_command("aplay", "plughw:CARD=Device,DEV=0");
+        let args: Vec<_> = alsa.get_args().collect();
+        assert_eq!(&args[..2], &["-D", "plughw:CARD=Device,DEV=0"]);
+
+        let default = output_command("pacat", "");
+        assert!(
+            !default
+                .get_args()
+                .any(|arg| arg.to_string_lossy().starts_with("--device"))
+        );
     }
 
     /// Takes a few chunks, then hangs up.

@@ -75,7 +75,7 @@ pub(super) struct AddServer {
     lookup: Option<(Intent, Option<u16>, Receiver<Option<SocketAddr>>)>,
     /// The text of the last search; the results list shows once it is set.
     searched: Option<String>,
-    error: Option<String>,
+    error: Option<Result<String, i18n::Key>>,
     /// Result addresses as drawn, behind the `ROWS + n` ids.
     pub rows: Vec<SocketAddr>,
 }
@@ -86,7 +86,7 @@ impl AddServer {
     pub fn submit(&mut self, intent: Intent, text: &str) -> Option<SocketAddr> {
         self.error = None;
         let Some((host, port)) = split(text) else {
-            self.error = Some("Enter an IP address or host name, optionally with :port.".into());
+            self.error = Some(Err(i18n::Key::ServersInvalidAddress));
             return None;
         };
         if intent == Intent::Find {
@@ -127,7 +127,7 @@ impl AddServer {
             None => PORTS.map(|port| SocketAddr::new(ip, port)).collect(),
         };
         if let Err(error) = self.browser.refresh(&addresses, false) {
-            self.error = Some(error.to_string());
+            self.error = Some(Ok(error.to_string()));
         }
         None
     }
@@ -146,7 +146,7 @@ impl AddServer {
         match answer {
             Some(address) => self.resolved(intent, port, address),
             None => {
-                self.error = Some("That host name could not be resolved.".into());
+                self.error = Some(Err(i18n::Key::ServersHostNotResolved));
                 None
             }
         }
@@ -164,19 +164,26 @@ impl AddServer {
         self.lookup.is_some() || self.browser.refreshing()
     }
 
-    fn status(&self) -> (String, [u8; 4]) {
+    fn status(&self, catalog: &i18n::Catalog) -> (String, [u8; 4]) {
         if let Some(error) = &self.error {
-            return (error.clone(), GOLD);
+            let message = match error {
+                Ok(error) => i18n::tr!(catalog, i18n::Key::ServersRequestFailed, error = error),
+                Err(key) => catalog.t(*key).to_owned(),
+            };
+            return (message, GOLD);
         }
         let found = self.browser.servers.len();
         let text = match &self.searched {
-            _ if self.lookup.is_some() => "Resolving the host name...".into(),
-            None => "IP or host name, e.g. 192.168.0.10:27015. Without a port, \
-                     Find checks 27015-27030."
-                .into(),
-            Some(at) if self.searching() => format!("Searching {at}... {found} found"),
-            Some(at) if found == 0 => format!("No server answered at {at}."),
-            Some(at) => format!("Servers answering at {at}: {found}"),
+            _ if self.lookup.is_some() => catalog.t(i18n::Key::ServersResolvingTheHostName).into(),
+            None => catalog.t(i18n::Key::ServersAddressHint).into(),
+            Some(at) if self.searching() => i18n::tr!(
+                catalog,
+                i18n::Key::ServersSearchingAddress,
+                at = at,
+                found = found
+            ),
+            Some(at) if found == 0 => i18n::tr!(catalog, i18n::Key::ServersNoResponse, at = at),
+            Some(at) => i18n::tr!(catalog, i18n::Key::ServersResponded, at = at, found = found),
         };
         (text, MUTED)
     }
@@ -193,7 +200,8 @@ impl AddServer {
             password: false,
             vac: false,
         };
-        self.searched.get_or_insert_with(|| address.ip().to_string());
+        self.searched
+            .get_or_insert_with(|| address.ip().to_string());
         self.browser.servers.insert(address, (info, 1));
     }
 
@@ -204,6 +212,7 @@ impl AddServer {
         dialog: Rect,
         typed: &str,
         favourites: &BTreeSet<SocketAddr>,
+        catalog: &i18n::Catalog,
     ) -> (Rect, Option<Rect>) {
         let listing = self.searched.is_some();
         let list_height = SHOWN as f32 * SERVER_ROW + 28.0;
@@ -216,10 +225,16 @@ impl AddServer {
             if listing { full } else { 164.0 },
         );
         ui.hit(BODY, r, false, "");
-        let (_, icon) = ui.frame_ex(r, "Add Server", (DRAG, Some(CLOSE), None), 1.0, true);
+        let (_, icon) = ui.frame_ex(
+            r,
+            catalog.t(i18n::Key::ServersAddServer),
+            (DRAG, Some(CLOSE), None),
+            1.0,
+            true,
+        );
         ui.caption(
             rect(r.x + 22.0, r.y + 38.0, r.w - 44.0, 22.0),
-            "Enter the address of the server you wish to add.",
+            catalog.t(i18n::Key::ServersEnterTheAddressOfTheServerYouWishToAdd),
             TEXT,
         );
 
@@ -235,16 +250,24 @@ impl AddServer {
         // After a search without a port the list says which port to add.
         let pick = self.found(typed);
         let find = rect(entry.x + entry.w + 8.0, entry.y, 130.0, 24.0);
-        ui.button_enabled(FIND, find, "Find servers", false, "", usable, false);
+        ui.button_enabled(
+            FIND,
+            find,
+            catalog.t(i18n::Key::ServersFindServers),
+            false,
+            "",
+            usable,
+            false,
+        );
         let add = rect(find.x + find.w + 8.0, entry.y, 170.0, 24.0);
         let label = if known && !pick {
-            "Already in favorites"
+            catalog.t(i18n::Key::ServersAlreadyInFavorites)
         } else {
-            "Add to favorites"
+            catalog.t(i18n::Key::ServersAddToFavorites)
         };
         let enabled = usable && !known && !pick;
         ui.button_enabled(ADD, add, label, false, "", enabled, !pick);
-        let (status, color) = self.status();
+        let (status, color) = self.status(catalog);
         ui.caption(
             rect(r.x + 22.0, r.y + 94.0, r.w - 44.0, 22.0),
             &status,
@@ -253,21 +276,37 @@ impl AddServer {
 
         let y = r.y + r.h - 36.0;
         let close = rect(r.x + r.w - 122.0, y, 100.0, 24.0);
-        ui.button_enabled(CLOSE, close, "Close", false, "", true, false);
+        ui.button_enabled(
+            CLOSE,
+            close,
+            catalog.t(i18n::Key::CommonClose),
+            false,
+            "",
+            true,
+            false,
+        );
         self.rows.clear();
         if listing {
             let area = rect(r.x + 22.0, r.y + 124.0, r.w - 44.0, list_height);
-            self.list(ui, area, favourites);
+            self.list(ui, area, favourites, catalog);
             let new = self
                 .selected
                 .is_some_and(|a| self.browser.servers.contains_key(&a) && !favourites.contains(&a));
             ui.caption(
                 rect(r.x + 22.0, y, 220.0, 24.0),
-                "* already in favorites",
+                catalog.t(i18n::Key::ServersAlreadyInFavoritesLabel),
                 MUTED,
             );
             let add = rect(close.x - 198.0, y, 190.0, 24.0);
-            ui.button_enabled(ADD_SELECTED, add, "Add selected server", false, "", new, pick);
+            ui.button_enabled(
+                ADD_SELECTED,
+                add,
+                catalog.t(i18n::Key::ServersAddSelectedServer),
+                false,
+                "",
+                new,
+                pick,
+            );
         }
         (entry, icon)
     }
@@ -279,7 +318,13 @@ impl AddServer {
             && !self.browser.servers.is_empty()
     }
 
-    fn list(&mut self, ui: &mut Widgets<'_>, area: Rect, favourites: &BTreeSet<SocketAddr>) {
+    fn list(
+        &mut self,
+        ui: &mut Widgets<'_>,
+        area: Rect,
+        favourites: &BTreeSet<SocketAddr>,
+        catalog: &i18n::Catalog,
+    ) {
         let count = self.browser.servers.len();
         self.scroll = self.scroll.min(count.saturating_sub(SHOWN));
         if self.selected.is_none() {
@@ -303,6 +348,7 @@ impl AddServer {
             &self.rows,
             count,
             &self.browser,
+            catalog,
             self.selected,
             true,
             ListView {
@@ -327,8 +373,14 @@ mod tests {
 
     #[test]
     fn addresses_may_be_names_with_or_without_a_port() {
-        assert_eq!(split(" 10.0.0.1:27016 "), Some(("10.0.0.1".into(), Some(27016))));
-        assert_eq!(split("play.example.net"), Some(("play.example.net".into(), None)));
+        assert_eq!(
+            split(" 10.0.0.1:27016 "),
+            Some(("10.0.0.1".into(), Some(27016)))
+        );
+        assert_eq!(
+            split("play.example.net"),
+            Some(("play.example.net".into(), None))
+        );
         for bad in ["", "a b", "host:0", "host:x", "http://x"] {
             assert_eq!(split(bad), None, "{bad}");
         }

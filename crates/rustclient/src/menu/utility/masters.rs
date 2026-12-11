@@ -26,7 +26,7 @@ pub(super) struct Masters {
     pub scroll: usize,
     /// The list was edited, so closing should refresh.
     pub changed: bool,
-    pub error: Option<&'static str>,
+    pub error: Option<i18n::Key>,
 }
 
 /// `host` or `host:port` as it is stored, with the GoldSrc port by default.
@@ -53,6 +53,7 @@ impl Masters {
         ui: &mut Widgets<'_>,
         dialog: Rect,
         list: &[String],
+        catalog: &i18n::Catalog,
     ) -> (Rect, Option<Rect>) {
         let r = rect(
             (dialog.x + (dialog.w - 420.0) * 0.5).floor(),
@@ -61,7 +62,13 @@ impl Masters {
             290.0,
         );
         ui.hit(BODY, r, false, "");
-        let (_, icon) = ui.frame_ex(r, "Master Servers", (BODY, Some(CLOSE), None), 1.0, true);
+        let (_, icon) = ui.frame_ex(
+            r,
+            catalog.t(i18n::Key::ServersMasterServersCapitalized),
+            (BODY, Some(CLOSE), None),
+            1.0,
+            true,
+        );
 
         let area = rect(r.x + 16.0, r.y + 40.0, r.w - 32.0, SHOWN as f32 * ROW + 4.0);
         ui.list_panel(area);
@@ -98,8 +105,19 @@ impl Masters {
         let y = area.y + area.h + 10.0;
         let entry = rect(r.x + 16.0, y, r.w - 122.0, 24.0);
         let add = rect(r.x + r.w - 96.0, y, 80.0, 24.0);
-        ui.button_enabled(ADD, add, "Add", false, "", true, false);
-        let hint = self.error.unwrap_or("Address as host:port");
+        ui.button_enabled(
+            ADD,
+            add,
+            catalog.t(i18n::Key::CommonAdd),
+            false,
+            "",
+            true,
+            false,
+        );
+        let hint = self.error.map_or_else(
+            || catalog.t(i18n::Key::ServersAddressAsHostPort),
+            |key| catalog.t(key),
+        );
         ui.caption(
             rect(r.x + 16.0, y + 30.0, r.w - 32.0, 22.0),
             hint,
@@ -110,11 +128,35 @@ impl Masters {
         // The Internet tab needs at least one master.
         let removable = self.selected.is_some() && list.len() > 1;
         let remove = rect(r.x + 16.0, y, 90.0, 24.0);
-        ui.button_enabled(REMOVE, remove, "Remove", false, "", removable, false);
+        ui.button_enabled(
+            REMOVE,
+            remove,
+            catalog.t(i18n::Key::CommonRemove),
+            false,
+            "",
+            removable,
+            false,
+        );
         let defaults = rect(r.x + 114.0, y, 90.0, 24.0);
-        ui.button_enabled(DEFAULTS, defaults, "Defaults", false, "", true, false);
+        ui.button_enabled(
+            DEFAULTS,
+            defaults,
+            catalog.t(i18n::Key::ServersDefaults),
+            false,
+            "",
+            true,
+            false,
+        );
         let close = rect(r.x + r.w - 96.0, y, 80.0, 24.0);
-        ui.button_enabled(CLOSE, close, "Close", false, "", true, false);
+        ui.button_enabled(
+            CLOSE,
+            close,
+            catalog.t(i18n::Key::CommonClose),
+            false,
+            "",
+            true,
+            false,
+        );
         (entry, icon)
     }
 }

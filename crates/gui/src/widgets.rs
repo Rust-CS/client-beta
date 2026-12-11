@@ -127,6 +127,19 @@ impl Frame {
         self.drag = None;
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn layout(&self) -> ([f32; 2], [f32; 2]) {
+        (self.offset, self.extent)
+    }
+
+    pub fn set_layout(&mut self, offset: [f32; 2], extent: [f32; 2]) {
+        self.offset = offset;
+        self.extent = extent;
+    }
+
     pub fn motion(&mut self, point: [f32; 2]) {
         if let Some((resize, last)) = &mut self.drag {
             let target = if *resize {
@@ -154,7 +167,7 @@ pub struct Widgets<'a> {
     pub input: &'a Input,
     pub targets: Vec<Target>,
     pub paints: Vec<Paint>,
-    pub tip: Option<(usize, &'static str)>,
+    pub tip: Option<(usize, String)>,
     pub clip: Rect,
 }
 
@@ -170,7 +183,7 @@ impl<'a> Widgets<'a> {
         }
     }
 
-    pub fn hit(&mut self, id: usize, bounds: Rect, tab: bool, tip: &'static str) {
+    pub fn hit(&mut self, id: usize, bounds: Rect, tab: bool, tip: &str) {
         self.targets.push(Target {
             id,
             clip: bounds.intersect(self.clip),
@@ -182,7 +195,7 @@ impl<'a> Widgets<'a> {
             enabled: true,
         });
         if self.input.hover == Some(id) && !tip.is_empty() {
-            self.tip = Some((id, tip));
+            self.tip = Some((id, tip.to_owned()));
         }
     }
 
@@ -388,7 +401,7 @@ impl<'a> Widgets<'a> {
                 "buttonborder"
             };
             self.bevel(close_btn, border, down);
-            self.hit(close, close_btn, true, "Close");
+            self.hit(close, close_btn, true, "");
             let fg = self.theme.colors(
                 &[
                     "FrameTitleButton.FgColor",
@@ -408,24 +421,26 @@ impl<'a> Widgets<'a> {
             }
         }
         if let Some(resize) = resize {
-            // Diagonal ridges, larger than the original's three dots so the
-            // corner reads as draggable; gold while hovered or dragged.
-            let grip = rect(r.x + r.w - 16.0, r.y + r.h - 16.0, 15.0, 15.0);
+            // Classic VGUI Marlett resize grip: 3×3 triangular grid of 2×2 dots
+            // in the bottom-right corner; gold while hovered or dragged.
+            let grip = rect(r.x + r.w - 14.0, r.y + r.h - 14.0, 13.0, 13.0);
             self.hit(resize, grip, false, "");
             let hot = self.input.hover == Some(resize) || self.input.pressed == Some(resize);
             let light = if hot {
                 [196, 181, 80, 255]
             } else {
-                [216, 222, 211, 255]
+                [167, 166, 164, 255]
             };
-            let (right, bottom) = (r.x + r.w - 3.0, r.y + r.h - 3.0);
-            for length in [4_u8, 9, 14] {
-                for step in 0..length {
-                    let x = right - f32::from(length - 1 - step);
-                    let y = bottom - f32::from(step);
-                    self.fill(rect(x - 1.0, y, 2.0, 1.0), light);
-                    self.fill(rect(x - 2.0, y, 1.0, 1.0), [40, 46, 34, 255]);
-                }
+            let (right, bottom) = (r.x + r.w - 4.0, r.y + r.h - 4.0);
+            for (dx, dy) in [
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (8.0, 0.0),
+                (0.0, 4.0),
+                (4.0, 4.0),
+                (0.0, 8.0),
+            ] {
+                self.fill(rect(right - dx, bottom - dy, 2.0, 2.0), light);
             }
         }
         // Frame::GetClientArea: y = ClientInsetY + fontTall + CAPTION_TITLE_BORDER(7) + 1.
@@ -448,7 +463,7 @@ impl<'a> Widgets<'a> {
         )
     }
 
-    pub fn button(&mut self, id: usize, r: Rect, label: &str, selected: bool, tip: &'static str) {
+    pub fn button(&mut self, id: usize, r: Rect, label: &str, selected: bool, tip: &str) {
         self.button_enabled(id, r, label, selected, tip, true, false);
     }
 
@@ -458,7 +473,7 @@ impl<'a> Widgets<'a> {
         r: Rect,
         label: &str,
         selected: bool,
-        tip: &'static str,
+        tip: &str,
         enabled: bool,
         is_default: bool,
     ) {
@@ -559,7 +574,7 @@ impl<'a> Widgets<'a> {
         self.bevel(r, "textentryborder", true);
     }
 
-    pub fn text_entry(&mut self, id: usize, r: Rect, tip: &'static str) {
+    pub fn text_entry(&mut self, id: usize, r: Rect, tip: &str) {
         self.hit(id, r, true, tip);
         self.inset(r);
     }
@@ -633,7 +648,7 @@ impl<'a> Widgets<'a> {
         ));
     }
 
-    pub fn slider(&mut self, id: usize, r: Rect, fraction: f32, tip: &'static str) {
+    pub fn slider(&mut self, id: usize, r: Rect, fraction: f32, tip: &str) {
         self.hit(id, r, true, tip);
         self.inset(rect(r.x, r.y + r.h * 0.5 - 2.0, r.w, 4.0));
         let thumb = rect(
@@ -704,9 +719,18 @@ impl<'a> Widgets<'a> {
             )
         };
         self.paints.push(match plate {
-            Some(plate) => {
-                Paint::Selected(text_r, value.into(), fg, plate, 0..value.len())
-            }
+            Some(plate) => Paint::Selected(
+                rect(
+                    text_r.x,
+                    text_r.y + 3.0,
+                    text_r.w,
+                    (text_r.h - 6.0).max(0.0),
+                ),
+                value.into(),
+                fg,
+                plate,
+                0..value.len(),
+            ),
             None => Paint::Text(text_r, value.into(), fg, Align::Left, Role::Normal),
         });
         let arrow_color = if !enabled {
@@ -880,22 +904,27 @@ impl<'a> Widgets<'a> {
             }
         }
         let r = rect(r.x, r.y + edge, r.w, (r.h - edge * 2.0).max(0.0));
-        self.hit(id, r, true, "Drag to scroll");
-        self.inset(r);
-        let h = (r.h * visible as f32 / total.max(visible).max(1) as f32).clamp(0.0, r.h.max(0.0));
-        let pos = offset as f32 / total.saturating_sub(visible).max(1) as f32;
-        let thumb = rect(
-            r.x + 1.0,
-            r.y + (r.h - h) * pos.clamp(0.0, 1.0),
-            r.w - 2.0,
-            h,
-        );
-        self.fill(
-            thumb,
-            self.theme
-                .color("ScrollBarButton.BgColor", [102, 117, 90, 255]),
-        );
-        self.bevel(thumb, "buttonborder", self.input.pressed == Some(id));
+        let track = self
+            .theme
+            .colors(&["ScrollBar.BgColor", "ScrollBarSlider.BgColor"], [90, 106, 80, 255]);
+        self.fill(r, track);
+        if total > visible && r.h > 2.0 {
+            self.hit(id, r, true, "Drag to scroll");
+            let h = (r.h * visible as f32 / total as f32).clamp(16.0_f32.min(r.h), r.h);
+            let pos = offset as f32 / total.saturating_sub(visible).max(1) as f32;
+            let thumb = rect(
+                r.x,
+                r.y + (r.h - h) * pos.clamp(0.0, 1.0),
+                r.w,
+                h,
+            );
+            self.fill(
+                thumb,
+                self.theme
+                    .colors(&["ScrollBarButton.BgColor", "ControlBG"], [76, 88, 68, 255]),
+            );
+            self.bevel(thumb, "buttonborder", self.input.pressed == Some(id));
+        }
     }
 
     pub fn property_sheet(

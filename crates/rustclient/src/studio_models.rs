@@ -376,13 +376,33 @@ pub fn read_model(
     files: &GameFiles,
     path: &str,
 ) -> Result<StudioModel, Box<dyn std::error::Error>> {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheKey = (PathBuf, u64, Option<SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, StudioModel>>> = OnceLock::new();
+    const MAX_CACHED_MODELS: usize = 512;
+
+    let main_path = files.find(path).ok_or("file not found")?;
+    let cache_key = std::fs::metadata(&main_path)
+        .ok()
+        .map(|meta| (main_path.clone(), meta.len(), meta.modified().ok()));
+
+    if let Some(key) = &cache_key
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some(cached) = guard.get(key)
+    {
+        return Ok(cached.clone());
+    }
+
     let read = |path: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let found = files.find(path).ok_or("file not found")?;
         Ok(std::fs::read(found)?)
     };
     let stem = path.strip_suffix(".mdl").unwrap_or(path);
 
-    let data = read(path)?;
+    let data = std::fs::read(&main_path)?;
     let companions = studio::companions(&data)?;
     let textures = if companions.texture_file {
         Some(read(&format!("{stem}t.mdl"))?)
@@ -394,7 +414,16 @@ pub fn read_model(
         .collect::<Result<Vec<_>, _>>()?;
     let group_slices: Vec<&[u8]> = groups.iter().map(Vec::as_slice).collect();
 
-    Ok(studio::parse(&data, textures.as_deref(), &group_slices)?)
+    let model = studio::parse(&data, textures.as_deref(), &group_slices)?;
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() >= MAX_CACHED_MODELS {
+            guard.clear();
+        }
+        guard.insert(key, model.clone());
+    }
+    Ok(model)
 }
 
 fn spawn_one(

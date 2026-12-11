@@ -114,7 +114,12 @@ impl GameInfo {
     }
 
     /// Draws over `dialog` and returns the title icon slot.
-    pub fn paint(&mut self, ui: &mut Widgets<'_>, dialog: Rect) -> Option<Rect> {
+    pub fn paint(
+        &mut self,
+        ui: &mut Widgets<'_>,
+        dialog: Rect,
+        catalog: &i18n::Catalog,
+    ) -> Option<Rect> {
         let height = if self.retry { 497.0 } else { 438.0 };
         let r = rect(
             (dialog.x + (dialog.w - WIDTH) * 0.5 + self.offset[0]).floor(),
@@ -123,7 +128,13 @@ impl GameInfo {
             height,
         );
         ui.hit(BODY, r, false, "");
-        let (_, icon) = ui.frame_ex(r, "Game Info", (DRAG, Some(CLOSE), None), 1.0, true);
+        let (_, icon) = ui.frame_ex(
+            r,
+            catalog.t(i18n::Key::ServersGameInfo),
+            (DRAG, Some(CLOSE), None),
+            1.0,
+            true,
+        );
 
         let field = rect(r.x + 128.0, r.y + 63.0, r.w - 152.0, 24.0);
         ui.fill(field, [62, 70, 55, 255]);
@@ -137,19 +148,41 @@ impl GameInfo {
             info.map_or_else(String::new, read)
         };
         let lines = [
-            ("Name:", value(&|(info, _)| info.name.clone())),
-            ("IP Address:", self.watch.address.to_string()),
-            ("Game:", value(&|(info, _)| info.game.clone())),
-            ("Map:", value(&|(info, _)| info.map.clone())),
             (
-                "Players:",
+                catalog.t(i18n::Key::ServersName),
+                value(&|(info, _)| info.name.clone()),
+            ),
+            (
+                catalog.t(i18n::Key::ServersIpAddressLabel),
+                self.watch.address.to_string(),
+            ),
+            (
+                catalog.t(i18n::Key::ServersGameLabel),
+                value(&|(info, _)| info.game.clone()),
+            ),
+            (
+                catalog.t(i18n::Key::ServersMapLabel),
+                value(&|(info, _)| info.map.clone()),
+            ),
+            (
+                catalog.t(i18n::Key::ServersPlayersLabel),
                 value(&|(info, _)| format!("{} / {}", info.players, info.capacity)),
             ),
             (
-                "Valve Anti-Ch.",
-                value(&|(info, _)| if info.vac { "Secure" } else { "Not secure" }.into()),
+                catalog.t(i18n::Key::ServersValveAntiCh),
+                value(&|(info, _)| {
+                    if info.vac {
+                        catalog.t(i18n::Key::ServersSecure)
+                    } else {
+                        catalog.t(i18n::Key::ServersNotSecureCapitalized)
+                    }
+                    .into()
+                }),
             ),
-            ("Latency:", value(&|(_, ping)| ping.to_string())),
+            (
+                catalog.t(i18n::Key::ServersLatencyLabel),
+                value(&|(_, ping)| ping.to_string()),
+            ),
         ];
         for (index, (label, value)) in lines.into_iter().enumerate() {
             let y = r.y + 40.0 + index as f32 * 24.0;
@@ -165,7 +198,7 @@ impl GameInfo {
             let area = rect(x, y, r.x + r.w - 12.0 - x, 22.0);
             if index == 1 && !selected.is_empty() {
                 ui.paints.push(Paint::Selected(
-                    area,
+                    rect(area.x, area.y + 3.0, area.w, (area.h - 6.0).max(0.0)),
                     value,
                     [255; 4],
                     [149, 136, 49, 255],
@@ -176,36 +209,52 @@ impl GameInfo {
             }
         }
 
-        self.table(ui, rect(r.x + 24.0, r.y + 228.0, r.w - 48.0, 138.0));
+        self.table(
+            ui,
+            rect(r.x + 24.0, r.y + 228.0, r.w - 48.0, 138.0),
+            catalog,
+        );
 
         let status = if self.slot_free {
-            "A player slot is free on this server."
+            catalog.t(i18n::Key::ServersAPlayerSlotIsFreeOnThisServer)
         } else if self.retry && self.auto_join {
-            "You will join when a player slot is free."
+            catalog.t(i18n::Key::ServersYouWillJoinWhenAPlayerSlotIsFree)
         } else if self.retry {
-            "You will be alerted when a player slot is free."
+            catalog.t(i18n::Key::ServersYouWillBeAlertedWhenAPlayerSlotIsFree)
         } else if self.full() {
-            "Could not connect - server is full."
+            catalog.t(i18n::Key::ServersCouldNotConnectServerIsFull)
         } else if silent {
-            "Waiting for the server to respond..."
+            catalog.t(i18n::Key::ServersWaitingForTheServerToRespond)
         } else {
             ""
         };
-        ui.caption(rect(r.x + 26.0, r.y + 371.0, r.w - 52.0, 22.0), status, TEXT);
+        ui.caption(
+            rect(r.x + 26.0, r.y + 371.0, r.w - 52.0, 22.0),
+            status,
+            TEXT,
+        );
 
         let y = r.y + 399.0;
         if self.full() || self.retry {
-            let button = rect(r.x + 24.0, y, 104.0, 24.0);
-            let label = if self.retry { "" } else { "Auto-Retry" };
+            let button = rect(r.x + 24.0, y, 145.0, 24.0);
+            let label = if self.retry {
+                ""
+            } else {
+                catalog.t(i18n::Key::ServersAutoRetry)
+            };
             ui.button_enabled(RETRY, button, label, false, "", true, false);
             if self.retry {
-                ui.caption(rect(button.x + 6.0, y, button.w, 24.0), "Auto-Retry", GOLD);
+                ui.caption(
+                    rect(button.x + 6.0, y, button.w, 24.0),
+                    catalog.t(i18n::Key::ServersAutoRetry),
+                    GOLD,
+                );
             }
         }
         for (id, x, w, label) in [
-            (JOIN, 176.0, 92.0, "Join Game"),
-            (REFRESH, 280.0, 80.0, "Refresh"),
-            (CLOSE, 376.0, 80.0, "Close"),
+            (JOIN, 174.0, 102.0, catalog.t(i18n::Key::ServersJoinGame)),
+            (REFRESH, 282.0, 88.0, catalog.t(i18n::Key::ServersRefresh)),
+            (CLOSE, 376.0, 80.0, catalog.t(i18n::Key::CommonClose)),
         ] {
             let button = rect(r.x + x, y, w, 24.0);
             ui.button_enabled(id, button, label, false, "", true, id == JOIN);
@@ -215,26 +264,33 @@ impl GameInfo {
                 ui,
                 ALERT_MODE,
                 rect(r.x + 38.0, r.y + 436.0, r.w - 62.0, 21.0),
-                "Alert me when a player slot is available.",
+                catalog.t(i18n::Key::ServersAlertMeWhenAPlayerSlotIsAvailable),
                 !self.auto_join,
             );
             radio(
                 ui,
                 JOIN_MODE,
                 rect(r.x + 38.0, r.y + 458.0, r.w - 62.0, 21.0),
-                "Join the server as soon as a slot is available.",
+                catalog.t(i18n::Key::ServersJoinTheServerAsSoonAsASlotIsAvailable),
                 self.auto_join,
             );
         }
         icon
     }
 
-    fn table(&mut self, ui: &mut Widgets<'_>, area: Rect) {
+    fn table(&mut self, ui: &mut Widgets<'_>, area: Rect, catalog: &i18n::Catalog) {
         ui.list_panel(area);
         let inner = area.w - 19.0;
         let widths = [inner - 220.0, 64.0, 156.0];
         let mut x = area.x + 1.0;
-        for (title, width) in ["Player Name", "Score", "Time"].into_iter().zip(widths) {
+        for (title, width) in [
+            catalog.t(i18n::Key::ServersPlayerName),
+            catalog.t(i18n::Key::ServersScore),
+            catalog.t(i18n::Key::ServersTime),
+        ]
+        .into_iter()
+        .zip(widths)
+        {
             let cell = rect(x, area.y + 1.0, width, 18.0);
             ui.fill(cell, [76, 88, 68, 255]);
             ui.bevel(cell, "buttonborder", false);
@@ -258,7 +314,7 @@ impl GameInfo {
         {
             let y = area.y + 20.0 + index as f32 * ROW;
             let mut x = area.x + 7.0;
-            for (value, width) in cells(player).into_iter().zip(widths) {
+            for (value, width) in cells(player, catalog).into_iter().zip(widths) {
                 ui.caption(rect(x, y, width - 8.0, ROW), &value, TEXT);
                 x += width;
             }
@@ -273,22 +329,41 @@ impl GameInfo {
     }
 }
 
-fn cells(player: &Player) -> [String; 3] {
+fn cells(player: &Player, catalog: &i18n::Catalog) -> [String; 3] {
     let mut name: String = player.name.chars().take(20).collect();
     if name.len() < player.name.len() {
         name.push_str("...");
     }
-    [name, player.score.to_string(), duration(player.seconds)]
+    [
+        name,
+        player.score.to_string(),
+        duration(player.seconds, catalog),
+    ]
 }
 
-fn duration(seconds: u32) -> String {
+fn duration(seconds: u32, catalog: &i18n::Catalog) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
     if hours > 0 {
-        format!("{hours}h {minutes}m {seconds}s")
+        i18n::tr!(
+            catalog,
+            i18n::Key::ServersDurationHours,
+            hours = hours,
+            minutes = minutes,
+            seconds = seconds
+        )
     } else if minutes > 0 {
-        format!("{minutes}m {seconds}s")
+        i18n::tr!(
+            catalog,
+            i18n::Key::ServersDurationMinutes,
+            minutes = minutes,
+            seconds = seconds
+        )
     } else {
-        format!("{seconds}s")
+        i18n::tr!(
+            catalog,
+            i18n::Key::ServersDurationSeconds,
+            seconds = seconds
+        )
     }
 }
 
@@ -297,10 +372,24 @@ fn radio(ui: &mut Widgets<'_>, id: usize, r: Rect, label: &str, chosen: bool) {
     let color = if chosen { GOLD } else { TEXT };
     let y = r.y + ((r.h - 13.0) * 0.5).floor();
     // A 13px ring, one (x, y, width) run per row.
-    for (dx, dy, w) in [(4, 0, 5), (2, 1, 2), (9, 1, 2), (4, 12, 5), (2, 11, 2), (9, 11, 2)] {
+    for (dx, dy, w) in [
+        (4, 0, 5),
+        (2, 1, 2),
+        (9, 1, 2),
+        (4, 12, 5),
+        (2, 11, 2),
+        (9, 11, 2),
+    ] {
         ui.fill(rect(r.x + dx as f32, y + dy as f32, w as f32, 1.0), MUTED);
     }
-    for (dx, dy, h) in [(0, 4, 5), (1, 2, 2), (1, 9, 2), (12, 4, 5), (11, 2, 2), (11, 9, 2)] {
+    for (dx, dy, h) in [
+        (0, 4, 5),
+        (1, 2, 2),
+        (1, 9, 2),
+        (12, 4, 5),
+        (11, 2, 2),
+        (11, 9, 2),
+    ] {
         ui.fill(rect(r.x + dx as f32, y + dy as f32, 1.0, h as f32), MUTED);
     }
     if chosen {
@@ -314,8 +403,17 @@ fn radio(ui: &mut Widgets<'_>, id: usize, r: Rect, label: &str, chosen: bool) {
 mod tests {
     #[test]
     fn play_time_reads_like_retail() {
-        assert_eq!(super::duration(9), "9s");
-        assert_eq!(super::duration(624), "10m 24s");
-        assert_eq!(super::duration(5204), "1h 26m 44s");
+        assert_eq!(
+            super::duration(9, i18n::I18n::load("en", None).active()),
+            "9s"
+        );
+        assert_eq!(
+            super::duration(624, i18n::I18n::load("en", None).active()),
+            "10m 24s"
+        );
+        assert_eq!(
+            super::duration(5204, i18n::I18n::load("en", None).active()),
+            "1h 26m 44s"
+        );
     }
 }

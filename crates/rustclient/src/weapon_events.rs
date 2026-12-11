@@ -26,10 +26,22 @@ impl ShotFlags {
     pub fn from_event(script: &str, args: &EventArgs) -> Self {
         let [first, second] = args.bool_params;
         match script_name(script) {
-            "m4a1" => Self { silenced: first, ..Self::default() },
-            "usp" => Self { empty: first, silenced: second },
-            "elite_left" | "elite_right" => Self { empty: args.int_params[1] == 0, ..Self::default() },
-            _ => Self { empty: first, ..Self::default() },
+            "m4a1" => Self {
+                silenced: first,
+                ..Self::default()
+            },
+            "usp" => Self {
+                empty: first,
+                silenced: second,
+            },
+            "elite_left" | "elite_right" => Self {
+                empty: args.int_params[1] == 0,
+                ..Self::default()
+            },
+            _ => Self {
+                empty: first,
+                ..Self::default()
+            },
         }
     }
 
@@ -232,6 +244,47 @@ fn weapon(script: &str) -> Option<Weapon> {
         },
         _ => return None,
     })
+}
+
+/// A shot of the local player, for the hands to act out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalShot {
+    pub script: String,
+    /// The last round, which leaves a pistol's slide open.
+    pub empty: bool,
+    pub silenced: bool,
+}
+
+/// The viewmodel sequences, by their labels, that act out `shot`. The
+/// client library picks the animation itself; the server sends none.
+pub fn shoot_sequences<'a>(
+    labels: impl Iterator<Item = &'a str> + Clone,
+    shot: &LocalShot,
+) -> Vec<usize> {
+    let has_unsilenced = labels.clone().any(|label| label.ends_with("_unsil"));
+    let side = ["left", "right"]
+        .into_iter()
+        .find(|side| shot.script.ends_with(&format!("_{side}.sc")));
+    let shooting: Vec<(usize, &str)> = labels
+        .enumerate()
+        .filter(|(_, label)| label.starts_with("shoot"))
+        .filter(|(_, label)| !has_unsilenced || label.ends_with("_unsil") != shot.silenced)
+        .filter(|(_, label)| side.is_none_or(|side| label.contains(side)))
+        .collect();
+    let is_last = |label: &str| label.contains("empty") || label.contains("last");
+    let pick = |last: bool| -> Vec<usize> {
+        shooting
+            .iter()
+            .filter(|(_, label)| is_last(label) == last)
+            .map(|&(index, _)| index)
+            .collect()
+    };
+    let wanted = pick(shot.empty);
+    if wanted.is_empty() {
+        pick(false)
+    } else {
+        wanted
+    }
 }
 
 /// A shell thrown out of a gun.
@@ -498,6 +551,36 @@ mod tests {
         assert!(weapon("events/knife.sc").is_none());
         let right = weapon("events/elite_right.sc").unwrap();
         assert_eq!(right.side, 5.0);
+    }
+
+    #[test]
+    fn shots_pick_their_sequences_by_label() {
+        let usp = [
+            "idle",
+            "shoot1",
+            "shootlast",
+            "idle_unsil",
+            "shoot1_unsil",
+            "shootlast_unsil",
+        ];
+        let shot = |script: &str, empty, silenced| LocalShot {
+            script: script.into(),
+            empty,
+            silenced,
+        };
+        let pick = |labels: &[&str], shot| shoot_sequences(labels.iter().copied(), &shot);
+        assert_eq!(pick(&usp, shot("events/usp.sc", false, false)), [4]);
+        assert_eq!(pick(&usp, shot("events/usp.sc", true, true)), [2]);
+        let deagle = ["idle1", "shoot1", "shoot2", "shoot_empty", "reload"];
+        assert_eq!(
+            pick(&deagle, shot("events/deagle.sc", false, false)),
+            [1, 2]
+        );
+        let elite = ["idle", "shoot_left1", "shoot_leftlast", "shoot_right1"];
+        assert_eq!(
+            pick(&elite, shot("events/elite_right.sc", false, false)),
+            [3]
+        );
     }
 
     #[test]

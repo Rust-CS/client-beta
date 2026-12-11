@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 /// order: `<game>`, `<game>_downloads`, then `valve`.
 #[derive(Clone)]
 pub struct GameFiles {
+    game_dir: Option<PathBuf>,
     dirs: Vec<PathBuf>,
     downloads: Option<PathBuf>,
 }
@@ -14,6 +15,7 @@ impl GameFiles {
         match map_path.parent().and_then(Path::parent) {
             Some(game_dir) => Self::for_game_dir(game_dir),
             None => GameFiles {
+                game_dir: None,
                 dirs: Vec::new(),
                 downloads: None,
             },
@@ -31,16 +33,77 @@ impl GameFiles {
         dirs.extend(downloads.iter().cloned());
         dirs.push(game_dir.with_file_name("valve"));
 
-        GameFiles { dirs, downloads }
+        GameFiles {
+            game_dir: Some(game_dir.to_path_buf()),
+            dirs,
+            downloads,
+        }
+    }
+
+    /// Rebuilds the search path with optional `<game>_addon` / `<game>_hd`
+    /// and `valve_addon` / `valve_hd` overrides (matching Steam GoldSrc).
+    pub fn with_content_flags(&self, hd_models: bool, custom_addons: bool) -> Self {
+        let Some(game_dir) = &self.game_dir else {
+            return self.clone();
+        };
+        let suffix = |base: &Path, ext: &str| -> Option<PathBuf> {
+            let mut name = base.file_name()?.to_os_string();
+            name.push(ext);
+            Some(base.with_file_name(name))
+        };
+        let valve = game_dir.with_file_name("valve");
+        let downloads = suffix(game_dir, "_downloads");
+        let mut dirs = Vec::with_capacity(7);
+        if custom_addons && let Some(p) = suffix(game_dir, "_addon") {
+            dirs.push(p);
+        }
+        if hd_models && let Some(p) = suffix(game_dir, "_hd") {
+            dirs.push(p);
+        }
+        dirs.push(game_dir.clone());
+        if let Some(p) = &downloads {
+            dirs.push(p.clone());
+        }
+        if custom_addons && let Some(p) = suffix(&valve, "_addon") {
+            dirs.push(p);
+        }
+        if hd_models && let Some(p) = suffix(&valve, "_hd") {
+            dirs.push(p);
+        }
+        dirs.push(valve);
+        GameFiles {
+            game_dir: Some(game_dir.clone()),
+            dirs,
+            downloads,
+        }
     }
 
     /// The primary game directory (for example `…/cstrike`).
     pub fn game_dir(&self) -> Option<&Path> {
-        self.dirs.first().map(PathBuf::as_path)
+        self.game_dir.as_deref()
+    }
+
+    /// The files in `relative` across the game's directories; a name in an
+    /// earlier directory hides the later ones.
+    pub fn list(&self, relative: &str) -> Vec<PathBuf> {
+        let mut found = std::collections::BTreeMap::new();
+        for dir in &self.dirs {
+            for entry in std::fs::read_dir(dir.join(relative))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                found
+                    .entry(entry.file_name().to_ascii_lowercase())
+                    .or_insert_with(|| entry.path());
+            }
+        }
+        found.into_values().collect()
     }
 
     pub fn installed(&self) -> Self {
         Self {
+            game_dir: self.game_dir.clone(),
             dirs: self
                 .dirs
                 .iter()
@@ -53,6 +116,7 @@ impl GameFiles {
 
     pub fn valve_fallback(&self) -> Self {
         Self {
+            game_dir: self.game_dir.clone(),
             dirs: self.dirs.last().cloned().into_iter().collect(),
             downloads: None,
         }
@@ -102,8 +166,8 @@ impl GameFiles {
     pub fn save_download(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::{Error, Write};
 
-        let name = Self::local_resource_path(name)
-            .ok_or_else(|| Error::other("unsafe download path"))?;
+        let name =
+            Self::local_resource_path(name).ok_or_else(|| Error::other("unsafe download path"))?;
         if !Self::downloadable(&name) {
             return Err(Error::other("unsafe download path"));
         }
@@ -287,7 +351,9 @@ fn is_content_root(name: &str) -> bool {
 /// `../valve/sprites/foo.spr` → `("valve", "sprites/foo.spr")`.
 fn parent_gamedir_path(name: &str) -> Option<(&str, &str)> {
     let trimmed = name.trim_start_matches('/');
-    let rest = trimmed.strip_prefix("../").or_else(|| trimmed.strip_prefix("..\\"))?;
+    let rest = trimmed
+        .strip_prefix("../")
+        .or_else(|| trimmed.strip_prefix("..\\"))?;
     let (gamedir, rest) = rest.split_once(['/', '\\'])?;
     if gamedir.is_empty()
         || gamedir == "."

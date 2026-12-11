@@ -3,8 +3,8 @@
 
 use glam::Vec3;
 use protocol::temp_entity::{TempEntity, kind};
-use studio::pose::AnimationState;
 use studio::Sequence;
+use studio::pose::AnimationState;
 
 use crate::decals::Decals;
 use crate::dlights::Dlights;
@@ -187,14 +187,26 @@ impl StepSurface {
                 };
                 (step_sounds(material), volume, 0.3)
             }
-            Self::Ladder => (&[
-                "player/pl_ladder1.wav", "player/pl_ladder2.wav",
-                "player/pl_ladder3.wav", "player/pl_ladder4.wav",
-            ], 0.35, 0.35),
-            Self::Wade => (&[
-                "player/pl_wade1.wav", "player/pl_wade2.wav",
-                "player/pl_wade3.wav", "player/pl_wade4.wav",
-            ], 0.65, 0.6),
+            Self::Ladder => (
+                &[
+                    "player/pl_ladder1.wav",
+                    "player/pl_ladder2.wav",
+                    "player/pl_ladder3.wav",
+                    "player/pl_ladder4.wav",
+                ],
+                0.35,
+                0.35,
+            ),
+            Self::Wade => (
+                &[
+                    "player/pl_wade1.wav",
+                    "player/pl_wade2.wav",
+                    "player/pl_wade3.wav",
+                    "player/pl_wade4.wav",
+                ],
+                0.65,
+                0.6,
+            ),
         }
     }
 }
@@ -319,7 +331,8 @@ impl Effects {
             });
         }
         let silenced = crate::weapon_events::ShotFlags::from_event(script, args).silenced;
-        self.silenced_muzzle.retain(|&(owner, until)| owner != args.entity && until > time);
+        self.silenced_muzzle
+            .retain(|&(owner, until)| owner != args.entity && until > time);
         if silenced {
             self.silenced_muzzle.push((args.entity, time + 0.2));
         }
@@ -598,7 +611,8 @@ impl Effects {
         } else if water_level == 1 {
             StepSurface::Ground(Material::Slosh)
         } else {
-            let material = world.texture(feet, feet - Vec3::Z * 64.0)
+            let material = world
+                .texture(feet, feet - Vec3::Z * 64.0)
                 .map_or(Material::Concrete, |texture| self.materials.of(texture));
             StepSurface::Ground(material)
         };
@@ -614,8 +628,13 @@ impl Effects {
             let foot = usize::from(self.left_step);
             let sample = self.random.long(0, 1) as usize * 2 + foot;
             sound.play(
-                samples[sample], crate::weapons::LOCAL_PLAYER, channel::BODY, None,
-                impact_volume.unwrap_or(volume), ATTENUATION_NORMAL, 100,
+                samples[sample],
+                crate::weapons::LOCAL_PLAYER,
+                channel::BODY,
+                None,
+                impact_volume.unwrap_or(volume),
+                ATTENUATION_NORMAL,
+                100,
             );
         }
         interval
@@ -699,9 +718,9 @@ impl Effects {
                     let silenced = if entity.view_model {
                         self.view_silenced_until > time
                     } else {
-                        self.silenced_muzzle.iter().any(|&(owner, until)| {
-                            entity.number == Some(owner) && until > time
-                        })
+                        self.silenced_muzzle
+                            .iter()
+                            .any(|&(owner, until)| entity.number == Some(owner) && until > time)
                     };
                     if !silenced {
                         let kind = crate::c_parse::atoi(&event.options);
@@ -784,7 +803,13 @@ struct EventFrames {
 }
 
 impl EventFrames {
-    fn new(sequence: &Sequence, state: &AnimationState, last: f32, time: f32, elapsed: f32) -> Self {
+    fn new(
+        sequence: &Sequence,
+        state: &AnimationState,
+        last: f32,
+        time: f32,
+        elapsed: f32,
+    ) -> Self {
         let final_frame = sequence.frame_count.saturating_sub(1) as f32;
         let rate = state.frame_rate * sequence.fps;
         let end = state.frame * final_frame / 256.0 + (time - state.anim_time).max(0.0) * rate;
@@ -813,12 +838,24 @@ mod tests {
 
     #[test]
     fn studio_events_cross_loop_and_terminal_frames_once() {
-        let looping = EventFrames { start: 29.8, end: 30.1, period: Some(30.0) };
+        let looping = EventFrames {
+            start: 29.8,
+            end: 30.1,
+            period: Some(30.0),
+        };
         assert!(looping.passed(0.0));
         assert!(!looping.passed(1.0));
-        let finishing = EventFrames { start: 29.8, end: 31.0, period: None };
+        let finishing = EventFrames {
+            start: 29.8,
+            end: 31.0,
+            period: None,
+        };
         assert!(finishing.passed(30.0));
-        let settled = EventFrames { start: 31.0, end: 32.0, period: None };
+        let settled = EventFrames {
+            start: 31.0,
+            end: 32.0,
+            period: None,
+        };
         assert!(!settled.passed(30.0));
     }
 
@@ -834,12 +871,23 @@ mod tests {
             int_params: [0; 2],
             bool_params,
         };
-        let samples = |script, bits| {
-            fire_sounds(script, ShotFlags::from_event(script, &args(bits)).silenced)
-        };
-        assert_eq!(samples("events/m4a1.sc", [true, false]), ["weapons/m4a1-1.wav"]);
-        assert_eq!(samples("events/m4a1.sc", [false, false])[0], "weapons/m4a1_unsil-1.wav");
-        assert_eq!(samples("events/usp.sc", [true, false]), ["weapons/usp_unsil-1.wav"]);
-        assert_eq!(samples("events/usp.sc", [false, true])[0], "weapons/usp1.wav");
+        let samples =
+            |script, bits| fire_sounds(script, ShotFlags::from_event(script, &args(bits)).silenced);
+        assert_eq!(
+            samples("events/m4a1.sc", [true, false]),
+            ["weapons/m4a1-1.wav"]
+        );
+        assert_eq!(
+            samples("events/m4a1.sc", [false, false])[0],
+            "weapons/m4a1_unsil-1.wav"
+        );
+        assert_eq!(
+            samples("events/usp.sc", [true, false]),
+            ["weapons/usp_unsil-1.wav"]
+        );
+        assert_eq!(
+            samples("events/usp.sc", [false, true])[0],
+            "weapons/usp1.wav"
+        );
     }
 }

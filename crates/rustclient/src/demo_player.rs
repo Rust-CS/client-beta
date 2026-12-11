@@ -81,6 +81,11 @@ pub struct DemoPlayer {
     next: usize,
     client: Client,
     models: Vec<NetModel>,
+    /// Viewmodels built right handed, where the others are left handed.
+    right_handed: Vec<usize>,
+    /// For each carried `p_` model, by network index, the `v_` model that
+    /// shows the same weapon in the hands.
+    view_of_carried: HashMap<usize, usize>,
     /// The server time of the last message, and the demo time it came at.
     server_time: f32,
     message_time: f32,
@@ -115,6 +120,8 @@ pub struct DemoPlayer {
     event_scripts: HashMap<u16, String>,
     /// Events received and not yet played.
     events: Vec<QueuedEvent>,
+    /// The local player's latest shot, until the view takes it.
+    pub local_shot: Option<crate::weapon_events::LocalShot>,
 }
 
 /// An event waiting for its time to play.
@@ -181,6 +188,8 @@ impl DemoPlayer {
             next: 0,
             client,
             models: Vec::new(),
+            right_handed: Vec::new(),
+            view_of_carried: HashMap::new(),
             server_time: 0.0,
             message_time: 0.0,
             view: None,
@@ -200,6 +209,7 @@ impl DemoPlayer {
             origins: HashMap::new(),
             event_scripts: HashMap::new(),
             events: Vec::new(),
+            local_shot: None,
         }
     }
 
@@ -261,11 +271,30 @@ impl DemoPlayer {
                 None
             };
 
+            if let Some(NetModel::Studio(model)) = model
+                && built_right_handed(&name)
+            {
+                self.right_handed.push(model);
+            }
+
             let index = usize::from(resource.index);
             if self.models.len() <= index {
                 self.models.resize(index + 1, NetModel::Missing);
             }
             self.models[index] = model.unwrap_or(NetModel::Missing);
+
+            // `models/p_usp.mdl`, or a server's own, has its `v_` twin.
+            if let Some((folder, file)) = name.rsplit_once('/')
+                && let Some(weapon) = file.strip_prefix("p_")
+            {
+                let twin = format!("{folder}/v_{weapon}");
+                if let Some(model) = studio.load(files, &twin) {
+                    if built_right_handed(&twin) {
+                        self.right_handed.push(model);
+                    }
+                    self.view_of_carried.insert(index, model);
+                }
+            }
         }
 
         // A player is drawn with the model its info names, which the
@@ -298,6 +327,31 @@ impl DemoPlayer {
             NetModel::Studio(model) => Some(*model),
             _ => None,
         }
+    }
+
+    /// The player whose eyes the view is in, when observing.
+    pub fn watched_in_eye(&self) -> Option<usize> {
+        self.client
+            .client_data()
+            .filter(|data| data.i32("iuser1") == OBSERVER_IN_EYE)
+            .and_then(|data| usize::try_from(data.i32("iuser2")).ok())
+    }
+
+    /// The hands to show while looking through another player's eyes: the
+    /// server names only the weapon they carry.
+    pub fn watched_view_model(&self) -> Option<usize> {
+        let watched = self.watched_in_eye()?;
+        let state = self
+            .client
+            .entities()
+            .find(|state| usize::from(state.number) == watched)?;
+        let carried = usize::try_from(state.weapon_model).ok()?;
+        self.view_of_carried.get(&carried).copied()
+    }
+
+    /// Whether viewmodel `model` is flipped to sit in the wanted hand.
+    pub fn mirrors_view(&self, model: usize, right_hand: bool) -> bool {
+        right_hand != self.right_handed.contains(&model)
     }
 
     pub fn is_local_weapon_event(
@@ -531,7 +585,14 @@ impl DemoPlayer {
             let pitch = (sound.flags & SOUND_CHANGE_PITCH != 0).then_some(sound.pitch);
             if (stop || volume.is_some() || pitch.is_some())
                 && let Some(mixer) = &mut effects.sound
-                && mixer.alter(&sound.name, sound.entity, sound.channel, stop, volume, pitch)
+                && mixer.alter(
+                    &sound.name,
+                    sound.entity,
+                    sound.channel,
+                    stop,
+                    volume,
+                    pitch,
+                )
             {
                 continue;
             }
@@ -565,11 +626,7 @@ impl DemoPlayer {
             .map(|server| usize::from(server.player_number) + 1);
         // The view is the eyes of the local player, or of the player it
         // watches; the game library leaves that player out.
-        let watched = self
-            .client
-            .client_data()
-            .filter(|data| data.i32("iuser1") == OBSERVER_IN_EYE)
-            .and_then(|data| usize::try_from(data.i32("iuser2")).ok());
+        let watched = self.watched_in_eye();
 
         for state in self.client.entities() {
             let number = usize::from(state.number);
@@ -901,7 +958,17 @@ impl DemoPlayer {
             };
             let local =
                 Some(event.args.entity) == local_player || Some(event.args.entity) == watched;
-            effects.fire(script, &event.args, local, world, &players, time, sprites);
+            if effects.fire(script, &event.args, local, world, &players, time, sprites)
+                && (Some(event.args.entity) == local_player
+                    || Some(event.args.entity) == self.watched_in_eye())
+            {
+                let flags = crate::weapon_events::ShotFlags::from_event(script, &event.args);
+                self.local_shot = Some(crate::weapon_events::LocalShot {
+                    script: script.clone(),
+                    empty: flags.empty,
+                    silenced: flags.silenced,
+                });
+            }
         }
     }
 }
@@ -1073,6 +1140,10 @@ fn player_model_name(path: &str) -> Option<String> {
     let rest = path.strip_prefix("models/player/")?;
     let (name, file) = rest.split_once('/')?;
     (file == format!("{name}.mdl")).then(|| name.to_owned())
+}
+
+pub fn built_right_handed(path: &str) -> bool {
+    path == "models/v_knife.mdl"
 }
 
 fn player_model_path(name: &str) -> String {

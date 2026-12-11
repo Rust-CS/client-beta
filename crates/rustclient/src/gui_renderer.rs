@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use bytemuck::{Pod, Zeroable};
@@ -89,6 +93,22 @@ impl Atlas {
         }
         self.cursor[0] += width + 1;
         self.row = self.row.max(height);
+        self.upload(queue, [x, y], [width, height], rgba);
+        Some(Rect {
+            x: x as f32,
+            y: y as f32,
+            w: width as f32,
+            h: height as f32,
+        })
+    }
+
+    fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        [x, y]: [u32; 2],
+        [width, height]: [u32; 2],
+        rgba: &[u8],
+    ) {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -108,23 +128,34 @@ impl Atlas {
                 depth_or_array_layers: 1,
             },
         );
-        Some(Rect {
-            x: x as f32,
-            y: y as f32,
-            w: width as f32,
-            h: height as f32,
-        })
     }
 }
 
-/// A system font with CJK coverage, asked from fontconfig.
+/// A system font with CJK coverage.
 fn spare_path() -> Option<PathBuf> {
-    let output = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", ":lang=zh-cn"])
-        .output()
-        .ok()?;
-    let path = PathBuf::from(String::from_utf8(output.stdout).ok()?);
-    path.is_file().then_some(path)
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = windir.join("Fonts");
+        for file in ["simhei.ttf", "malgun.ttf", "arialuni.ttf"] {
+            let path = fonts.join(file);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", ":lang=zh-cn"])
+            .output()
+            .ok()?;
+        let path = PathBuf::from(String::from_utf8(output.stdout).ok()?);
+        path.is_file().then_some(path)
+    }
 }
 
 pub struct GuiRenderer {
@@ -137,7 +168,7 @@ pub struct GuiRenderer {
     fonts: HashMap<PathBuf, Option<FontArc>>,
     spare: Option<Option<PathBuf>>,
     glyphs: HashMap<(Face, ab_glyph::GlyphId), Glyph>,
-    images: HashMap<String, Rect>,
+    images: HashMap<String, (Rect, Weak<Tga>)>,
     batch: Option<wgpu::Buffer>,
     scissors: Vec<([u32; 4], std::ops::Range<u32>, bool)>,
 }
@@ -289,11 +320,38 @@ impl GuiRenderer {
             match paint {
                 Paint::Rect(rect, color) => quad(*rect, white, *color),
                 Paint::Image(rect, name, image) => {
-                    let uv = self.images.get(name).copied().or_else(|| {
-                        let uv =
-                            self.atlas
-                                .insert(queue, image.width, image.height, &image.rgba)?;
-                        self.images.insert(name.clone(), uv);
+                    let existing = self.images.get_mut(name).and_then(|(uv, previous)| {
+                        if [uv.w as u32, uv.h as u32] != [image.width, image.height] {
+                            return None;
+                        }
+                        let current = Arc::downgrade(image);
+                        if !previous.ptr_eq(&current) {
+                            self.atlas.upload(
+                                queue,
+                                [uv.x as u32, uv.y as u32],
+                                [image.width, image.height],
+                                &image.rgba,
+                            );
+                            *previous = current;
+                        }
+                        Some(*uv)
+                    });
+                    let uv = existing.or_else(|| {
+                        let uv = self
+                            .atlas
+                            .insert(queue, image.width, image.height, &image.rgba)
+                            .or_else(|| {
+                                // Atlas is full (e.g., after many resizes); clear and retry once.
+                                self.atlas.cursor = [0, 0];
+                                self.atlas.row = 0;
+                                self.images.clear();
+                                self.glyphs.clear();
+                                self.white = self.atlas.insert(queue, 1, 1, &[255; 4])?;
+                                self.atlas
+                                    .insert(queue, image.width, image.height, &image.rgba)
+                            })?;
+                        self.images
+                            .insert(name.clone(), (uv, Arc::downgrade(image)));
                         Some(uv)
                     });
                     if let Some(uv) = uv {
@@ -383,12 +441,13 @@ impl GuiRenderer {
                         start_x -= (cursor + 2.0 - rect.w).max(0.0);
                         let left = start_x + position(edit.selection.start);
                         let right = start_x + position(edit.selection.end);
+                        let pad = if edit.caret { 3.0 } else { 0.0 };
                         quad(
                             Rect {
                                 x: left,
-                                y: rect.y + 3.0,
+                                y: rect.y + pad,
                                 w: right - left,
-                                h: rect.h - 6.0,
+                                h: (rect.h - pad * 2.0).max(0.0),
                             },
                             white,
                             edit.selection_color,
@@ -397,7 +456,13 @@ impl GuiRenderer {
                     });
                     for (index, id, x, other) in glyphs {
                         let (face, font) = match other {
-                            Some((path, spare)) => (Face { path, ..face.clone() }, spare),
+                            Some((path, spare)) => (
+                                Face {
+                                    path,
+                                    ..face.clone()
+                                },
+                                spare,
+                            ),
                             None => (face.clone(), font.clone()),
                         };
                         if *underline == Some(index) {

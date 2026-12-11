@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::settings::{Effect, mouse_key};
@@ -23,6 +23,9 @@ use crate::{
     Options,
     app::{App, CHECK_SIZE, write_ppm},
     demo_player::DemoPlayer,
+    discord_rpc::{
+        DiscordRpc, PresenceOptions, PresenceSnapshot, clean_map_name, unix_timestamp_now,
+    },
     game_files::GameFiles,
     gui_renderer::GuiRenderer,
     live::{self, Live},
@@ -42,14 +45,32 @@ struct MenuOutput {
 impl MenuOutput {
     fn new(output: Output) -> Result<Self, Box<dyn Error>> {
         let (target, config, device, queue) = pollster::block_on(open_output(output))?;
-        let gui = GuiRenderer::new(&device, &queue, config.format);
-        Ok(Self {
+        Ok(Self::from_gpu(crate::renderer::GpuOutput {
             target,
             config,
             device,
             queue,
+        }))
+    }
+
+    fn from_gpu(gpu: crate::renderer::GpuOutput) -> Self {
+        let gui = GuiRenderer::new(&gpu.device, &gpu.queue, gpu.config.format);
+        Self {
+            target: gpu.target,
+            config: gpu.config,
+            device: gpu.device,
+            queue: gpu.queue,
             gui,
-        })
+        }
+    }
+
+    fn into_gpu(self) -> crate::renderer::GpuOutput {
+        crate::renderer::GpuOutput {
+            target: self.target,
+            config: self.config,
+            device: self.device,
+            queue: self.queue,
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -102,15 +123,38 @@ pub fn check(
         menu.show_options_tab(page);
     } else if let Some(kind) = options.window {
         if matches!(kind, crate::menu::UtilityKind::Loading) {
+            let settings = options.settings.borrow();
+            let label = i18n::tr!(
+                settings.i18n,
+                i18n::Key::LoadingFilesProgress,
+                count = 4,
+                done = "4.2",
+                total = "18.5",
+                speed = "2.45"
+            );
             menu.loading(live::Loading {
-                label: "Downloading map resources (2/4)…".into(),
+                label,
                 fraction: 0.60,
+                secondary: Some(live::SecondaryProgress {
+                    label: "maps/de_dust2_2x2.bsp".into(),
+                    seconds_remaining: Some(6),
+                    fraction: 0.42,
+                }),
+                error: None,
+                vac_secure: false,
+                blank: false,
             });
         } else {
             menu.open_utility(kind);
         }
     }
-    output.render(&mut menu, options.ui_scale.unwrap_or(1.0));
+    let dpi = options.ui_scale.unwrap_or(1.0);
+    output.render(&mut menu, dpi);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while menu.hud_preview_loading() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(16));
+        output.render(&mut menu, dpi);
+    }
     output.device.poll(wgpu::PollType::wait_indefinitely())?;
     if let Some(path) = &options.shot {
         let (pixels, size) = read_offscreen(
@@ -133,12 +177,21 @@ pub struct Shell<'a> {
     window: Option<Arc<Window>>,
     menu_output: Option<MenuOutput>,
     app: Option<App>,
+    mic_test_sound: Option<crate::sound::Sound>,
+    playback_test: Option<thread::JoinHandle<bool>>,
     pending: Option<(DemoPlayer, Live)>,
     initial_connection: Option<SocketAddr>,
     /// Last successful / attempted game server, for `reconnect`.
     last_address: Option<SocketAddr>,
     error: Option<Box<dyn Error>>,
-    video_mode: Option<(bool, String)>,
+    video_mode: Option<(String, String, String)>,
+    discord_rpc: DiscordRpc,
+    discord_session_key: String,
+    discord_session_start: i64,
+    discord_client_start: i64,
+    discord_last_poll: Instant,
+    discord_join_deadline: Option<Instant>,
+    applied_server_config: bool,
 }
 
 impl<'a> Shell<'a> {
@@ -150,20 +203,32 @@ impl<'a> Shell<'a> {
     ) -> Self {
         let mut menu = Menu::load(files.clone(), hover, options.settings.clone());
         let menu_open = app.is_none();
-        // When enabled (cvar 0), stock GameUI opens the server browser on boot.
-        if menu_open
-            && options.window.is_none()
-            && options.options_tab.is_none()
-            && options.settings.borrow().get("ui_disable_auto_browser") == "0"
-        {
-            menu.open_utility(crate::menu::UtilityKind::Servers);
+        // Open configured startup dialog (or stock auto-browser when ui_disable_auto_browser == 0).
+        if menu_open && options.window.is_none() && options.options_tab.is_none() {
+            let startup = options
+                .settings
+                .borrow()
+                .get("ui_startup_dialog")
+                .to_owned();
+            let auto_browser = options.settings.borrow().get("ui_disable_auto_browser") == "0";
+            match startup.as_str() {
+                "servers" => menu.open_utility(crate::menu::UtilityKind::Servers),
+                "console" => menu.open_utility(crate::menu::UtilityKind::Console),
+                "options" => menu.open_utility(crate::menu::UtilityKind::Options),
+                _ if auto_browser => menu.open_utility(crate::menu::UtilityKind::Servers),
+                _ => {}
+            }
         }
+        let discord_enabled = !options.check
+            && (options.discord_launch || options.settings.borrow().get("discord_rpc") == "1");
         Self {
             menu,
             menu_open,
             files,
             options,
             app,
+            mic_test_sound: None,
+            playback_test: None,
             window: None,
             menu_output: None,
             pending: None,
@@ -171,6 +236,15 @@ impl<'a> Shell<'a> {
             last_address: None,
             error: None,
             video_mode: None,
+            discord_rpc: DiscordRpc::new(discord_enabled),
+            discord_session_key: String::new(),
+            discord_session_start: unix_timestamp_now(),
+            discord_client_start: unix_timestamp_now(),
+            discord_last_poll: Instant::now() - Duration::from_secs(1),
+            discord_join_deadline: options
+                .discord_launch
+                .then(|| Instant::now() + Duration::from_secs(180)),
+            applied_server_config: false,
         }
     }
 
@@ -183,42 +257,163 @@ impl<'a> Shell<'a> {
         self.error.map_or(Ok(()), Err)
     }
 
+    fn sync_discord_rpc(&mut self) {
+        if self.options.check {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.discord_last_poll) < Duration::from_millis(500) {
+            return;
+        }
+        self.discord_last_poll = now;
+
+        let (enabled, opts, elapsed_mode) = {
+            let settings = self.options.settings.borrow();
+            (
+                settings.get("discord_rpc") == "1",
+                PresenceOptions {
+                    show_server: settings.get("discord_rpc_show_server") != "0",
+                    show_score: settings.get("discord_rpc_show_score") != "0",
+                    show_players: settings.get("discord_rpc_show_players") != "0",
+                },
+                settings.get("discord_rpc_show_elapsed").to_owned(),
+            )
+        };
+        let awaiting_invite = self
+            .discord_join_deadline
+            .is_some_and(|deadline| now < deadline);
+        self.discord_rpc.set_enabled(enabled || awaiting_invite);
+
+        if let Some(address) = self.discord_rpc.take_join()
+            && self.app.as_ref().and_then(App::live_address) != Some(address)
+            && self.pending.as_ref().map(|(_, live)| live.address()) != Some(address)
+        {
+            self.discord_join_deadline = None;
+            if let Some(window) = &self.window {
+                window.focus_window();
+            }
+            if let Err(error) = self.connect(address) {
+                self.menu.notice(error.to_string());
+            }
+        }
+
+        if !enabled {
+            self.discord_rpc.clear();
+            return;
+        }
+
+        let settings = self.options.settings.borrow();
+        let catalog = settings
+            .i18n
+            .catalog_for(settings.get("discord_rpc_localize") == "1");
+        let (session_key, snapshot) =
+            if let Some(app) = self.app.as_ref().filter(|_| self.pending.is_none()) {
+                let (key, _) = app.discord_presence(None, opts, catalog);
+                if key != self.discord_session_key {
+                    self.discord_session_key = key;
+                    self.discord_session_start = unix_timestamp_now();
+                }
+                let ts = match elapsed_mode.as_str() {
+                    "0" => None,
+                    "2" => Some(self.discord_client_start),
+                    _ => Some(self.discord_session_start),
+                };
+                app.discord_presence(ts, opts, catalog)
+            } else if let Some((_, live)) = &self.pending {
+                let target = if !live.map_name.is_empty() {
+                    clean_map_name(&live.map_name)
+                } else if opts.show_server {
+                    live.address().to_string()
+                } else {
+                    String::new()
+                };
+                let ts = (elapsed_mode == "2").then_some(self.discord_client_start);
+                (
+                    format!("connecting:{target}"),
+                    PresenceSnapshot::connecting(&target, ts, catalog),
+                )
+            } else {
+                let ts = (elapsed_mode == "2").then_some(self.discord_client_start);
+                ("menu".to_string(), PresenceSnapshot::main_menu(ts, catalog))
+            };
+
+        if session_key != self.discord_session_key {
+            self.discord_session_key = session_key;
+            self.discord_session_start = unix_timestamp_now();
+        }
+        self.discord_rpc.update(snapshot);
+    }
+
     fn apply_video_mode(&mut self) {
         let Some(window) = &self.window else { return };
         let mode = {
             let settings = self.options.settings.borrow();
+            let display_mode = match settings.get("vid_display_mode") {
+                "fullscreen" => "fullscreen",
+                "borderless" => "borderless",
+                "windowed" => "windowed",
+                _ if settings.get("vid_windowed") == "0" => "fullscreen",
+                _ => "windowed",
+            };
             (
-                settings.get("vid_windowed") == "1",
+                display_mode.to_owned(),
                 settings.get("vid_resolution").to_owned(),
+                settings.get("vid_display").to_owned(),
             )
         };
         if self.video_mode.as_ref() == Some(&mode) {
             return;
         }
-        let (windowed, resolution) = &mode;
+        let (display_mode, resolution, display) = &mode;
         let size = resolution.split_once('x').and_then(|(w, h)| {
             let (w, h): (u32, u32) = (w.parse().ok()?, h.parse().ok()?);
             ((320..=7680).contains(&w) && (240..=4320).contains(&h))
                 .then_some(PhysicalSize::new(w, h))
         });
-        if *windowed {
-            window.set_fullscreen(None);
-            if let Some(size) = size {
-                let _ = window.request_inner_size(size);
-            } else if self.video_mode.is_some() {
-                let _ = window.request_inner_size(LogicalSize::new(1280, 720));
+        let target_monitor = display
+            .parse::<usize>()
+            .ok()
+            .and_then(|idx| window.available_monitors().nth(idx))
+            .or_else(|| window.current_monitor())
+            .or_else(|| window.primary_monitor());
+        match display_mode.as_str() {
+            "windowed" => {
+                window.set_fullscreen(None);
+                window.set_decorations(true);
+                if let Some(size) = size {
+                    let _ = window.request_inner_size(size);
+                } else if self.video_mode.is_some() {
+                    let _ = window.request_inner_size(LogicalSize::new(1280, 720));
+                }
+                if let Some(monitor) = target_monitor {
+                    let pos = monitor.position();
+                    let msize = monitor.size();
+                    let wsize = size.unwrap_or_else(|| {
+                        let scale = window.scale_factor();
+                        LogicalSize::new(1280, 720).to_physical(scale)
+                    });
+                    let x = pos.x + ((msize.width as i32 - wsize.width as i32) / 2).max(0);
+                    let y = pos.y + ((msize.height as i32 - wsize.height as i32) / 2).max(0);
+                    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+                }
             }
-        } else {
-            let monitor = window.current_monitor();
-            let exclusive = size.zip(monitor.as_ref()).and_then(|(size, monitor)| {
-                monitor
-                    .video_modes()
-                    .filter(|mode| mode.size() == size)
-                    .max_by_key(|mode| (mode.refresh_rate_millihertz(), mode.bit_depth()))
-            });
-            window.set_fullscreen(Some(
-                exclusive.map_or(Fullscreen::Borderless(monitor), Fullscreen::Exclusive),
-            ));
+            "borderless" => {
+                window.set_fullscreen(Some(Fullscreen::Borderless(target_monitor)));
+            }
+            _ => {
+                let exclusive = size
+                    .zip(target_monitor.as_ref())
+                    .and_then(|(size, monitor)| {
+                        monitor
+                            .video_modes()
+                            .filter(|mode| mode.size() == size)
+                            .max_by_key(|mode| (mode.refresh_rate_millihertz(), mode.bit_depth()))
+                    });
+                window.set_fullscreen(Some(exclusive.map_or(
+                    Fullscreen::Borderless(target_monitor),
+                    Fullscreen::Exclusive,
+                )));
+            }
         }
         self.video_mode = Some(mode);
     }
@@ -236,19 +431,59 @@ impl<'a> Shell<'a> {
         self.pending = None;
         if let Some(mut app) = self.app.take() {
             app.suspend_input();
+            let gpu = app.take_gpu();
             drop(app);
             if let Some(window) = self.window.clone() {
-                self.start_menu_output(window)?;
+                if let Some(gpu) = gpu {
+                    let mut output = MenuOutput::from_gpu(gpu);
+                    let size = window.inner_size();
+                    output.resize(size.width, size.height);
+                    output.set_vsync(self.options.settings.borrow().vsync());
+                    self.menu_output = Some(output);
+                    window.set_title("RustClient");
+                } else {
+                    self.start_menu_output(window)?;
+                }
             }
         }
         self.menu_open = true;
-        self.menu.reset();
+        self.menu.close_utility(crate::menu::UtilityKind::Loading);
+        self.menu.close_utility(crate::menu::UtilityKind::Players);
+        self.menu.show_windows();
+        if self.applied_server_config {
+            self.applied_server_config = false;
+            let default_cfg = self.options.settings.borrow().default_config().to_owned();
+            self.options
+                .settings
+                .borrow_mut()
+                .user_command(&format!("exec {default_cfg}"));
+        }
         Ok(())
     }
 
     fn connect(&mut self, address: SocketAddr) -> Result<(), Box<dyn Error>> {
+        // As in the retail client, joining a server first leaves the current
+        // game: loading happens over the main menu, not over the old session.
+        if self.app.is_some() {
+            self.leave_game()?;
+        }
         self.last_address = Some(address);
-        let live = Live::connect(address, self.files.clone(), self.options.settings.clone())?;
+        let server_config = self.options.settings.borrow().config_for_server(address);
+        if let Some(cfg) = server_config {
+            self.options
+                .settings
+                .borrow_mut()
+                .user_command(&format!("exec {cfg}"));
+            self.applied_server_config = true;
+        }
+        let files = {
+            let s = self.options.settings.borrow();
+            self.files.with_content_flags(
+                s.get("cl_hdmodels") == "1",
+                s.get("cl_allowdownload") == "1",
+            )
+        };
+        let live = Live::connect(address, files, self.options.settings.clone())?;
         self.menu.loading(live.loading());
         self.pending = Some((DemoPlayer::live(), live));
         self.options
@@ -327,7 +562,18 @@ impl<'a> Shell<'a> {
             return Ok(());
         };
         let was_ready = live.map().is_some();
-        live.poll(player, 0.0, live::Input::default())?;
+        if let Err(error) = live.poll(player, 0.0, live::Input::default()) {
+            if live.needs_reconnect() {
+                let address = live.reconnect_target();
+                self.pending = None;
+                self.options
+                    .settings
+                    .borrow_mut()
+                    .print(&format!("Reconnecting to {address}…"));
+                return self.connect(address);
+            }
+            return Err(error);
+        }
         self.menu.loading(live.loading());
         if !was_ready {
             return Ok(());
@@ -340,22 +586,37 @@ impl<'a> Shell<'a> {
             .ok_or("the map was prepared without a scene")?;
         let mut app = loaded.app(self.options);
         let window = self.window.clone().ok_or("no game window")?;
-        self.menu_output = None;
+        let gpu = self
+            .menu_output
+            .take()
+            .map(MenuOutput::into_gpu)
+            .or_else(|| self.app.take().and_then(|mut old| old.take_gpu()));
         self.app = None;
-        if let Err(error) = app.attach(window.clone()) {
+        let attach_result = match gpu {
+            Some(gpu) => app.attach_with_gpu(window.clone(), gpu),
+            None => app.attach(window.clone()),
+        };
+        if let Err(error) = attach_result {
             self.start_menu_output(window)?;
             self.menu_open = true;
             return Err(error);
         }
         self.app = Some(app);
         self.menu_open = false;
-        self.menu.reset();
+        self.menu.close_utility(crate::menu::UtilityKind::Loading);
+        self.menu.hide_windows();
         Ok(())
     }
 
     fn toggle_console(&mut self) {
         if let Some(app) = &mut self.app {
             app.suspend_input();
+            if !self.menu_open {
+                self.menu_open = true;
+                self.menu.show_windows();
+                self.menu.open_utility(crate::menu::UtilityKind::Console);
+                return;
+            }
         }
         self.menu.toggle_console();
     }
@@ -388,7 +649,11 @@ impl<'a> Shell<'a> {
         };
         let effect = match self.options.settings.borrow().binding(&key) {
             Some("toggleconsole") => Effect::ToggleConsole,
-            Some("togglemenu") if !self.menu.utility_open() && self.app.is_some() => {
+            Some("togglemenu")
+                if self.app.is_some()
+                    && !self.menu.game_ui_open()
+                    && !self.menu.has_modal_utility() =>
+            {
                 Effect::ToggleMenu
             }
             _ => return false,
@@ -409,15 +674,23 @@ impl<'a> Shell<'a> {
             Action::Resume => {
                 self.pending = None;
                 self.menu_open = false;
-                self.menu.reset();
+                self.menu.hide_windows();
             }
             Action::Disconnect => self.leave_game()?,
             Action::CancelLoading => {
                 self.pending = None;
-                self.menu.reset();
+                self.menu.close_utility(crate::menu::UtilityKind::Loading);
             }
             Action::CloseGameUi => {
                 self.menu.reset();
+            }
+            Action::TestPlayback { device, volume } => {
+                if self.playback_test.is_none() {
+                    let files = self.files.clone();
+                    self.playback_test = Some(thread::spawn(move || {
+                        crate::sound::test_playback(&files, &device, volume)
+                    }));
+                }
             }
             Action::Quit => event_loop.exit(),
             Action::Command(Effect::Connect(address)) => self.connect(address)?,
@@ -436,7 +709,6 @@ impl<'a> Shell<'a> {
                         .print("reconnect: no previous server");
                     return Ok(());
                 };
-                let _ = self.leave_game();
                 self.connect(address)?;
             }
             Action::Command(Effect::Disconnect) => self.leave_game()?,
@@ -445,7 +717,11 @@ impl<'a> Shell<'a> {
                 if let Some(app) = &mut self.app {
                     app.suspend_input();
                     self.menu_open = !self.menu_open;
-                    self.menu.reset();
+                    if self.menu_open {
+                        self.menu.show_windows();
+                    } else {
+                        self.menu.hide_windows();
+                    }
                 }
             }
             Action::Command(Effect::ToggleMute(score_id)) => {
@@ -493,15 +769,21 @@ impl<'a> Shell<'a> {
 
     fn handle_local_command(&mut self, command: &str) -> bool {
         match command {
-            "__mic_test" => {
+            "__mic_test_start" | "__mic_test" => {
                 if let Some(app) = &mut self.app {
                     app.play_mic_test();
                 } else {
-                    let sound = crate::sound::Sound::start(self.files.clone());
+                    let settings = self.options.settings.borrow();
+                    let sound = self.mic_test_sound.get_or_insert_with(|| {
+                        crate::sound::Sound::start(self.files.clone(), settings.get("audio_output"))
+                    });
                     sound.play_mic_test();
-                    // Keep the mixer thread alive for the short tone.
-                    std::mem::forget(sound);
                 }
+                true
+            }
+            "__mic_test_stop" => {
+                crate::voice::stop_mic_test();
+                self.mic_test_sound = None;
                 true
             }
             "buy" | "buyequip" => {
@@ -607,13 +889,23 @@ impl ApplicationHandler for Shell<'_> {
             return;
         }
         let result = (|| -> Result<(), Box<dyn Error>> {
-            let window = Arc::new(
-                event_loop.create_window(
-                    Window::default_attributes()
-                        .with_title("RustClient")
-                        .with_inner_size(LogicalSize::new(1280, 720)),
-                )?,
-            );
+            let mut attributes = Window::default_attributes()
+                .with_title("RustClient")
+                .with_inner_size(LogicalSize::new(1280, 720));
+            #[cfg(target_os = "linux")]
+            {
+                attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+                    attributes,
+                    "rustclient",
+                    "rustclient",
+                );
+                attributes = winit::platform::x11::WindowAttributesExtX11::with_name(
+                    attributes,
+                    "rustclient",
+                    "rustclient",
+                );
+            }
+            let window = Arc::new(event_loop.create_window(attributes)?);
             if let Some(app) = &mut self.app {
                 app.attach(window.clone())?;
             } else {
@@ -628,6 +920,70 @@ impl ApplicationHandler for Shell<'_> {
                     .map_or_else(Session::default, App::session),
                 self.menu_open,
             );
+            const STANDARD_MODES: &[(u32, u32)] = &[
+                // 4:3 / 5:4
+                (640, 480),
+                (800, 600),
+                (1024, 768),
+                (1152, 864),
+                (1280, 960),
+                (1280, 1024),
+                (1440, 1080),
+                (1600, 1200),
+                // 16:9
+                (1280, 720),
+                (1366, 768),
+                (1600, 900),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+                // 16:10
+                (1280, 800),
+                (1440, 900),
+                (1680, 1050),
+                (1920, 1200),
+                (2560, 1600),
+                // 21:9
+                (2560, 1080),
+                (3440, 1440),
+            ];
+            let displays: Vec<crate::menu::DisplayInfo> = event_loop
+                .available_monitors()
+                .enumerate()
+                .map(|(idx, monitor)| {
+                    let msize = monitor.size();
+                    let label = match monitor.name().filter(|n| !n.trim().is_empty()) {
+                        Some(name) => format!("{}: {}", idx + 1, name.trim()),
+                        None => format!("Display {}", idx + 1),
+                    };
+                    let mut modes: Vec<(u32, u32)> = monitor
+                        .video_modes()
+                        .map(|m| {
+                            let s = m.size();
+                            (s.width, s.height)
+                        })
+                        .filter(|&(w, h)| (320..=7680).contains(&w) && (240..=4320).contains(&h))
+                        .collect();
+                    if (320..=7680).contains(&msize.width) && (240..=4320).contains(&msize.height) {
+                        modes.push((msize.width, msize.height));
+                    }
+                    let max_w = modes.iter().map(|&(w, _)| w).max().unwrap_or(msize.width);
+                    let max_h = modes.iter().map(|&(_, h)| h).max().unwrap_or(msize.height);
+                    for &(w, h) in STANDARD_MODES {
+                        if w <= max_w && h <= max_h {
+                            modes.push((w, h));
+                        }
+                    }
+                    modes.sort_unstable();
+                    modes.dedup();
+                    crate::menu::DisplayInfo {
+                        id: idx.to_string(),
+                        label,
+                        modes,
+                    }
+                })
+                .collect();
+            self.menu.set_displays(displays);
             self.window = Some(window);
             self.apply_video_mode();
             if let Some(address) = self.initial_connection.take() {
@@ -648,6 +1004,29 @@ impl ApplicationHandler for Shell<'_> {
         }
         if matches!(event, WindowEvent::RedrawRequested) {
             self.apply_video_mode();
+            self.sync_discord_rpc();
+            if self
+                .playback_test
+                .as_ref()
+                .is_some_and(|test| test.is_finished())
+                && let Some(test) = self.playback_test.take()
+                && !test.join().unwrap_or(false)
+                && self.menu.options_open()
+            {
+                let message = self
+                    .options
+                    .settings
+                    .borrow()
+                    .i18n
+                    .t(i18n::Key::OptionsPlaybackTestFailed)
+                    .to_owned();
+                self.menu.notice(message);
+            }
+            if self.app.is_some() || !self.menu.options_open() {
+                self.mic_test_sound = None;
+            } else if let Some(sound) = &mut self.mic_test_sound {
+                sound.update_output(self.options.settings.borrow().get("audio_output"));
+            }
         }
         if !self.menu.game_ui_open() && self.handle_overlay_binding(&event, event_loop) {
             return;
@@ -718,13 +1097,16 @@ impl ApplicationHandler for Shell<'_> {
         if matches!(event, WindowEvent::RedrawRequested)
             && let Err(error) = self.poll_connect()
         {
-            let message = format!("Connection failed: {error}");
+            let message = i18n::tr!(
+                self.options.settings.borrow().i18n,
+                i18n::Key::LoadingConnectionFailed,
+                error = error
+            );
             eprintln!("{message}");
             self.pending = None;
-            self.menu.reset();
             self.menu_open = true;
             self.options.settings.borrow_mut().print(&message);
-            self.menu.notice(message.clone());
+            self.menu.loading(live::Loading::error(message.clone()));
             self.menu.status(Some(message));
         }
         if let Some(app) = &mut self.app {
@@ -751,6 +1133,16 @@ impl ApplicationHandler for Shell<'_> {
             match event {
                 WindowEvent::RedrawRequested => {
                     if let Some(output) = &mut self.menu_output {
+                        if let Some(window) = &self.window {
+                            let size = window.inner_size();
+                            if size.width > 0
+                                && size.height > 0
+                                && (size.width != output.config.width
+                                    || size.height != output.config.height)
+                            {
+                                output.resize(size.width, size.height);
+                            }
+                        }
                         output.set_vsync(self.options.settings.borrow().vsync());
                         output.render(&mut self.menu, dpi);
                     }
@@ -785,7 +1177,7 @@ impl ApplicationHandler for Shell<'_> {
                         self.options
                             .settings
                             .borrow_mut()
-                            .print(&format!("Map changed — reconnecting to {address}…"));
+                            .print(&format!("Reconnecting to {address}…"));
                         if let Err(error) = self.connect(address) {
                             let message = format!("Reconnect failed: {error}");
                             self.options.settings.borrow_mut().print(&message);

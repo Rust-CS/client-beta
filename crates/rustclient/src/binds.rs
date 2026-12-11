@@ -239,7 +239,13 @@ mod tests {
 
     #[test]
     fn spellings_round_trip() {
-        for chord in ["r", "ctrl+r", "lctrl+rshift+1", "mouse4+mwheelup", "uparrow"] {
+        for chord in [
+            "r",
+            "ctrl+r",
+            "lctrl+rshift+1",
+            "mouse4+mwheelup",
+            "uparrow",
+        ] {
             assert_eq!(file_name(&normalize(chord)), chord);
         }
         assert_eq!(normalize("R+CTRL"), "keyr+ctrl");

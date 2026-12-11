@@ -42,15 +42,18 @@ impl Value {
 }
 
 pub fn decode(bytes: &[u8]) -> String {
-    let endian: Option<fn([u8; 2]) -> u16> = match bytes.get(..2) {
-        Some([0xff, 0xfe]) => Some(u16::from_le_bytes),
-        Some([0xfe, 0xff]) => Some(u16::from_be_bytes),
+    let utf16: Option<(usize, fn([u8; 2]) -> u16)> = match bytes.get(..2) {
+        Some([0xff, 0xfe]) => Some((2, u16::from_le_bytes)),
+        Some([0xfe, 0xff]) => Some((2, u16::from_be_bytes)),
+        _ if bytes.chunks_exact(2).take(32)
+            .filter(|pair| pair[0].is_ascii() && pair[0] != 0 && pair[1] == 0)
+            .count() > 8 => Some((0, u16::from_le_bytes)),
         _ => None,
     };
-    if let Some(endian) = endian {
+    if let Some((start, endian)) = utf16 {
         return String::from_utf16_lossy(
-            &bytes[2..]
-                .as_chunks::<2>()
+            &bytes[start..]
+            .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&bytes| endian(bytes))

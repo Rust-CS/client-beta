@@ -10,12 +10,13 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::binds::Keys;
 use crate::brush_entities::BrushEntities;
 use crate::camera::Camera;
 use crate::demo_player::{DemoPlayer, info_value};
 use crate::effects::Effects;
 use crate::gamma::GammaTables;
-use crate::hud::{HUD_COLOR, HudRect, crosshair, number};
+use crate::hud::{HudRect, crosshair, number};
 use crate::light_styles::LightStyles;
 use crate::lightmaps::LightmapAtlas;
 use crate::live::{Input as LiveInput, Live, button, player_is_playable};
@@ -25,7 +26,6 @@ use crate::player_move::{
     MAX_PHYSENT_BRUSHES, MAX_PHYSENT_PLAYERS, MoveInput, MoveVars, Player, Solids,
 };
 use crate::renderer::{FrameInput, Output, Renderer, Translucent};
-use crate::binds::Keys;
 use crate::settings::{Client, Effect, mouse_key};
 use crate::sky::SkyBox;
 use crate::sprites::{SpriteScene, View};
@@ -61,13 +61,18 @@ const OBS_MAP_CHASE: i32 = 6;
 const SPEC_VIEW_HEIGHT: f32 = 28.0;
 const SPEC_DUCK_VIEW: f32 = 12.0;
 const SPEC_DEAD_VIEW: f32 = -8.0;
-const SPEC_CHASE_DIST: f32 = 112.0;
+/// Stock GoldSrc chase camera distance (`V_GetChaseOrigin`).
+const SPEC_CHASE_DIST: f32 = 96.0;
+/// Altitude for fallback 3D top-down overview camera when no 2D overview BMP exists.
+const SPEC_MAP_HEIGHT: f32 = 512.0;
 /// How fast chase distance recovers after clearing a wall (`1/s`).
 const SPEC_CHASE_OUT_RATE: f32 = 6.0;
 /// How fast eye height follows duck/stand (`1/s`).
 const SPEC_HEIGHT_RATE: f32 = 14.0;
 /// Soft follow on chase/map camera origin so wall clips do not stutter.
 const SPEC_ORIGIN_RATE: f32 = 18.0;
+/// Smooth follow rate for server-driven roaming origin (`OBS_ROAMING`).
+const SPEC_ROAM_RATE: f32 = 28.0;
 
 fn spectator_target<'a>(
     demo: &'a DemoPlayer,
@@ -266,9 +271,50 @@ fn apply_spectator_camera(
     };
     state.spec_seconds = seconds;
 
+    // Free Look (OBS_ROAMING) and Free Map Overview (OBS_MAP_FREE) move freely
+    // using the spectator's own position rather than locking onto a target.
+    if mode == OBS_ROAMING {
+        let reset = state.spec_key.0 != OBS_ROAMING;
+        state.spec_key = (OBS_ROAMING, 0);
+        let desired = if origin_plausible(local_origin) {
+            local_origin
+        } else if origin_plausible(client_feet) {
+            client_feet
+        } else {
+            state.spec_origin.unwrap_or(local_origin)
+        };
+        camera.origin = settle_spec_origin(state, desired, reset, SPEC_ROAM_RATE, dt);
+        state.spec_focus = Some(camera.origin);
+        return;
+    }
+
+    if mode == OBS_MAP_FREE {
+        let reset = state.spec_key.0 != OBS_MAP_FREE;
+        state.spec_key = (OBS_MAP_FREE, 0);
+        let base = if origin_plausible(local_origin) {
+            local_origin
+        } else if origin_plausible(client_feet) {
+            client_feet
+        } else {
+            state.spec_focus.unwrap_or(local_origin)
+        };
+        state.spec_focus = Some(base);
+        // Top-down overview camera; trace upward so we stay inside the map ceiling.
+        let ceil = world.trace(base, base + Vec3::Z * SPEC_MAP_HEIGHT);
+        let top = if ceil.hit() {
+            ceil.end - Vec3::Z * 16.0
+        } else {
+            base + Vec3::Z * SPEC_MAP_HEIGHT
+        };
+        camera.pitch = 89.0;
+        camera.yaw = 0.0;
+        camera.origin = settle_spec_origin(state, top, reset, SPEC_ORIGIN_RATE, dt);
+        return;
+    }
+
     let Some(target) = spectator_target(demo, data, view_entity) else {
         // Same idea as `vJumpOrigin`: keep the last in-map camera if simorg is junk.
-        if mode == OBS_ROAMING || mode == 0 {
+        if mode == 0 {
             camera.origin = if origin_plausible(local_origin) {
                 local_origin
             } else if origin_plausible(client_feet) {
@@ -314,10 +360,9 @@ fn apply_spectator_camera(
             .filter(|&p| origin_plausible(p))
     });
 
+    let target_dead = local_player_number(demo) == Some(target.number) || target.solid == 0;
     // Deathcam free-chase: aim once at the killer (`V_GetDirectedChasePosition`).
-    let death_chase = mode == OBS_CHASE_FREE
-        && killer_origin.is_some()
-        && (local_player_number(demo) == Some(target.number) || target.solid == 0);
+    let death_chase = mode == OBS_CHASE_FREE && killer_origin.is_some() && target_dead;
     if death_chase {
         if !state.spec_death_look {
             if let Some((pitch, yaw)) = killer_origin.and_then(|pos| look_at(focus, pos)) {
@@ -330,7 +375,7 @@ fn apply_spectator_camera(
         state.spec_death_look = false;
     }
 
-    let locked_angles = if mode == OBS_CHASE_LOCKED {
+    let locked_angles = if mode == OBS_CHASE_LOCKED && target_dead {
         killer_origin
             .and_then(|pos| look_at(focus, pos))
             .unwrap_or_else(|| {
@@ -369,7 +414,12 @@ fn apply_spectator_camera(
 
     match mode {
         OBS_IN_EYE => {
-            camera.origin = focus;
+            // Prefer exact server-synced eye origin when close to the watched player.
+            let view_ofs = Vec3::from_array(data.vec3("view_ofs"));
+            let exact_eye = origin_plausible(local_origin)
+                && view_ofs.z > 0.0
+                && client_feet.distance_squared(feet) < 48.0 * 48.0;
+            camera.origin = if exact_eye { local_origin } else { focus };
             camera.pitch = in_eye_pitch(entity_angles.x);
             camera.yaw = entity_angles.y.rem_euclid(360.0);
             if target.solid == 0 {
@@ -386,35 +436,23 @@ fn apply_spectator_camera(
             set_chase(pitch, yaw, SPEC_CHASE_DIST);
         }
         OBS_CHASE_FREE => {
+            if reset && !death_chase {
+                camera.yaw = entity_angles.y.rem_euclid(360.0);
+                camera.pitch = 15.0;
+            }
             set_chase(camera.pitch, camera.yaw, SPEC_CHASE_DIST);
         }
         OBS_MAP_CHASE => {
             let yaw = entity_angles.y.rem_euclid(360.0);
-            camera.pitch = 35.0;
-            camera.yaw = yaw;
-            set_chase(35.0, yaw, 220.0);
-        }
-        OBS_ROAMING => {
-            camera.origin = if origin_plausible(local_origin) {
-                local_origin
+            let ceil = world.trace(focus, focus + Vec3::Z * SPEC_MAP_HEIGHT);
+            let top = if ceil.hit() {
+                ceil.end - Vec3::Z * 16.0
             } else {
-                state.spec_origin.unwrap_or(local_origin)
+                focus + Vec3::Z * SPEC_MAP_HEIGHT
             };
-            state.spec_origin = Some(camera.origin);
-        }
-        OBS_MAP_FREE => {
-            // Keep mouse yaw; clamp pitch into a map-friendly range.
-            let pitch = 51.25 + 38.75 * (camera.pitch / 90.0).clamp(-1.0, 1.0);
-            camera.pitch = pitch.clamp(10.0, 89.0);
-            let map_focus = feet + Vec3::Z * (280.0 * ((90.0 - camera.pitch) / 90.0).max(0.15));
-            let look = Camera {
-                origin: map_focus,
-                pitch: camera.pitch,
-                yaw: camera.yaw,
-                roll: 0.0,
-            };
-            let desired = map_focus - look.forward() * 200.0;
-            camera.origin = settle_spec_origin(state, desired, reset, SPEC_ORIGIN_RATE, dt);
+            camera.pitch = 89.0;
+            camera.yaw = yaw;
+            camera.origin = settle_spec_origin(state, top, reset, SPEC_ORIGIN_RATE, dt);
         }
         _ => {
             // Pre-observer deathcam (iuser1 still 0): lift above the body.
@@ -489,7 +527,14 @@ fn movement_sound(effects: &mut Effects, world: &WorldTrace, player: &Player) ->
     } else {
         return false;
     };
-    effects.footstep(world, player.feet(), player.ladder, player.water_level, player.ducked, Some(volume));
+    effects.footstep(
+        world,
+        player.feet(),
+        player.ladder,
+        player.water_level,
+        player.ducked,
+        Some(volume),
+    );
     true
 }
 
@@ -503,36 +548,23 @@ pub struct Scene {
     pub gamma: GammaTables,
 }
 
+/// `V_CalcBob`: the walk cycle that lifts the eyes and pushes the gun.
+/// Counter-Strike's gun does not trail behind a turn or dip on landing.
 #[derive(Default)]
 pub struct ViewMotion {
     cycle: f32,
     bob: f32,
     last_time: Option<f32>,
-    last_forward: Option<Vec3>,
-    /// Brief downward dip after a landing (`player.landed` / ground contact).
-    land_dip: f32,
-    was_on_ground: bool,
 }
 
 impl ViewMotion {
+    /// Where the gun sits from the bobbed eyes: the eyes already carry the
+    /// vertical bob, so it only slides along the view.
     fn update(&mut self, time: f32, camera: &Camera, player: &Player) -> Vec3 {
         let dt = self
             .last_time
             .replace(time)
             .map_or(0.0, |last| (time - last).clamp(0.0, 0.1));
-        let forward = camera.forward();
-        let previous = self.last_forward.get_or_insert(forward);
-        let difference = forward - *previous;
-        *previous = (*previous + difference * (dt * 5.0 * difference.length().max(1.0)).min(1.0))
-            .normalize_or_zero();
-        if player.landed > 0.0 || (!self.was_on_ground && player.on_ground) {
-            let impact = (player.landed / 200.0).clamp(0.35, 1.0);
-            self.land_dip = -6.0 * impact;
-        }
-        self.was_on_ground = player.on_ground;
-        if self.land_dip < 0.0 {
-            self.land_dip = (self.land_dip + dt * 28.0).min(0.0);
-        }
         if player.on_ground {
             // cl_bobcycle 0.8, cl_bobup 0.5, cl_bob 0.01
             self.cycle = (self.cycle + dt) % 0.8;
@@ -540,11 +572,17 @@ impl ViewMotion {
             self.bob = (player.velocity.truncate().length() * 0.01 * (0.3 + 0.7 * phase.sin()))
                 .clamp(-7.0, 4.0);
         }
-        forward * (0.4 * self.bob) + Vec3::Z * (self.bob - 1.0 + self.land_dip) - difference * 5.0
+        camera.forward() * (0.4 * self.bob) - Vec3::Z
     }
 }
 
-/// What the map holds besides its static geometry.
+/// What the options preview draws on top of the map: the HUD and crosshair together.
+pub(crate) struct PreviewOverlay<'a> {
+    pub hud: &'a mut crate::live_hud::LiveHud,
+    pub crosshair: crate::hud::CrosshairStyle,
+    pub dynamic: bool,
+}
+
 pub struct MapState {
     pub settings: Client,
     pub light_styles: LightStyles,
@@ -587,7 +625,6 @@ pub struct LivePlayer {
     crosshair_gap: f32,
     last_sound_command: u32,
     /// Previous viewmodel sequence for a short blend into the new pose.
-    view_blend: Option<ViewBlend>,
     /// Spectator smoothing: last mode/target, eye height, chase distance, origin.
     spec_key: (i32, u16),
     spec_height: f32,
@@ -598,72 +635,22 @@ pub struct LivePlayer {
     /// Deathcam already aimed at `iuser3` once.
     spec_death_look: bool,
     spec_seconds: f32,
+    watched_hands: Option<usize>,
+    view_shots: usize,
 }
 
-/// Hands fading from one weapon sequence into another.
-#[derive(Clone, Copy)]
-struct ViewBlend {
-    sequence: usize,
-    started: f32,
-    /// Sequence left behind, its frame, and when the change happened.
-    previous: Option<(usize, f32, f32)>,
+/// Remembers the watched player's weapon and says when it is another.
+fn in_eye_model_changed(last: &mut Option<usize>, now: Option<usize>) -> bool {
+    std::mem::replace(last, now) != now && now.is_some()
 }
 
-fn live_view_transition(
-    blend: &mut Option<ViewBlend>,
-    model: Option<usize>,
-    studio: &StudioScene,
-    sequence: usize,
-    anim_time: f32,
-    time: f32,
-) -> Option<studio::pose::Transition> {
-    const BLEND: f32 = 0.2;
-    let Some(model) = model else {
-        *blend = None;
-        return None;
-    };
-    let studio_model = studio.models.get(model)?;
-    match blend {
-        Some(state) if state.sequence != sequence => {
-            let previous_sequence = state.sequence;
-            let previous_started = state.started;
-            let frame = studio::pose::sequence_frame(
-                studio_model,
-                &AnimationState {
-                    sequence: previous_sequence,
-                    anim_time: previous_started,
-                    frame_rate: 1.0,
-                    ..AnimationState::default()
-                },
-                anim_time.max(time),
-            );
-            *state = ViewBlend {
-                sequence,
-                started: anim_time,
-                previous: Some((previous_sequence, frame, time)),
-            };
-        }
-        Some(state) => {
-            state.started = anim_time;
-        }
-        None => {
-            *blend = Some(ViewBlend {
-                sequence,
-                started: anim_time,
-                previous: None,
-            });
-        }
+/// The studio model of the weapon in the viewed player's hands.
+fn data_model(demo: &DemoPlayer) -> Option<usize> {
+    if demo.watched_in_eye().is_some() {
+        return demo.watched_view_model();
     }
-    blend.as_ref().and_then(|state| {
-        let (sequence, frame, started) = state.previous?;
-        let weight = 1.0 - (time - started) / BLEND;
-        (weight > 0.0).then_some(studio::pose::Transition {
-            sequence,
-            frame,
-            blending: [0; 2],
-            weight,
-        })
-    })
+    let data = demo.client().client_data()?;
+    demo.studio_model(data.i32("viewmodel"))
 }
 
 impl MapState {
@@ -777,6 +764,30 @@ impl MapState {
             camera.pitch = angles.x;
             camera.yaw = angles.y;
         }
+        // The server sends the watched player's hands no animation, so a
+        // new weapon in them starts from its idle.
+        if in_eye_model_changed(
+            &mut self.live_player.watched_hands,
+            demo.watched_view_model(),
+        ) {
+            live.weapon_anim = (0, 0, demo.client_time(seconds));
+        }
+        if let Some(shot) = demo.local_shot.take()
+            && let Some(model) = data_model(demo)
+            && let Some(model) = self.studio.models.get(model)
+        {
+            let labels = model
+                .sequences
+                .iter()
+                .map(|sequence| sequence.label.as_str());
+            let choices = crate::weapon_events::shoot_sequences(labels, &shot);
+            if !choices.is_empty() {
+                // Each shot of a burst starts over, with another of the takes.
+                let take = choices[self.live_player.view_shots % choices.len()];
+                self.live_player.view_shots = self.live_player.view_shots.wrapping_add(1);
+                live.weapon_anim = (take as u8, live.weapon_anim.1, demo.client_time(seconds));
+            }
+        }
         let (sequence, body, anim_time) = live.weapon_anim;
         let weapon_sequence = usize::from(sequence);
         let state = &mut self.live_player;
@@ -843,7 +854,7 @@ impl MapState {
             }
         }
         let data = demo.client().client_data();
-        let model = data.and_then(|data| demo.studio_model(data.i32("viewmodel")));
+        let model = data_model(demo);
         let view_entity = live.view_entity;
         if state.data_serial != live.data_serial
             && let Some(data) = data
@@ -1000,6 +1011,7 @@ impl MapState {
         }
         let mode = self.settings.borrow().number("net_graph").clamp(0.0, 3.0) as u8;
         live.sync_net_graph(mode, fps);
+        live.hud.sync_avatars(demo.client());
         let mut model_offset = Vec3::ZERO;
         if state.playable {
             if let Some(mut predicted) = state.authoritative.clone() {
@@ -1028,38 +1040,34 @@ impl MapState {
                 state,
             );
         }
-        let transition = live_view_transition(
-            &mut state.view_blend,
-            model.filter(|_| state.playable),
-            &self.studio,
-            weapon_sequence,
-            anim_time,
-            seconds,
-        );
         let right_hand = self.settings.borrow().get("cl_righthand") != "0";
-        self.view_model = model.filter(|_| state.playable).map(|model| ModelEntity {
-            model,
-            origin: camera.origin + model_offset,
-            angles: Vec3::new(
-                -(camera.pitch + state.punch.x),
-                camera.yaw + state.punch.y,
-                0.0,
-            ),
-            skin: 0,
-            body: i32::from(body),
-            state: AnimationState {
-                sequence: weapon_sequence,
-                anim_time,
-                ..AnimationState::default()
-            },
-            gait: None,
-            carried: None,
-            transition,
-            number: None,
-            view_model: true,
-            mirror_view: right_hand,
-            render: Default::default(),
-        });
+        let in_eye = demo.watched_in_eye().is_some();
+        self.view_model = model
+            .filter(|_| state.playable || in_eye)
+            .map(|model| ModelEntity {
+                model,
+                origin: camera.origin + model_offset,
+                angles: Vec3::new(
+                    -(camera.pitch + state.punch.x),
+                    camera.yaw + state.punch.y,
+                    0.0,
+                ),
+                skin: 0,
+                body: i32::from(body),
+                state: AnimationState {
+                    sequence: weapon_sequence,
+                    anim_time,
+                    ..AnimationState::default()
+                },
+                gait: None,
+                carried: None,
+                // The engine switches the hands' sequences at once.
+                transition: None,
+                number: None,
+                view_model: true,
+                mirror_view: demo.mirrors_view(model, right_hand),
+                render: Default::default(),
+            });
         Ok(self.update(seconds, camera))
     }
 
@@ -1080,7 +1088,7 @@ impl MapState {
     /// The crosshair and the classic CS 1.6 play HUD.
     fn hud(&self, size: [f32; 2]) -> Vec<HudRect> {
         let settings = self.settings.borrow();
-        let style = (settings.crosshair_scale(), settings.color());
+        let style = settings.crosshair_style(size[0]);
         if let Some(live) = &self.live {
             let mut rects = if self.live_player.playable && !live.hud.hide_crosshair() {
                 let gap = if settings.get("cl_dynamiccrosshair") == "1" {
@@ -1097,7 +1105,9 @@ impl MapState {
                 Vec::new()
             };
             if let Some(player) = &self.demo {
-                live.hud.draw(size, player.client(), &mut rects);
+                live.hud.set_hud_scale(settings.hud_scale());
+                live.hud
+                    .draw(size, player.client(), &mut rects, settings.hud_color());
             }
             return rects;
         }
@@ -1117,7 +1127,7 @@ impl MapState {
                 size[0] - height,
                 size[1] - height * 1.6,
                 height,
-                HUD_COLOR,
+                settings.hud_color(),
             ));
         }
         rects
@@ -1299,6 +1309,16 @@ impl MapState {
 
     /// Draws the map as `camera` sees it at `seconds` since the map started.
     pub fn render(&mut self, renderer: &mut Renderer, camera: &Camera, seconds: f32) {
+        self.render_with_preview(renderer, camera, seconds, None);
+    }
+
+    pub(crate) fn render_with_preview(
+        &mut self,
+        renderer: &mut Renderer,
+        camera: &Camera,
+        seconds: f32,
+        mut preview: Option<PreviewOverlay<'_>>,
+    ) {
         let (base_fov, wide, volume, vsync, logofile, logocolor) = {
             let settings = self.settings.borrow();
             (
@@ -1350,6 +1370,8 @@ impl MapState {
             match settings.get("vid_aspect") {
                 "4:3" => 4.0 / 3.0,
                 "16:9" => 16.0 / 9.0,
+                "16:10" => 16.0 / 10.0,
+                "21:9" => 21.0 / 9.0,
                 _ => renderer.aspect(),
             }
         };
@@ -1359,10 +1381,16 @@ impl MapState {
             fov
         };
         renderer.set_vsync(vsync);
-        if let Some(sound) = &self.effects.sound {
+        {
+            let s = self.settings.borrow();
+            renderer.set_texture_filter(s.get("gl_texture_filter") != "0");
+            renderer.set_gamma(s.number("gamma"), s.number("brightness"));
+        }
+        if let Some(sound) = &mut self.effects.sound {
             sound.set_volume(volume);
             let settings = self.settings.borrow();
-            let voice_scale = settings.number("voice_scale") * settings.number("voice_volume");
+            sound.update_output(settings.get("audio_output"));
+            let voice_scale = settings.number("voice_scale");
             sound.set_voice_scale(voice_scale);
             sound.set_suit_volume(settings.number("suitvolume"));
             sound.set_music_volume(settings.number("mp3volume"));
@@ -1452,7 +1480,21 @@ impl MapState {
         let translucent: Vec<Translucent> = translucent.into_iter().map(|(_, item)| item).collect();
 
         let size = renderer.size();
-        let mut hud = self.hud(size);
+        let mut hud = match &mut preview {
+            Some(overlay) => {
+                let settings = self.settings.borrow();
+                let gap = if overlay.dynamic {
+                    self.weapons.as_ref().map_or(6.0, Weapons::crosshair_gap)
+                } else {
+                    6.0
+                };
+                let mut rects = crosshair(size, gap, overlay.crosshair);
+                overlay.hud.set_hud_scale(settings.hud_scale());
+                rects.extend(overlay.hud.draw_preview(size, settings.hud_color()));
+                rects
+            }
+            None => self.hud(size),
+        };
         if let Some(liquid) = self.solids().liquid(eye) {
             let color = match liquid {
                 bsp::contents::SLIME => [0.16, 0.32, 0.04, 0.3],
@@ -1462,11 +1504,15 @@ impl MapState {
             hud.insert(0, HudRect::solid([0.0, 0.0], size, color));
         }
 
-        let hud_atlas = self.live.as_ref().and_then(|live| live.hud.sprite_atlas());
+        let hud_atlas = match &preview {
+            Some(overlay) => overlay.hud.sprite_atlas(),
+            None => self.live.as_ref().and_then(|live| live.hud.sprite_atlas()),
+        };
         let overview_atlas = self
             .live
             .as_ref()
             .and_then(|live| live.hud.overview_atlas());
+        let avatar_atlas = self.live.as_ref().and_then(|live| live.hud.avatar_atlas());
         let fog = self
             .live
             .as_ref()
@@ -1497,6 +1543,7 @@ impl MapState {
             hud: &hud,
             hud_atlas,
             overview_atlas,
+            avatar_atlas,
             dlights: &world_lights,
             fog,
             pvs: &self.pvs,
@@ -1765,8 +1812,98 @@ impl App {
         Ok(())
     }
 
+    pub(crate) fn attach_with_gpu(
+        &mut self,
+        window: Arc<Window>,
+        mut gpu: crate::renderer::GpuOutput,
+    ) -> Result<(), Box<dyn Error>> {
+        let scene = self.scene.take().ok_or("map renderer already started")?;
+        let size = window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            gpu.config.width = size.width;
+            gpu.config.height = size.height;
+        }
+        crate::renderer::set_vsync(
+            &gpu.target,
+            &gpu.device,
+            &mut gpu.config,
+            self.map.settings.borrow().vsync(),
+        );
+        self.renderer = Some(Renderer::from_gpu(gpu, &scene, &self.map)?);
+        window.set_title(&self.title);
+        self.window = Some(window);
+        self.last_frame = Instant::now();
+        self.map_start = self.last_frame;
+        Ok(())
+    }
+
+    pub(crate) fn take_gpu(&mut self) -> Option<crate::renderer::GpuOutput> {
+        self.renderer.take().map(Renderer::into_gpu)
+    }
+
     pub fn session(&self) -> crate::menu::Session {
         crate::menu::Session { active: true }
+    }
+
+    /// Session key (for timestamp resets) and current Discord Rich Presence snapshot.
+    pub fn discord_presence(
+        &self,
+        start_timestamp: Option<i64>,
+        opts: crate::discord_rpc::PresenceOptions,
+        catalog: &i18n::Catalog,
+    ) -> (String, crate::discord_rpc::PresenceSnapshot) {
+        use crate::discord_rpc::{LivePresence, PresenceSnapshot, clean_map_name};
+
+        if let Some(live) = &self.map.live {
+            let address = live.address().to_string();
+            let map_clean = clean_map_name(&live.map_name);
+            let session_key = format!("live:{address}:{map_clean}");
+            let (max_players, local_team, local_kd) = match &self.map.demo {
+                Some(demo) => {
+                    let client = demo.client();
+                    let local_id = client.server.as_ref().map(|s| s.player_number + 1);
+                    let team = local_id.and_then(|id| live.hud.team_of(id));
+                    let kd = local_id.and_then(|id| live.hud.player_kd(id));
+                    (client.max_clients(), team, kd)
+                }
+                None => (0, None, None),
+            };
+            let hostname = live.hostname();
+            let snapshot = PresenceSnapshot::live(
+                &LivePresence {
+                    server_name: hostname
+                        .as_deref()
+                        .unwrap_or_else(|| live.hud.server_name()),
+                    address: &address,
+                    map_name: &live.map_name,
+                    team_score: live.hud.team_score(),
+                    players: live.hud.player_count(),
+                    max_players,
+                    local_team,
+                    local_kd,
+                },
+                start_timestamp,
+                opts,
+                catalog,
+            );
+            return (session_key, snapshot);
+        }
+
+        if self.map.demo.is_some() {
+            let label = clean_map_name(&self.title);
+            let session_key = format!("demo:{label}");
+            return (
+                session_key,
+                PresenceSnapshot::demo(&label, start_timestamp, catalog),
+            );
+        }
+
+        let map = clean_map_name(&self.title);
+        let session_key = format!("map:{map}");
+        (
+            session_key,
+            PresenceSnapshot::local_map(&map, start_timestamp, catalog),
+        )
     }
 
     /// Score slot, name, team, K/D, and whether that player is muted locally.
@@ -1797,6 +1934,8 @@ impl App {
             return;
         };
         live.voice.toggle_muted(slot);
+        let mask = live.voice.vban_mask();
+        let _ = live.command(&format!("vban {mask:x}"));
     }
 
     pub fn play_mic_test(&self) {
@@ -1815,7 +1954,7 @@ impl App {
             .live
             .as_ref()
             .filter(|live| live.needs_reconnect())
-            .map(Live::address)
+            .map(Live::reconnect_target)
     }
 
     pub fn start_demo_record(&mut self, path: &str, game: &str) -> Result<(), Box<dyn Error>> {
@@ -1865,6 +2004,8 @@ impl App {
         self.selected = None;
         if let Some(live) = &mut self.map.live {
             live.hud.scoreboard = false;
+            live.hud.local_talking = false;
+            live.voice.set_transmit(false);
         }
         self.set_mouse_captured(false);
     }
@@ -1981,6 +2122,7 @@ impl App {
             ("+use", button::USE),
             ("+attack", button::ATTACK),
             ("+attack2", button::ATTACK2),
+            ("+showscores", button::SCORE),
         ]
         .into_iter()
         .filter(|(action, _)| self.held(action))
@@ -2125,6 +2267,14 @@ impl App {
         }
     }
 
+    fn spec_menu_active(&self) -> bool {
+        self.map.live.as_ref().is_some_and(|live| {
+            !live.hud.status.playable
+                && live.hud.status.spectator_mode != 0
+                && live.hud.spec_menu_open
+        })
+    }
+
     fn bound_input(&mut self, key: String, down: bool, repeat: bool) {
         if !down {
             let was_voice = self
@@ -2137,6 +2287,7 @@ impl App {
                 live.hud.scoreboard = scores;
                 if was_voice {
                     live.voice.set_transmit(false);
+                    live.hud.local_talking = false;
                 }
             }
             return;
@@ -2144,20 +2295,24 @@ impl App {
         if repeat {
             return;
         }
-        let Some((chord, action)) = self.keys.press(&key, self.map.settings.borrow().binds()) else {
+        let Some((chord, action)) = self.keys.press(&key, self.map.settings.borrow().binds())
+        else {
             return;
         };
         match action.as_str() {
             "+forward" | "+back" | "+moveleft" | "+moveright" | "+jump" | "+duck" | "+walk"
             | "+attack" | "+attack2" | "+reload" | "+use" | "+showscores" | "+mlook" | "+left"
             | "+right" | "+lookup" | "+lookdown" | "+voicerecord" => {
-                // CS: duck while observing toggles the spectator options panel.
+                // CS: duck while observing toggles the bottom spectator menu & mouse cursor.
                 if action == "+duck"
                     && let Some(live) = self.map.live.as_mut()
                     && !live.hud.status.playable
                     && live.hud.status.spectator_mode != 0
                 {
                     live.hud.spec_menu_open = !live.hud.spec_menu_open;
+                    live.hud.spec_popup = crate::live_hud::SpecPopup::None;
+                    let open = live.hud.spec_menu_open;
+                    self.set_mouse_captured(!open);
                     return;
                 }
                 if action == "+showscores"
@@ -2168,7 +2323,9 @@ impl App {
                 if action == "+voicerecord"
                     && let Some(live) = &mut self.map.live
                 {
-                    live.voice.set_transmit(true);
+                    let enabled = self.map.settings.borrow().get("voice_enable") != "0";
+                    live.voice.set_transmit(enabled);
+                    live.hud.local_talking = enabled;
                 }
                 self.keys.hold(&key, chord, action);
             }
@@ -2178,6 +2335,8 @@ impl App {
                     live.hud.chat = Some(String::new());
                     live.hud.chat_team = false;
                     live.hud.scoreboard = false;
+                    live.hud.local_talking = false;
+                    live.voice.set_transmit(false);
                     self.keys.clear();
                 }
             }
@@ -2251,6 +2410,8 @@ impl App {
                     live.hud.chat = Some(String::new());
                     live.hud.chat_team = true;
                     live.hud.scoreboard = false;
+                    live.hud.local_talking = false;
+                    live.voice.set_transmit(false);
                     self.keys.clear();
                 }
             }
@@ -2258,7 +2419,8 @@ impl App {
             // Stock binds for client commands that are not implemented yet:
             // they must not be forwarded to the server.
             "+commandmenu" | "+moveup" | "+movedown" | "+strafe" | "+klook" | "snapshot"
-            | "quit" | "quit prompt" | "sizeup" | "sizedown" | "showbriefing" | "slot7" | "slot8" | "slot9" | "slot10" => {}
+            | "quit" | "quit prompt" | "sizeup" | "sizedown" | "showbriefing" | "slot7"
+            | "slot8" | "slot9" | "slot10" => {}
             command if command.starts_with("impulse ") => {
                 if let Ok(value) = command["impulse ".len()..].trim().parse::<u8>() {
                     self.pending_impulse = value;
@@ -2382,23 +2544,29 @@ impl ApplicationHandler for App {
                 self.keys.clear();
                 if let Some(live) = &mut self.map.live {
                     live.hud.scoreboard = false;
+                    live.hud.local_talking = false;
+                    live.voice.set_transmit(false);
                 }
                 self.set_mouse_captured(false);
             }
-            WindowEvent::CursorMoved { position, .. }
-                if self.mouse_captured && !self.mouse_uses_raw =>
-            {
-                if let Some(window) = &self.window {
-                    let size = window.inner_size();
-                    let center = PhysicalPosition::new(
-                        f64::from(size.width / 2),
-                        f64::from(size.height / 2),
-                    );
-                    if position != center && window.set_cursor_position(center).is_ok() {
-                        self.mouse_motion([
-                            (position.x - center.x) as f32,
-                            (position.y - center.y) as f32,
-                        ]);
+            WindowEvent::CursorMoved { position, .. } => {
+                if self.spec_menu_active()
+                    && let Some(live) = self.map.live.as_mut()
+                {
+                    live.hud.spec_cursor = [position.x as f32, position.y as f32];
+                } else if self.mouse_captured && !self.mouse_uses_raw {
+                    if let Some(window) = &self.window {
+                        let size = window.inner_size();
+                        let center = PhysicalPosition::new(
+                            f64::from(size.width / 2),
+                            f64::from(size.height / 2),
+                        );
+                        if position != center && window.set_cursor_position(center).is_ok() {
+                            self.mouse_motion([
+                                (position.x - center.x) as f32,
+                                (position.y - center.y) as f32,
+                            ]);
+                        }
                     }
                 }
             }
@@ -2428,6 +2596,51 @@ impl ApplicationHandler for App {
                     return;
                 }
                 let down = state == ElementState::Pressed;
+                if self.spec_menu_active() {
+                    if down
+                        && button == winit::event::MouseButton::Left
+                        && let Some(window) = &self.window
+                        && let Some(demo) = self.map.demo.as_ref()
+                        && let Some(live) = self.map.live.as_mut()
+                    {
+                        let size = window.inner_size();
+                        let cursor = live.hud.spec_cursor;
+                        if let Some(action) = live.hud.click_spectator_menu(
+                            [size.width as f32, size.height as f32],
+                            cursor,
+                            demo.client(),
+                        ) {
+                            use crate::live_hud::SpecAction;
+                            match action {
+                                SpecAction::Close => {
+                                    live.hud.spec_menu_open = false;
+                                    live.hud.spec_popup = crate::live_hud::SpecPopup::None;
+                                    self.set_mouse_captured(true);
+                                }
+                                SpecAction::TogglePip => {
+                                    live.hud.spec_pip = !live.hud.spec_pip;
+                                }
+                                SpecAction::ToggleScores => {
+                                    live.hud.scoreboard = !live.hud.scoreboard;
+                                }
+                                SpecAction::PrevPlayer => {
+                                    let _ = live.command("spec_prev");
+                                }
+                                SpecAction::NextPlayer => {
+                                    let _ = live.command("spec_next");
+                                }
+                                SpecAction::SelectPlayer(name) => {
+                                    let safe = name.replace('"', "");
+                                    let _ = live.command(&format!("spec_player \"{safe}\""));
+                                }
+                                SpecAction::SelectMode(mode) => {
+                                    let _ = live.command(&format!("specmode {mode}"));
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if down && !self.mouse_captured {
                     self.set_mouse_captured(true);
                 } else {

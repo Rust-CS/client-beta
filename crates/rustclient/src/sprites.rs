@@ -377,8 +377,34 @@ impl Loader<'_> {
         }
 
         let read = || -> Result<Sprite, Box<dyn std::error::Error>> {
+            use std::path::PathBuf;
+            use std::sync::{Mutex, OnceLock};
+            use std::time::SystemTime;
+
+            type CacheKey = (PathBuf, u64, Option<SystemTime>);
+            static CACHE: OnceLock<Mutex<HashMap<CacheKey, Sprite>>> = OnceLock::new();
+            const MAX_CACHED_SPRITES: usize = 1024;
+
             let found = self.files.find(&key).ok_or("file not found")?;
-            Ok(sprite::parse(&std::fs::read(found)?)?)
+            let cache_key = std::fs::metadata(&found)
+                .ok()
+                .map(|meta| (found.clone(), meta.len(), meta.modified().ok()));
+            if let Some(ck) = &cache_key
+                && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+                && let Some(cached) = guard.get(ck)
+            {
+                return Ok(cached.clone());
+            }
+            let parsed = sprite::parse(&std::fs::read(found)?)?;
+            if let Some(ck) = cache_key
+                && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+            {
+                if guard.len() >= MAX_CACHED_SPRITES {
+                    guard.clear();
+                }
+                guard.insert(ck, parsed.clone());
+            }
+            Ok(parsed)
         };
         let index = match read() {
             Ok(model) => {

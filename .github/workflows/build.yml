@@ -1,0 +1,74 @@
+name: Build RustClient
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            binary: target/release/rustclient
+          - os: windows-latest
+            platform: windows
+            binary: target/release/rustclient.exe
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build RustClient
+        run: cargo build --locked --release -p rustclient
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustclient-${{ matrix.platform }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+
+  release:
+    name: Publish beta release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out release notes
+        uses: actions/checkout@v6
+
+      - name: Download Linux and Windows builds
+        uses: actions/download-artifact@v7
+        with:
+          pattern: rustclient-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          gh release create "$GITHUB_REF_NAME" dist/rustclient dist/rustclient.exe
+          --repo "$GITHUB_REPOSITORY"
+          --title "RustClient $GITHUB_REF_NAME"
+          --notes-file .github/release-notes.md
+          --verify-tag
+          --prerelease

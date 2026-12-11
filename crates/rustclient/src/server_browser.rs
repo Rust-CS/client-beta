@@ -152,6 +152,41 @@ fn parse(packet: &[u8]) -> Option<Reply> {
     }
 }
 
+/// One-shot A2S_INFO for a server's hostname, read off the UI thread.
+/// Plugins that rewrite the in-game `ServerName` (ads, map timers) do not touch it.
+pub fn query_hostname(address: SocketAddr, timeout: Duration) -> Option<String> {
+    let bind = if address.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).ok()?;
+    let deadline = Instant::now() + timeout;
+    socket.send_to(QUERY, address).ok()?;
+    let mut buffer = [0; 1400];
+    let mut challenged = false;
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        socket.set_read_timeout(Some(remaining)).ok()?;
+        let (size, from) = socket.recv_from(&mut buffer).ok()?;
+        if from != address {
+            continue;
+        }
+        match parse(&buffer[..size]) {
+            Some(Reply::Info(info)) => {
+                return Some(info.name.trim().to_owned()).filter(|name| !name.is_empty());
+            }
+            Some(Reply::Challenge(bytes)) if !challenged => {
+                challenged = true;
+                let mut packet = QUERY.to_vec();
+                packet.extend(bytes);
+                socket.send_to(&packet, address).ok()?;
+            }
+            _ => {}
+        }
+    }
+}
+
 fn master_query(seed: &str) -> Vec<u8> {
     let mut packet = vec![0x31, MASTER_REGION_ALL];
     packet.extend(seed.as_bytes());
@@ -763,9 +798,7 @@ impl Browser {
                 continue;
             }
             match parse(&packet.data) {
-                Some(Reply::Challenge(bytes))
-                    if self.challenged.insert(address) =>
-                {
+                Some(Reply::Challenge(bytes)) if self.challenged.insert(address) => {
                     let mut query = QUERY.to_vec();
                     query.extend(bytes);
                     // Time the answered query, not the challenge round before it.
@@ -842,6 +875,38 @@ mod tests {
     }
 
     #[test]
+    fn hostname_query_reads_a2s_info_and_answers_challenges() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = server.local_addr().unwrap();
+        let thread = std::thread::spawn(move || {
+            let reply = |to: SocketAddr, body: &[u8]| {
+                let mut packet = b"\xff\xff\xff\xff".to_vec();
+                packet.extend_from_slice(body);
+                server.send_to(&packet, to).unwrap();
+            };
+            let mut buffer = [0; 512];
+            let (_, client) = server.recv_from(&mut buffer).unwrap();
+            reply(client, b"A\x01\x02\x03\x04");
+            let (size, _) = server.recv_from(&mut buffer).unwrap();
+            assert_eq!(&buffer[size - 4..size], b"\x01\x02\x03\x04");
+            let mut info = b"I".to_vec();
+            info.push(48);
+            info.extend_from_slice(b"Classic Public #1\0de_dust2\0cstrike\0Counter-Strike\0");
+            // appid(2) players max bots type env visibility vac
+            info.extend_from_slice(&[0, 0, 10, 32, 0, b'd', b'l', 0, 0]);
+            reply(client, &info);
+        });
+        let name = query_hostname(address, Duration::from_secs(2));
+        thread.join().unwrap();
+        assert_eq!(name.as_deref(), Some("Classic Public #1"));
+
+        assert_eq!(
+            query_hostname("127.0.0.1:9".parse().unwrap(), Duration::from_millis(50)),
+            None
+        );
+    }
+
+    #[test]
     fn parses_player_list_best_score_first() {
         let mut packet = b"\xff\xff\xff\xffD\x02\x00Dean\0".to_vec();
         packet.extend(1i32.to_le_bytes());
@@ -915,7 +980,9 @@ mod tests {
         let (size, client) = server.recv_from(&mut bytes).unwrap();
         assert_eq!(&bytes[..size], QUERY);
         server.send_to(b"\xff\xff\xff\xffA1234", client).unwrap();
-        poll_until(&mut browser, |browser| browser.challenged.contains(&address));
+        poll_until(&mut browser, |browser| {
+            browser.challenged.contains(&address)
+        });
         let (size, _) = server.recv_from(&mut bytes).unwrap();
         assert_eq!(&bytes[..size], [QUERY, b"1234"].concat());
         server
@@ -926,7 +993,9 @@ mod tests {
             .unwrap();
         // A slow frame must not count towards the ping.
         thread::sleep(Duration::from_millis(300));
-        poll_until(&mut browser, |browser| browser.servers.contains_key(&address));
+        poll_until(&mut browser, |browser| {
+            browser.servers.contains_key(&address)
+        });
         assert!(browser.servers[&address].1 < 200);
         assert_eq!(browser.servers[&address].0.map, "dust");
     }
@@ -961,7 +1030,9 @@ mod tests {
                 client,
             )
             .unwrap();
-        poll_until(&mut browser, |browser| browser.servers.contains_key(&address));
+        poll_until(&mut browser, |browser| {
+            browser.servers.contains_key(&address)
+        });
         assert_eq!(browser.servers[&address].0.name, "Test");
 
         // A second refresh invalidates in-flight replies for the old generation.
@@ -988,10 +1059,12 @@ mod tests {
         for _ in 0..20 {
             browser.poll();
         }
-        assert!(browser
-            .last_error
-            .as_deref()
-            .is_none_or(|error| !error.contains("os error 11")));
+        assert!(
+            browser
+                .last_error
+                .as_deref()
+                .is_none_or(|error| !error.contains("os error 11"))
+        );
         assert!(browser.refreshing() || browser.pending_sends.is_empty());
     }
 }
