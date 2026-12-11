@@ -62,7 +62,6 @@ pub enum FastDlOutcome {
 
 #[derive(Clone, Debug)]
 pub struct FastDlSnapshot {
-    pub total_files: usize,
     pub remaining_files: usize,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -105,7 +104,6 @@ pub struct FastDlManager {
     rx: mpsc::Receiver<WorkerResult>,
     cancel: Arc<AtomicBool>,
     bz2_probe: Arc<Bz2Probe>,
-    total_files: usize,
     total_bytes: u64,
     completed_bytes: u64,
     speed_bps: f64,
@@ -130,7 +128,6 @@ impl FastDlManager {
             .user_agent(USER_AGENT)
             .build();
         let (tx, rx) = mpsc::channel();
-        let total_files = items.len();
         let total_bytes = items.iter().map(|item| item.expected_size).sum();
         let pending = items.into_iter().map(|item| (item, 0)).collect();
         let mut manager = Self {
@@ -142,7 +139,6 @@ impl FastDlManager {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
             bz2_probe: Arc::new(Bz2Probe::default()),
-            total_files,
             total_bytes,
             completed_bytes: 0,
             speed_bps: 0.0,
@@ -227,7 +223,6 @@ impl FastDlManager {
             }
         });
         FastDlSnapshot {
-            total_files: self.total_files,
             remaining_files,
             downloaded_bytes,
             total_bytes,

@@ -1858,15 +1858,14 @@ impl App {
             let address = live.address().to_string();
             let map_clean = clean_map_name(&live.map_name);
             let session_key = format!("live:{address}:{map_clean}");
-            let (max_players, local_team, local_kd) = match &self.map.demo {
+            let (max_players, local_team) = match &self.map.demo {
                 Some(demo) => {
                     let client = demo.client();
                     let local_id = client.server.as_ref().map(|s| s.player_number + 1);
                     let team = local_id.and_then(|id| live.hud.team_of(id));
-                    let kd = local_id.and_then(|id| live.hud.player_kd(id));
-                    (client.max_clients(), team, kd)
+                    (client.max_clients(), team)
                 }
-                None => (0, None, None),
+                None => (0, None),
             };
             let hostname = live.hostname();
             let snapshot = PresenceSnapshot::live(
@@ -1876,11 +1875,9 @@ impl App {
                         .unwrap_or_else(|| live.hud.server_name()),
                     address: &address,
                     map_name: &live.map_name,
-                    team_score: live.hud.team_score(),
                     players: live.hud.player_count(),
                     max_players,
                     local_team,
-                    local_kd,
                 },
                 start_timestamp,
                 opts,
