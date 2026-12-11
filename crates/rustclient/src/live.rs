@@ -1051,6 +1051,7 @@ impl Live {
                         self.hud.timed_text(text);
                     }
                 }
+                Event::DirectorMessage(message) => self.hud.timed_text(message),
                 Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
                 Event::SetView(entity) => self.view_entity = Some(entity),
                 Event::UserMessage { name, data } if name == "WeaponList" => {

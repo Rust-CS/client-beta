@@ -204,6 +204,8 @@ pub enum Event {
         channel: u8,
     },
     TempEntity(TempEntity),
+    /// `svc_director` `DRC_CMD_MESSAGE`, as sent by AMXX `show_dhudmessage`.
+    DirectorMessage(crate::temp_entity::TextMessage),
     /// A playback event; `packet_index` names an entity of this packet.
     PlaybackEvent {
         index: u16,
@@ -636,7 +638,10 @@ impl Client {
             },
             svc::DIRECTOR => {
                 let size = usize::from(reader.u8()?);
-                let _data = reader.bytes(size)?;
+                let data = reader.bytes(size)?;
+                if let Some(message) = parse_director_message(&data) {
+                    events.push(Event::DirectorMessage(message));
+                }
             }
             svc::VOICE_INIT => {
                 events.push(Event::VoiceInit {
@@ -1186,5 +1191,33 @@ fn read_sound(reader: &mut BitReader) -> Result<Sound, ProtocolError> {
         attenuation,
         pitch,
         origin,
+    })
+}
+
+/// Channel used for director (DHUD) messages, clear of the 0..=3 `HudText` channels.
+pub const DIRECTOR_TEXT_CHANNEL: u8 = 200;
+
+/// Parses a `DRC_CMD_MESSAGE` payload: cmd, effect, RGB long, six floats, text.
+fn parse_director_message(data: &[u8]) -> Option<crate::temp_entity::TextMessage> {
+    const DRC_CMD_MESSAGE: u8 = 6;
+    if data.first() != Some(&DRC_CMD_MESSAGE) || data.len() < 30 {
+        return None;
+    }
+    let float = |at: usize| f32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let color = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+    let text_bytes = &data[30..];
+    let text_bytes = text_bytes.split(|&b| b == 0).next().unwrap_or_default();
+    let rgb = [color as u8, (color >> 8) as u8, (color >> 16) as u8, 255];
+    Some(crate::temp_entity::TextMessage {
+        channel: DIRECTOR_TEXT_CHANNEL,
+        position: [float(6), float(10)],
+        effect: data[1],
+        color: rgb,
+        highlight: rgb,
+        fade_in: float(14),
+        fade_out: float(18),
+        hold: float(22),
+        effect_time: float(26),
+        text: String::from_utf8_lossy(text_bytes).into_owned(),
     })
 }
