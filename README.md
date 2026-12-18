@@ -105,3 +105,7 @@ The server browser shows countries with
 [IP Geolocation by DB-IP](https://db-ip.com) (CC BY 4.0) and flags from
 [flag-icons](https://github.com/lipis/flag-icons) (MIT); see
 [their notes](crates/rustclient/assets/geo/README.md).
+
+Voice uses the system's libopus, or
+[unsafe-libopus](https://github.com/DCNick3/unsafe-libopus) (BSD-3-Clause),
+Opus in Rust, where there is none.

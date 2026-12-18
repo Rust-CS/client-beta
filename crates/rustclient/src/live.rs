@@ -1732,10 +1732,7 @@ impl Live {
         // The version decides the voice codec on ReVoice servers: one that
         // answers as the stock client gets Steam voice, which takes Steam to
         // decode; any other is taken for a Speex client and sends Speex.
-        let value = if name == "sv_version"
-            && crate::steam::voice_ready()
-            && crate::voice::opus_available()
-        {
+        let value = if name == "sv_version" && crate::steam::voice_ready() {
             "1.1.2.7/Stdio,48,10211"
         } else if name == "_pw"
             || name == "password"

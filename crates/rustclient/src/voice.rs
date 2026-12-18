@@ -89,14 +89,16 @@ type OpusEncoderCtlFn = unsafe extern "C" fn(st: *mut c_void, request: c_int, ..
 type OpusEncoderDestroyFn = unsafe extern "C" fn(st: *mut c_void);
 
 struct OpusLib {
-    _lib: Library,
+    /// None for the codec built into the client.
+    _lib: Option<Library>,
     decoder_create: OpusDecoderCreateFn,
     decode: OpusDecodeFn,
-    decoder_ctl: OpusDecoderCtlFn,
+    /// None for the built-in one, which has no C varargs.
+    decoder_ctl: Option<OpusDecoderCtlFn>,
     decoder_destroy: OpusDecoderDestroyFn,
     encoder_create: OpusEncoderCreateFn,
     encode: OpusEncodeFn,
-    encoder_ctl: OpusEncoderCtlFn,
+    encoder_ctl: Option<OpusEncoderCtlFn>,
     encoder_destroy: OpusEncoderDestroyFn,
 }
 
@@ -105,7 +107,96 @@ struct OpusLib {
 unsafe impl Send for OpusLib {}
 unsafe impl Sync for OpusLib {}
 
-fn opus_lib() -> Option<&'static OpusLib> {
+impl OpusLib {
+    /// # Safety
+    /// `decoder` must come from this library's `decoder_create`.
+    unsafe fn reset_decoder(&self, decoder: *mut c_void) {
+        unsafe {
+            match self.decoder_ctl {
+                Some(ctl) => ctl(decoder, OPUS_RESET_STATE),
+                None => unsafe_libopus::opus_decoder_ctl!(decoder.cast(), OPUS_RESET_STATE,),
+            };
+        }
+    }
+
+    /// # Safety
+    /// `encoder` must come from this library's `encoder_create`, and `request`
+    /// must take one integer.
+    unsafe fn set_encoder(&self, encoder: *mut c_void, request: c_int, value: c_int) {
+        unsafe {
+            match self.encoder_ctl {
+                Some(ctl) => ctl(encoder, request, value),
+                None => unsafe_libopus::opus_encoder_ctl!(encoder.cast(), request, value),
+            };
+        }
+    }
+}
+
+/// libopus 1.3.1 in Rust, for systems that come without the library.
+mod built_in_opus {
+    use super::{OpusLib, c_int, c_void};
+
+    unsafe extern "C" fn decoder_create(
+        rate: i32,
+        channels: c_int,
+        error: *mut c_int,
+    ) -> *mut c_void {
+        unsafe { unsafe_libopus::opus_decoder_create(rate, channels, error).cast() }
+    }
+
+    unsafe extern "C" fn decode(
+        decoder: *mut c_void,
+        data: *const u8,
+        len: i32,
+        pcm: *mut i16,
+        frame_size: c_int,
+        fec: c_int,
+    ) -> c_int {
+        unsafe { unsafe_libopus::opus_decode(decoder.cast(), data, len, pcm, frame_size, fec) }
+    }
+
+    unsafe extern "C" fn decoder_destroy(decoder: *mut c_void) {
+        unsafe { unsafe_libopus::opus_decoder_destroy(decoder.cast()) }
+    }
+
+    unsafe extern "C" fn encoder_create(
+        rate: i32,
+        channels: c_int,
+        application: c_int,
+        error: *mut c_int,
+    ) -> *mut c_void {
+        unsafe { unsafe_libopus::opus_encoder_create(rate, channels, application, error).cast() }
+    }
+
+    unsafe extern "C" fn encode(
+        encoder: *mut c_void,
+        pcm: *const i16,
+        frame_size: c_int,
+        data: *mut u8,
+        max_len: i32,
+    ) -> i32 {
+        unsafe { unsafe_libopus::opus_encode(encoder.cast(), pcm, frame_size, data, max_len) }
+    }
+
+    unsafe extern "C" fn encoder_destroy(encoder: *mut c_void) {
+        unsafe { unsafe_libopus::opus_encoder_destroy(encoder.cast()) }
+    }
+
+    pub static LIB: OpusLib = OpusLib {
+        _lib: None,
+        decoder_create,
+        decode,
+        decoder_ctl: None,
+        decoder_destroy,
+        encoder_create,
+        encode,
+        encoder_ctl: None,
+        encoder_destroy,
+    };
+}
+
+/// The system's libopus, or the built-in one without it.
+fn opus_lib() -> &'static OpusLib {
     static LIB: OnceLock<Option<OpusLib>> = OnceLock::new();
     LIB.get_or_init(|| {
         let candidates = [
@@ -135,14 +226,14 @@ fn opus_lib() -> Option<&'static OpusLib> {
                     let encoder_destroy =
                         *lib.get::<OpusEncoderDestroyFn>(b"opus_encoder_destroy\0")?;
                     Ok(OpusLib {
-                        _lib: lib,
+                        _lib: Some(lib),
                         decoder_create,
                         decode,
-                        decoder_ctl,
+                        decoder_ctl: Some(decoder_ctl),
                         decoder_destroy,
                         encoder_create,
                         encode,
-                        encoder_ctl,
+                        encoder_ctl: Some(encoder_ctl),
                         encoder_destroy,
                     })
                 })()
@@ -154,11 +245,7 @@ fn opus_lib() -> Option<&'static OpusLib> {
         None
     })
     .as_ref()
-}
-
-/// Returns whether system `libopus` is available at runtime.
-pub fn opus_available() -> bool {
-    opus_lib().is_some()
+    .unwrap_or(&built_in_opus::LIB)
 }
 
 /// Safe wrapper around an `OpusDecoder*` (mono).
@@ -172,7 +259,10 @@ unsafe impl Send for OpusDecoder {}
 
 impl OpusDecoder {
     pub fn new(sample_rate: u32) -> Option<Self> {
-        let lib = opus_lib()?;
+        Self::with(opus_lib(), sample_rate)
+    }
+
+    fn with(lib: &'static OpusLib, sample_rate: u32) -> Option<Self> {
         let mut err: c_int = 0;
         // SAFETY: valid sample rate and mono channel count.
         let raw = unsafe { (lib.decoder_create)(sample_rate as i32, 1, &mut err) };
@@ -183,10 +273,8 @@ impl OpusDecoder {
     }
 
     pub fn reset(&mut self) {
-        // SAFETY: OPUS_RESET_STATE takes no extra varargs.
-        unsafe {
-            let _ = (self.lib.decoder_ctl)(self.raw, OPUS_RESET_STATE);
-        }
+        // SAFETY: `raw` was created by this library.
+        unsafe { self.lib.reset_decoder(self.raw) };
     }
 
     /// Decodes one Opus packet, or synthesizes `plc_samples` via PLC when `data` is `None`.
@@ -234,7 +322,10 @@ unsafe impl Send for OpusEncoder {}
 #[allow(dead_code)]
 impl OpusEncoder {
     pub fn new(sample_rate: u32, bitrate: i32) -> Option<Self> {
-        let lib = opus_lib()?;
+        Self::with(opus_lib(), sample_rate, bitrate)
+    }
+
+    fn with(lib: &'static OpusLib, sample_rate: u32, bitrate: i32) -> Option<Self> {
         let mut err: c_int = 0;
         // SAFETY: valid sample rate, mono, VOIP application.
         let raw =
@@ -243,8 +334,8 @@ impl OpusEncoder {
             return None;
         }
         unsafe {
-            let _ = (lib.encoder_ctl)(raw, OPUS_SET_BITRATE_REQUEST, bitrate as c_int);
-            let _ = (lib.encoder_ctl)(raw, OPUS_SET_INBAND_FEC_REQUEST, 1 as c_int);
+            lib.set_encoder(raw, OPUS_SET_BITRATE_REQUEST, bitrate);
+            lib.set_encoder(raw, OPUS_SET_INBAND_FEC_REQUEST, 1);
         }
         Some(Self {
             lib,
@@ -1534,10 +1625,47 @@ mod tests {
     }
 
     #[test]
-    fn opus_encode_and_steam_voice_decode_round_trip_with_plc() {
-        if !opus_available() {
-            return;
+    fn built_in_opus_talks_to_itself_and_to_the_system_library() {
+        let tone = |frame: usize| -> Vec<i16> {
+            (0..STEAM_VOICE_FRAME_SAMPLES)
+                .map(|i| {
+                    let t = (frame * STEAM_VOICE_FRAME_SAMPLES + i) as f32 / 24_000.0;
+                    ((t * 440.0 * std::f32::consts::TAU).sin() * 12_000.0) as i16
+                })
+                .collect()
+        };
+        let built_in: &'static OpusLib = &built_in_opus::LIB;
+        // Where the system has no library this repeats the first pair.
+        let system = opus_lib();
+        for (from, to) in [(built_in, built_in), (built_in, system), (system, built_in)] {
+            let mut encoder = OpusEncoder::with(from, STEAM_VOICE_RATE, TRANSMIT_BITRATE).unwrap();
+            let mut decoder = OpusDecoder::with(to, STEAM_VOICE_RATE).unwrap();
+            let mut pcm = Vec::new();
+            let mut sizes = 0;
+            for frame in 0..50 {
+                let mut packet = [0u8; 512];
+                let size = encoder.encode(&tone(frame), &mut packet).unwrap();
+                sizes += size;
+                decoder.decode(Some(&packet[..size]), &mut pcm, 0);
+            }
+            assert_eq!(pcm.len(), 50 * STEAM_VOICE_FRAME_SAMPLES);
+            // 24 kbit/s is 3000 bytes a second.
+            assert!((1500..4500).contains(&sizes), "{sizes} bytes");
+            // The tone comes back as loud as it went in, at its pitch.
+            let end = &pcm[pcm.len() / 2..];
+            let power = end.iter().map(|&s| f32::from(s).powi(2)).sum::<f32>() / end.len() as f32;
+            assert!((6_000.0..11_000.0).contains(&power.sqrt()), "{power}");
+            let crossings = end.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+            assert!((215..=225).contains(&crossings), "{crossings}");
+            decoder.reset();
+            pcm.clear();
+            assert_eq!(decoder.decode(None, &mut pcm, 480), 480);
+            assert!(pcm.iter().all(|&s| s == 0));
         }
+    }
+
+    #[test]
+    fn opus_encode_and_steam_voice_decode_round_trip_with_plc() {
         let mut encoder = OpusEncoder::new(STEAM_VOICE_RATE, 24_000).expect("opus encoder");
         let sine: Vec<i16> = (0..STEAM_VOICE_FRAME_SAMPLES)
             .map(|i| {
@@ -1577,9 +1705,6 @@ mod tests {
 
     #[test]
     fn voice_chat_transmit_encodes_frames_and_emits_reset_on_release() {
-        if !opus_available() {
-            return;
-        }
         let mut voice = VoiceChat {
             transmit: true,
             encoder: OpusEncoder::new(STEAM_VOICE_RATE, TRANSMIT_BITRATE),

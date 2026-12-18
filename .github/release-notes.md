@@ -29,6 +29,8 @@ Second beta for Linux and Windows.
 - Servers using GoldRust protocol 248, and host names in `connect`.
 - Windows: menu fonts load from the system folder, and Steam's
   `steam_api64.dll` is built in, so there is nothing to copy.
+- Windows: sound, microphone and voice chat, with the devices chosen in
+  Options → Audio.
 
 ### Downloads
 
