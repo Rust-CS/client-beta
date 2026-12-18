@@ -1083,8 +1083,12 @@ impl Live {
                             vec![0; 16]
                         }
                         Err(error) => {
+                            #[cfg(windows)]
+                            let hint = "";
+                            #[cfg(not(windows))]
+                            let hint = " This server needs a Steam ticket and a 64-bit Steam API library: copy libsteam_api.so from any installed Steam game next to the RustClient executable, or set RUSTCLIENT_STEAM_API to its path.";
                             return Err(format!(
-                                "Steam auth failed: {error}. Start the Steam client and stay logged in. This server needs a Steam ticket and a 64-bit Steam API library: copy steam_api64.dll (Windows) or libsteam_api.so (Linux) from any installed Steam game next to the RustClient executable, or set RUSTCLIENT_STEAM_API to its path."
+                                "Steam auth failed: {error}. Start the Steam client and stay logged in.{hint}"
                             )
                             .into());
                         }

@@ -27,8 +27,8 @@ Second beta for Linux and Windows.
 - Options → Network measures the connection and suggests settings.
 - Console aliases, scripts and saved configuration profiles.
 - Servers using GoldRust protocol 248, and host names in `connect`.
-- Windows: menu fonts load from the system folder, and `steam_api64.dll` is
-  found next to the executable.
+- Windows: menu fonts load from the system folder, and Steam's
+  `steam_api64.dll` is built in, so there is nothing to copy.
 
 ### Downloads
 

@@ -3,7 +3,8 @@
 //! GoldSrc servers (and ReUnion with `cid_NoSteam48` set to reject) require a
 //! real `InitiateGameConnection` blob after the connect string. The Half-Life
 //! install ships a 32-bit `libsteam_api.so`; this loads a 64-bit copy from a
-//! Steamworks redistributable or another Steam game when available.
+//! Steamworks redistributable or another Steam game when available. The Windows
+//! client carries its own copy.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
@@ -124,10 +125,52 @@ pub fn default_game_dir() -> Option<PathBuf> {
         .or_else(|| roots.first().map(|root| root.join(relative)))
 }
 
+/// Valve's signed redistributable, see `assets/steam/README.md`.
+#[cfg(windows)]
+static BUNDLED_LIBRARY: &[u8] = include_bytes!("../assets/steam/steam_api64.dll");
+
+/// Writes the embedded library to the cache, as Windows loads only from disk.
+#[cfg(windows)]
+fn unpack_bundled_library() -> std::io::Result<PathBuf> {
+    let cache = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(std::env::temp_dir);
+    unpack_library(BUNDLED_LIBRARY, &cache.join("rustclient").join("steam"))
+}
+
+/// Puts `bytes` into `dir` as the Steam library, unless it is there already (a
+/// running client keeps the file locked).
+#[cfg(any(windows, test))]
+fn unpack_library(bytes: &[u8], dir: &Path) -> std::io::Result<PathBuf> {
+    let path = dir.join(STEAM_API_NAME);
+    if std::fs::read(&path).is_ok_and(|current| current == bytes) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir)?;
+    // Renamed into place, so that no other client loads half a file.
+    let partial = dir.join(format!("{STEAM_API_NAME}.{}", std::process::id()));
+    let result = std::fs::write(&partial, bytes).and_then(|()| std::fs::rename(&partial, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result.map(|()| path)
+}
+
 fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(path) = std::env::var("RUSTCLIENT_STEAM_API") {
         paths.push(PathBuf::from(path));
+    }
+    // The bundled copy is known to work; other games' copies may be too old or
+    // too new, so they only stand in when it cannot be written.
+    #[cfg(windows)]
+    match unpack_bundled_library() {
+        Ok(path) => {
+            paths.push(path);
+            return paths;
+        }
+        Err(error) => eprintln!("cannot unpack {STEAM_API_NAME}: {error}"),
     }
     #[cfg(windows)]
     let relative_libraries: &[&str] = &[
@@ -719,6 +762,18 @@ impl Challenge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpacks_the_library_and_replaces_a_damaged_one() {
+        let dir = std::env::temp_dir().join(format!("rustclient-steam-{}", std::process::id()));
+        let path = unpack_library(b"library", &dir).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"library");
+        std::fs::write(&path, b"lib").unwrap();
+        assert_eq!(unpack_library(b"library", &dir).unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"library");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn parses_steam_challenge_fields() {

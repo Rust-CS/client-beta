@@ -98,7 +98,8 @@ GoldSrc formats and behavior, not as source code to copy.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The Windows client embeds Valve's
+`steam_api64.dll`, which is Valve's property and not under this license.
 
 The server browser shows countries with
 [IP Geolocation by DB-IP](https://db-ip.com) (CC BY 4.0) and flags from
