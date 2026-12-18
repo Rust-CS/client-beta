@@ -224,7 +224,7 @@ impl Browser {
     /// Starts the process, connects to it and prepares the first tab.
     pub fn start(cache: Option<&Path>, process: &Mutex<browser::Process>) -> Result<Self, String> {
         let program = crate::find_browser().ok_or("no Chromium based browser found")?;
-        let stderr = {
+        let (stderr, profile) = {
             // Held across the spawn, so an engine dropped meanwhile cannot
             // leave the process behind.
             let mut process = lock(process);
@@ -236,9 +236,15 @@ impl Browser {
             let mut child = browser::start(&program, &profile, cache)?;
             let stderr = child.stderr.take();
             process.child = Some(child);
-            stderr.ok_or("the browser has no output")?
+            (stderr.ok_or("the browser has no output")?, profile)
         };
-        let url = browser::endpoint(stderr)?;
+        let url = browser::endpoint(stderr, &profile).map_err(|error| {
+            let status = match lock(process).child.as_mut().map(Child::try_wait) {
+                Some(Ok(Some(status))) => status.to_string(),
+                _ => "still running".to_owned(),
+            };
+            format!("{error} ({}, {status})", program.display())
+        })?;
 
         let address = url
             .strip_prefix("ws://")

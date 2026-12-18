@@ -4,8 +4,10 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The browser to run: `RUSTCLIENT_BROWSER`, or the first installed one.
 pub fn find_browser() -> Option<PathBuf> {
@@ -166,8 +168,10 @@ pub fn start(browser: &Path, profile: &Path, cache: Option<&Path>) -> Result<Chi
         .map_err(|error| format!("cannot start {}: {error}", browser.display()))
 }
 
-/// Waits for the DevTools address the browser prints on start.
-pub fn endpoint(stderr: ChildStderr) -> Result<String, String> {
+/// Waits for the DevTools address, which the browser prints on start and
+/// writes to its profile. On Windows the printed one may never arrive, as when
+/// the started program hands over to another process.
+pub fn endpoint(stderr: ChildStderr, profile: &Path) -> Result<String, String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         // Keep reading after the address, so the browser never blocks on a
@@ -178,18 +182,48 @@ pub fn endpoint(stderr: ChildStderr) -> Result<String, String> {
             .read_until(b'\n', &mut line)
             .is_ok_and(|read| read > 0)
         {
-            if let Some(url) = String::from_utf8_lossy(&line)
-                .trim()
-                .strip_prefix("DevTools listening on ")
-            {
-                let _ = sender.send(url.to_owned());
-            }
+            let _ = sender.send(String::from_utf8_lossy(&line).trim().to_owned());
             line.clear();
         }
     });
-    receiver
-        .recv_timeout(Duration::from_secs(20))
-        .map_err(|_| "the browser did not open its DevTools port".to_owned())
+    let started = Instant::now();
+    let mut last_line = String::new();
+    while started.elapsed() < START_TIMEOUT {
+        match receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if let Some(url) = line.strip_prefix("DevTools listening on ") {
+                    return Ok(url.to_owned());
+                }
+                if !line.is_empty() {
+                    last_line = line;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(50)),
+        }
+        if let Some(url) = std::fs::read_to_string(profile.join("DevToolsActivePort"))
+            .ok()
+            .and_then(|text| active_port(&text))
+        {
+            return Ok(url);
+        }
+    }
+    let mut error = "the browser did not open its DevTools port".to_owned();
+    if !last_line.is_empty() {
+        error.push_str(&format!("; it said: {last_line}"));
+    }
+    Err(error)
+}
+
+/// The address in a `DevToolsActivePort` file: the port, then the path. None
+/// while the browser is still writing it.
+fn active_port(text: &str) -> Option<String> {
+    let (port, path) = text.split_once('\n')?;
+    let port: u16 = port.trim().parse().ok()?;
+    let path = path.trim();
+    // "/devtools/browser/" and a UUID.
+    (path.strip_prefix("/devtools/browser/")?.len() >= 36)
+        .then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
 pub fn stop(child: Option<Child>, profile: Option<PathBuf>) {
@@ -206,5 +240,33 @@ pub fn stop(child: Option<Child>, profile: Option<PathBuf>) {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_active_port_once_it_is_whole() {
+        let path = "/devtools/browser/0a1b2c3d-0000-4000-8000-0123456789ab";
+        assert_eq!(
+            active_port(&format!("9222\n{path}")),
+            Some(format!("ws://127.0.0.1:9222{path}"))
+        );
+        assert_eq!(active_port("9222"), None);
+        assert_eq!(active_port("9222\n/devtools/browser/0a1b"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_browser_that_prints_nothing() {
+        let profile = new_profile().unwrap();
+        let path = "/devtools/browser/0a1b2c3d-0000-4000-8000-0123456789ab";
+        std::fs::write(profile.join("DevToolsActivePort"), format!("9222\n{path}")).unwrap();
+        let mut child = Command::new("true").stderr(Stdio::piped()).spawn().unwrap();
+        let url = endpoint(child.stderr.take().unwrap(), &profile);
+        stop(Some(child), Some(profile));
+        assert_eq!(url, Ok(format!("ws://127.0.0.1:9222{path}")));
     }
 }
