@@ -189,7 +189,12 @@ impl GameFiles {
                         return Err(Error::other("download directory is not a directory"));
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(Error::new(
+                        error.kind(),
+                        format!("{}: {error}", path.display()),
+                    ));
+                }
             }
         }
         let temporary = path.join(format!(".{filename}.{}.part", std::process::id()));

@@ -36,9 +36,9 @@ Second beta for Linux and Windows.
 - **Linux:** `rustclient` (64-bit executable)
 
 These are standalone client binaries, not installers. Counter-Strike 1.6 must
-be installed separately through Steam; game files are not included. On Windows,
-pass `--game-dir` with the path to the game's `cstrike` directory if the
-default location is not found.
+be installed separately through Steam; game files are not included. The game is found in
+any Steam library; pass `--game-dir` with the path to its `cstrike` directory
+if it is somewhere else.
 
 Country flags in the server browser use
 [IP Geolocation by DB-IP](https://db-ip.com) (CC BY 4.0) and

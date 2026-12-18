@@ -88,15 +88,38 @@ const STEAM_API_NAME: &str = "steam_api64.dll";
 #[cfg(not(windows))]
 const STEAM_API_NAME: &str = "libsteam_api.so";
 
-/// Steam install roots, most likely first.
-fn steam_roots() -> Vec<PathBuf> {
+/// Steam installs, most likely first.
+fn steam_installs() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        ["ProgramFiles(x86)", "ProgramFiles"]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(|dir| PathBuf::from(dir).join("Steam"))
-            .collect()
+        use winreg::{RegKey, enums};
+        // Where Steam says it is, then where it goes by default.
+        [
+            (
+                enums::HKEY_CURRENT_USER,
+                r"Software\Valve\Steam",
+                "SteamPath",
+            ),
+            (
+                enums::HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Valve\Steam",
+                "InstallPath",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(hive, key, value)| {
+            let key = RegKey::predef(hive).open_subkey(key).ok()?;
+            key.get_value::<std::ffi::OsString, _>(value).ok()
+        })
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .chain(
+            ["ProgramFiles(x86)", "ProgramFiles"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(|dir| PathBuf::from(dir).join("Steam")),
+        )
+        .collect()
     }
     #[cfg(not(windows))]
     {
@@ -114,7 +137,33 @@ fn steam_roots() -> Vec<PathBuf> {
     }
 }
 
-/// `steamapps/common/Half-Life/cstrike` in the first Steam install that has it.
+/// The folders that hold a `steamapps`: the installs, then the game libraries
+/// they list, which may be on other drives.
+fn steam_roots() -> Vec<PathBuf> {
+    let mut roots = steam_installs();
+    for index in 0..roots.len() {
+        let list = roots[index].join("steamapps/libraryfolders.vdf");
+        if let Ok(text) = std::fs::read(list) {
+            roots.extend(library_folders(&String::from_utf8_lossy(&text)));
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    roots.retain(|root| seen.insert(root.clone()));
+    roots
+}
+
+/// The `"path"` values of a `libraryfolders.vdf`.
+fn library_folders(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|line| {
+            let value = line.trim().strip_prefix("\"path\"")?.trim();
+            let value = value.strip_prefix('"')?.strip_suffix('"')?;
+            Some(PathBuf::from(value.replace(r"\\", r"\")))
+        })
+        .collect()
+}
+
+/// `steamapps/common/Half-Life/cstrike` in the first Steam library that has it.
 pub fn default_game_dir() -> Option<PathBuf> {
     let relative = Path::new("steamapps/common/Half-Life/cstrike");
     let roots = steam_roots();
@@ -122,7 +171,14 @@ pub fn default_game_dir() -> Option<PathBuf> {
         .iter()
         .map(|root| root.join(relative))
         .find(|dir| dir.is_dir())
-        .or_else(|| roots.first().map(|root| root.join(relative)))
+        .or_else(|| {
+            let dir = roots.first()?.join(relative);
+            eprintln!(
+                "Counter-Strike 1.6 is in none of the Steam libraries, expected {}; install it or pass --game-dir",
+                dir.display()
+            );
+            Some(dir)
+        })
 }
 
 /// Valve's signed redistributable, see `assets/steam/README.md`.
@@ -762,6 +818,19 @@ impl Challenge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_steam_library_folders() {
+        let text = concat!(
+            "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n",
+            "\t\t\"path\"\t\t\"D:\\\\Steam\"\r\n\t\t\"label\"\t\t\"\"\n\t}\n",
+            "\t\"1\"\n\t{\n\t\t\"path\"\t\t\"/mnt/My Games\"\n\t}\n}\n",
+        );
+        assert_eq!(
+            library_folders(text),
+            [PathBuf::from(r"D:\Steam"), PathBuf::from("/mnt/My Games")]
+        );
+    }
 
     #[test]
     fn unpacks_the_library_and_replaces_a_damaged_one() {
