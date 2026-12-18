@@ -26,6 +26,9 @@ pub const FX_DISTORT: i32 = 15;
 pub const FX_HOLOGRAM: i32 = 16;
 pub const FX_DEAD_PLAYER: i32 = 17;
 pub const FX_EXPLODE: i32 = 18;
+/// On a model, a glowing shell `renderamt` thick; on a sprite the number
+/// means [`FX_CLAMP_MIN_SCALE`].
+pub const FX_GLOW_SHELL: i32 = 19;
 /// Sprites drawn no smaller than a set size on screen; drawn as plain
 /// sprites here.
 pub const FX_CLAMP_MIN_SCALE: i32 = 19;

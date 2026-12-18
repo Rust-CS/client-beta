@@ -14,7 +14,9 @@ use gui::{layout::Panel, scheme::Localization};
 use super::*;
 use crate::{
     gui_renderer::Edit,
+    regions,
     server_browser::Browser,
+    server_icons::{self, Icon},
     settings::{BINDS, Client, Effect, Settings},
 };
 
@@ -55,13 +57,15 @@ const SERVER_PAGE_FRIENDS: usize = 5;
 const CREATE_TABS: &[&str] = &["Server", "Game"];
 const CREATE_PAGE_GAME: usize = 1;
 const HEADERS: usize = 30;
-const SERVER_COLUMNS: usize = 9;
+const SERVER_COLUMNS: usize = 10;
 /// Drag handle on the right edge of column `id - GRIPS`.
 const GRIPS: usize = 70;
 const GRIP_LAST: usize = GRIPS + SERVER_COLUMNS - 1;
 /// Right-click menu of a server row, in `SERVER_MENU_LABELS` order.
 const SERVER_MENU: usize = 90;
 const SERVER_MENU_LAST: usize = SERVER_MENU + 3;
+/// Last row of the header's right-click menu.
+const COLUMNS_RESET: usize = SERVER_MENU_LAST + 1;
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Rows of the header's right-click menu.
 const COLUMN_ITEMS: usize = 80;
@@ -103,6 +107,8 @@ fn find_map(maps: &[String], query: &str) -> Option<usize> {
 
 mod game_info;
 use game_info::GameInfo;
+mod password;
+use password::PasswordPrompt;
 mod masters;
 use masters::Masters;
 mod add_server;
@@ -177,6 +183,7 @@ fn filter_video_modes(modes: &[(u32, u32)], aspect: &str) -> Vec<(String, String
 pub(super) fn options_tab(value: &str) -> Option<usize> {
     match value.to_ascii_lowercase().as_str() {
         "controls" => Some(PAGE_KEYBOARD),
+        "network" => Some(PAGE_NETWORK),
         "game" | "hud" => Some(PAGE_GAME),
         "crosshair" => Some(PREVIEW_CROSSHAIR),
         "language" => Some(PAGE_OTHER),
@@ -208,15 +215,33 @@ fn server_tab_index(value: &str) -> usize {
         .unwrap_or(SERVER_PAGE_FAVORITES)
 }
 
-/// Widths and visibility of the server list, kept in `ui_server_columns`.
-#[derive(Clone, Copy)]
+/// Widths, visibility and order of the server list's columns, kept in
+/// `ui_server_columns` and `ui_server_column_order`.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Columns {
     widths: [f32; SERVER_COLUMNS],
     hidden: [bool; SERVER_COLUMNS],
+    /// Columns from left to right, hidden ones included.
+    order: [usize; SERVER_COLUMNS],
 }
 
+/// A column header under the pressed mouse button.
+#[derive(Clone, Copy)]
+struct Moving {
+    column: usize,
+    /// Pointer x when it was pressed.
+    from: f32,
+    /// Moved far enough not to be a click, which sorts.
+    dragged: bool,
+}
+
+/// Pointer travel that turns a click on a header into a drag.
+const MOVE_THRESHOLD: f32 = 5.0;
+
 const NAME_COLUMN: usize = 4;
+const REGION_COLUMN: usize = 9;
 const NAME_MIN: f32 = 80.0;
+const DEFAULT_ORDER: [usize; SERVER_COLUMNS] = [0, 1, 2, REGION_COLUMN, 3, 4, 5, 6, 7, 8];
 const COLUMN_NAMES: [i18n::Key; SERVER_COLUMNS] = [
     i18n::Key::ServersPassword,
     i18n::Key::ServersBots,
@@ -227,6 +252,7 @@ const COLUMN_NAMES: [i18n::Key; SERVER_COLUMNS] = [
     i18n::Key::ServersMap,
     i18n::Key::ServersLatency,
     i18n::Key::ServersIpAddress,
+    i18n::Key::ServersRegion,
 ];
 
 impl Default for Columns {
@@ -234,17 +260,32 @@ impl Default for Columns {
         let mut hidden = [false; SERVER_COLUMNS];
         hidden[8] = true;
         Self {
-            widths: [16.0, 20.0, 16.0, 55.0, 0.0, 112.0, 90.0, 56.0, 130.0],
+            widths: [20.0, 28.0, 32.0, 55.0, 0.0, 112.0, 90.0, 56.0, 130.0, 24.0],
             hidden,
+            order: DEFAULT_ORDER,
         }
     }
 }
 
 impl Columns {
-    /// Comma-separated widths; a negative one is hidden.
-    fn parse(value: &str) -> Self {
+    /// Comma-separated widths, where a negative one is hidden, and the columns
+    /// from left to right.
+    fn parse(widths: &str, order: &str) -> Self {
         let mut columns = Self::default();
-        for (index, part) in value.split(',').take(SERVER_COLUMNS).enumerate() {
+        let mut listed = Vec::new();
+        for column in order.split(',').filter_map(|part| part.parse().ok()) {
+            if column < SERVER_COLUMNS && !listed.contains(&column) {
+                listed.push(column);
+            }
+        }
+        // A column the setting does not know yet goes where it is by default.
+        for (slot, column) in DEFAULT_ORDER.into_iter().enumerate() {
+            if !listed.contains(&column) {
+                listed.insert(slot.min(listed.len()), column);
+            }
+        }
+        columns.order.copy_from_slice(&listed);
+        for (index, part) in widths.split(',').take(SERVER_COLUMNS).enumerate() {
             let Ok(width) = part.parse::<i32>() else {
                 continue;
             };
@@ -253,11 +294,15 @@ impl Columns {
             }
             columns.hidden[index] = width < 0;
             // Icon columns keep their size.
-            if index > 2 {
+            if !Self::icon(index) {
                 columns.widths[index] = width.unsigned_abs().clamp(20, 600) as f32;
             }
         }
         columns
+    }
+
+    fn encode_order(&self) -> String {
+        self.order.map(|column| column.to_string()).join(",")
     }
 
     fn encode(&self) -> String {
@@ -283,26 +328,99 @@ impl Columns {
         widths
     }
 
+    /// Headed by an icon and not resizable.
+    const fn icon(column: usize) -> bool {
+        column <= 2 || column == REGION_COLUMN
+    }
+
+    /// Visible columns from left to right.
+    fn shown(&self) -> impl Iterator<Item = usize> {
+        self.order
+            .into_iter()
+            .filter(|&column| !self.hidden[column])
+    }
+
+    /// Left edge and width of every column, by column; hidden ones are empty.
+    fn cells(&self, total: f32) -> [(f32, f32); SERVER_COLUMNS] {
+        let widths = self.layout(total);
+        let mut cells = [(0.0, 0.0); SERVER_COLUMNS];
+        let mut x = 0.0;
+        for column in self.order {
+            cells[column] = (x, widths[column]);
+            x += widths[column];
+        }
+        cells
+    }
+
+    /// Whether `column` stands to the left of the name, which takes the rest.
+    fn before_name(&self, column: usize) -> bool {
+        self.order
+            .iter()
+            .find(|&&other| other == column || other == NAME_COLUMN)
+            .is_some_and(|&first| first == column && column != NAME_COLUMN)
+    }
+
+    /// The nearest column to the right that can change its width.
     fn next(&self, column: usize) -> Option<usize> {
-        (column + 1..SERVER_COLUMNS).find(|&index| !self.hidden[index])
+        self.shown()
+            .skip_while(|&other| other != column)
+            .skip(1)
+            .find(|&other| !Self::icon(other))
     }
 
     fn resizable(&self, column: usize) -> bool {
-        !self.hidden[column] && column > 2 && self.next(column).is_some()
+        !self.hidden[column]
+            && !Self::icon(column)
+            && (self.before_name(column) || self.next(column).is_some())
+    }
+
+    /// The gap between visible columns nearest to `x`: 0 is before the first.
+    fn slot(&self, x: f32, total: f32) -> usize {
+        let cells = self.cells(total);
+        self.shown()
+            .filter(|&column| cells[column].0 + cells[column].1 * 0.5 < x)
+            .count()
+    }
+
+    /// These columns with `column` moved to a gap from `slot`.
+    fn moved(&self, column: usize, slot: usize) -> Self {
+        let shown: Vec<_> = self.shown().collect();
+        let mut order: Vec<_> = self.order.into();
+        order.retain(|&other| other != column);
+        let place = |other| order.iter().position(|&o| o == other);
+        // Next to a visible neighbour, so hidden columns in between stay put.
+        let at = match shown[slot.min(shown.len())..]
+            .iter()
+            .find(|&&other| other != column)
+        {
+            Some(&right) => place(right),
+            None => shown
+                .iter()
+                .rev()
+                .find(|&&other| other != column)
+                .and_then(|&left| place(left))
+                .map(|left| left + 1),
+        };
+        order.insert(at.unwrap_or(0), column);
+        let mut result = *self;
+        result.order.copy_from_slice(&order);
+        result
     }
 
     /// These columns after the right edge of `column` is dragged by `delta`.
     fn dragged(&self, column: usize, delta: f32, total: f32) -> Self {
         let mut result = *self;
+        let spare = self.layout(total)[NAME_COLUMN] - NAME_MIN;
+        let min = 20.0;
+        if self.before_name(column) {
+            let high = (self.widths[column] + spare).max(min);
+            result.widths[column] = (self.widths[column] + delta).clamp(min, high);
+            return result;
+        }
         let Some(next) = self.next(column) else {
             return result;
         };
-        let spare = self.layout(total)[NAME_COLUMN] - NAME_MIN;
-        let min = 20.0;
-        if column < NAME_COLUMN && next <= NAME_COLUMN {
-            let high = (self.widths[column] + spare).max(min);
-            result.widths[column] = (self.widths[column] + delta).clamp(min, high);
-        } else if column == NAME_COLUMN {
+        if column == NAME_COLUMN {
             let high = (self.widths[next] + spare).max(min);
             result.widths[next] = (self.widths[next] - delta).clamp(min, high);
         } else {
@@ -640,6 +758,8 @@ pub struct Utility {
     /// Active subcategory on the Options -> Other tab.
     other_cat: usize,
     game_cat: usize,
+    /// Audio shows its devices; otherwise the mixer.
+    audio_devices: bool,
     hud_preview: Option<crate::hud_preview::Preview>,
     hud_preview_map: usize,
     hud_preview_position: usize,
@@ -673,12 +793,15 @@ pub struct Utility {
     selected: Option<SocketAddr>,
     sort: ListPanel,
     rows: Vec<SocketAddr>,
+    /// The whole filtered and sorted server list; `rows` is its visible part.
+    listed: Vec<SocketAddr>,
     filters: ServerFilters,
     columns: Columns,
     /// Header strip of the server list, as last painted.
     header: Rect,
     /// Pointer x and columns when a header edge was grabbed.
     grabbed: (f32, Columns),
+    moving: Option<Moving>,
     column_menu: Option<[f32; 2]>,
     server_menu: Option<([f32; 2], SocketAddr)>,
     game_info: Option<GameInfo>,
@@ -698,10 +821,12 @@ pub struct Utility {
     loading_layout: ResourceLayout,
     loading_dual_layout: ResourceLayout,
     loading_error_layout: ResourceLayout,
+    loading_vac_layout: ResourceLayout,
     maps: Vec<String>,
     /// 0 = `< Random Map >`, 1.. = `maps[index - 1]`.
     map_index: usize,
     title_icon: Option<Arc<Tga>>,
+    vac_icon: Option<Arc<Tga>>,
     /// Score id, name, team, frags, deaths, muted.
     players: Vec<(u8, String, String, i16, i16, bool)>,
     pub loading: crate::live::Loading,
@@ -782,6 +907,7 @@ impl Utility {
             output_devices: Vec::new(),
             other_cat: OTHER_CAT_DISCORD,
             game_cat: game::HUD,
+            audio_devices: false,
             hud_preview: None,
             hud_preview_map,
             hud_preview_position: 0,
@@ -804,10 +930,12 @@ impl Utility {
             selected: None,
             sort: ListPanel::default(),
             rows: Vec::new(),
+            listed: Vec::new(),
             filters: ServerFilters::default(),
             columns: Columns::default(),
             header: rect(0.0, 0.0, 0.0, 0.0),
             grabbed: (0.0, Columns::default()),
+            moving: None,
             column_menu: None,
             server_menu: None,
             game_info: None,
@@ -848,9 +976,11 @@ impl Utility {
                 "LoadingDialogDualProgress.res",
             )),
             loading_error_layout: ResourceLayout::new(resource(files, "LoadingDialogError.res")),
+            loading_vac_layout: ResourceLayout::new(resource(files, "LoadingDialogVAC.res")),
             maps,
             map_index: 0,
             title_icon: load_title_icon(files),
+            vac_icon: load_vac_icon(files),
             players: Vec::new(),
             loading: Default::default(),
             clipboard: String::new(),
@@ -1155,7 +1285,10 @@ impl Utility {
 
     fn init_window(&mut self, kind: Kind, cascade: Option<[f32; 2]>) {
         self.frame = Frame::default();
-        if let Some((offset, extent)) = self.client.borrow().window_layout(kind.key()) {
+        // The retail loading dialog is not movable: it always opens centred.
+        if !matches!(kind, Kind::Loading)
+            && let Some((offset, extent)) = self.client.borrow().window_layout(kind.key())
+        {
             self.frame.set_layout(offset, extent);
         } else if let Some(offset) = cascade {
             self.frame.set_layout(offset, [0.0, 0.0]);
@@ -1181,6 +1314,7 @@ impl Utility {
                 self.options_page(0);
             }
             Kind::Servers => {
+                regions::load();
                 self.page = server_tab_index(self.client.borrow().get("ui_server_tab"));
                 self.filters = ServerFilters::default();
                 self.filter_combo = 0;
@@ -1188,13 +1322,20 @@ impl Utility {
                 self.game_info = None;
                 self.masters = None;
                 self.column_menu = None;
-                self.columns = Columns::parse(self.client.borrow().get("ui_server_columns"));
+                self.moving = None;
+                self.columns = {
+                    let client = self.client.borrow();
+                    Columns::parse(
+                        client.get("ui_server_columns"),
+                        client.get("ui_server_column_order"),
+                    )
+                };
                 // Best pings first.
                 self.sort = ListPanel::default();
                 self.sort.sort_by(7);
                 self.refresh();
             }
-            Kind::Loading => self.input.focus = Some(CANCEL),
+            Kind::Loading => self.input.focus = None,
             Kind::Quit => self.input.focus = Some(OK),
             // Retail Activate focuses MapList (tabPosition 1) — orange selection plate.
             Kind::Create => self.input.focus = Some(MAP),
@@ -1298,6 +1439,7 @@ impl Utility {
         }
         self.frame.release();
         self.mouse_drag = None;
+        self.moving = None;
     }
 
     pub fn refresh(&mut self) {
@@ -1386,7 +1528,10 @@ impl Utility {
                     _ => OTHER_CAT_LANGUAGE,
                 });
             }
-            PAGE_VOICE => self.options_page(PAGE_AUDIO),
+            PAGE_VOICE => {
+                self.options_page(PAGE_AUDIO);
+                self.audio_devices = true;
+            }
             _ => self.options_page(page),
         }
     }
@@ -1412,6 +1557,9 @@ impl Utility {
         self.error = None;
         if page == PAGE_MULTIPLAYER {
             self.load_option_field("name");
+        } else if page == PAGE_NETWORK {
+            self.load_option_field("rate");
+            self.input.focus = None;
         } else if page == PAGE_KEYBOARD {
             self.search.clear();
             self.bind_note = None;
@@ -1420,6 +1568,7 @@ impl Utility {
         } else if page == PAGE_GAME {
             self.game_cat = game::HUD;
         } else if page == PAGE_AUDIO {
+            self.audio_devices = false;
             self.voice_devices = crate::voice::list_input_devices();
             self.output_devices = crate::sound::list_output_devices();
         }
@@ -1435,6 +1584,10 @@ impl Utility {
         if matches!(
             self.option_field,
             "name"
+                | "rate"
+                | "cl_updaterate"
+                | "cl_cmdrate"
+                | "ex_interp"
                 | "sensitivity"
                 | "cl_corpsestay"
                 | "mp_decals"
@@ -1443,6 +1596,31 @@ impl Utility {
         ) {
             let value = self.field.text().to_owned();
             self.set(self.option_field, &value);
+        }
+    }
+
+    /// Puts the analyzer's suggestions into the draft; Apply or OK keeps them.
+    fn use_network_advice(&mut self) {
+        let Some(advice) = self
+            .client
+            .borrow()
+            .net
+            .report
+            .as_ref()
+            .map(|report| report.advice)
+        else {
+            return;
+        };
+        for ((key, _), value) in network::FIELDS.into_iter().zip(network::suggested(&advice)) {
+            self.set(key, &value);
+        }
+        // The open entry shows the new value and no longer writes the old one.
+        if let Some(&(key, _)) = network::FIELDS
+            .iter()
+            .find(|(key, _)| *key == self.option_field)
+        {
+            self.load_option_field(key);
+            self.input.focus = None;
         }
     }
 
@@ -1613,6 +1791,11 @@ impl Utility {
                     self.set("vid_windowed", if mode == "windowed" { "1" } else { "0" });
                 }
             }
+            VIDEO_TEXTURES => {
+                if let Some(&scale) = TEXTURE_SCALES.get(index) {
+                    self.set("gl_hd_textures", scale);
+                }
+            }
             id if id == CONTROLS + 1 && self.page == PAGE_VIDEO => {
                 if let Some((_, value)) = self.video_modes.get(index) {
                     self.set("vid_resolution", &value.clone());
@@ -1630,6 +1813,14 @@ impl Utility {
             }
             game::HUD_POSITION if index < game::POSITIONS.len() => {
                 self.hud_preview_position = index;
+            }
+            game::STYLE if index < crate::hud::CROSSHAIR_STYLES.len() => {
+                let (name, _, dynamics) = crate::hud::CROSSHAIR_STYLES[index];
+                self.set("crosshair_style", name);
+                // Picking a moving style means wanting it to move.
+                if dynamics != crate::hud::CrosshairDynamics::Still {
+                    self.set("cl_dynamiccrosshair", "1");
+                }
             }
             game::HUD_PRESET if index < game::HUD_PRESETS.len() => {
                 let [r, g, b] = game::HUD_PRESETS[index].1;
@@ -1670,6 +1861,11 @@ impl Utility {
                         "ui_disable_auto_browser",
                         if value == "servers" { "0" } else { "1" },
                     );
+                }
+            }
+            OTHER_BROWSER_COMBO => {
+                if let Some(&value) = BROWSER_MODES.get(index) {
+                    self.set("cl_html_browser", value);
                 }
             }
             OTHER_DISCORD_ELAPSED_COMBO => {
@@ -1846,11 +2042,17 @@ impl Utility {
             }
             return None;
         }
+        if self.prompting() {
+            return self.password_action(id);
+        }
         if self.game_info_owner == Some(kind)
             && let Some(info) = &mut self.game_info
         {
             let [_, up, down] = game_info::SCROLL_IDS;
             match id {
+                game_info::JOIN | OK if !info.full() && info.protected() => {
+                    self.open_password(false);
+                }
                 game_info::JOIN | OK if !info.full() => {
                     let address = info.watch.address;
                     return Some(self.connect(address));
@@ -1976,6 +2178,10 @@ impl Utility {
                 return client.user_command(&line).map(Action::Command);
             }
             Kind::Options => match id {
+                AUDIO_MIXER_TAB | AUDIO_DEVICES_TAB => {
+                    self.audio_devices = id == AUDIO_DEVICES_TAB;
+                    self.option_combo = None;
+                }
                 OPTION_TABS..=CONTROLS_MOUSE_TAB => {
                     let page = match id {
                         CONTROLS_KEYBOARD_TAB => PAGE_KEYBOARD,
@@ -2002,6 +2208,26 @@ impl Utility {
                         self.load_option_field("name");
                         self.input.focus = Some(FIELD);
                     }
+                }
+                network::FIELD_BASE..=network::FIELD_LAST => {
+                    self.save_option_field();
+                    if self.error.is_none() {
+                        self.load_option_field(network::FIELDS[id - network::FIELD_BASE].0);
+                        self.input.focus = Some(FIELD);
+                    }
+                }
+                network::ANALYZE => {
+                    let mut client = self.client.borrow_mut();
+                    if client.net.probing() {
+                        client.net.cancel();
+                    } else {
+                        client.net.start(std::time::Instant::now());
+                    }
+                }
+                network::USE_ADVICE => self.use_network_advice(),
+                network::AUTO => {
+                    let on = self.options.as_ref().unwrap().1.get("net_auto") == "1";
+                    self.set("net_auto", if on { "0" } else { "1" });
                 }
                 SENSITIVITY_FIELD => {
                     self.save_option_field();
@@ -2080,6 +2306,12 @@ impl Utility {
                     self.armed_option = None;
                     self.scroll = 0;
                 }
+                VIDEO_TEXTURES => {
+                    self.option_combo =
+                        (self.option_combo != Some(VIDEO_TEXTURES)).then_some(VIDEO_TEXTURES);
+                    self.armed_option = None;
+                    self.scroll = 0;
+                }
                 VIDEO_DISPLAY_MODE => {
                     if self.option_combo == Some(VIDEO_DISPLAY_MODE) {
                         self.option_combo = None;
@@ -2113,7 +2345,13 @@ impl Utility {
                     self.option_combo = None;
                     self.scroll = 0;
                 }
-                game::HUD_MAP | game::HUD_POSITION | game::HUD_PRESET => {
+                id if (game::SWATCH_BASE..game::SWATCH_BASE + game::SWATCHES.len())
+                    .contains(&id) =>
+                {
+                    let [r, g, b] = game::SWATCHES[id - game::SWATCH_BASE];
+                    self.set("crosshair_color", &format!("{r} {g} {b}"));
+                }
+                game::HUD_MAP | game::HUD_POSITION | game::HUD_PRESET | game::STYLE => {
                     self.option_combo = (self.option_combo != Some(id)).then_some(id);
                     self.armed_option = None;
                     self.scroll = 0;
@@ -2137,7 +2375,13 @@ impl Utility {
                         for spec in game::CROSSHAIR_ROWS {
                             self.set(spec.0, defaults.get(spec.0));
                         }
-                        for key in ["crosshair_size", "cl_crosshair_translucent"] {
+                        for key in [
+                            "crosshair_size",
+                            "cl_crosshair_translucent",
+                            "crosshair_style",
+                            "crosshair_arms",
+                            "cl_dynamiccrosshair",
+                        ] {
                             self.set(key, defaults.get(key));
                         }
                     }
@@ -2168,6 +2412,15 @@ impl Utility {
                     self.armed_option = None;
                     self.scroll = 0;
                 }
+                OTHER_BROWSER_COMBO => {
+                    self.option_combo = if self.option_combo == Some(OTHER_BROWSER_COMBO) {
+                        None
+                    } else {
+                        Some(OTHER_BROWSER_COMBO)
+                    };
+                    self.armed_option = None;
+                    self.scroll = 0;
+                }
                 OTHER_DISCORD_ELAPSED_COMBO => {
                     self.option_combo = if self.option_combo == Some(OTHER_DISCORD_ELAPSED_COMBO) {
                         None
@@ -2194,9 +2447,9 @@ impl Utility {
                     {
                         let cmd = format!("exec {name}");
                         if let Some((_, draft)) = &mut self.options {
-                            draft.user_command(&cmd);
+                            draft.run(&cmd);
                         } else {
-                            self.client.borrow_mut().user_command(&cmd);
+                            self.client.borrow_mut().run(&cmd);
                         }
                         self.other_cfg_status = Some(i18n::tr!(
                             self.client.borrow().i18n,
@@ -2432,6 +2685,8 @@ impl Utility {
                     let column = id - HEADERS;
                     self.sort.sort_by(column);
                     self.scroll = 0;
+                    // A new order starts at its top.
+                    self.listed.clear();
                 }
                 COLUMN_ITEMS..=COLUMN_ITEM_LAST => {
                     let column = id - COLUMN_ITEMS;
@@ -2439,6 +2694,11 @@ impl Utility {
                         self.columns.hidden[column] = !self.columns.hidden[column];
                         self.save_columns();
                     }
+                    self.column_menu = None;
+                }
+                COLUMNS_RESET => {
+                    self.columns = Columns::default();
+                    self.save_columns();
                     self.column_menu = None;
                 }
                 masters::OPEN => {
@@ -2744,18 +3004,90 @@ impl Utility {
         Action::Command(Effect::Connect(address))
     }
 
-    /// Connects, or opens Game Info with Auto-Retry when the server is full.
+    /// Connects, or opens Game Info: with Auto-Retry when the server is full,
+    /// under the password question when it is protected.
     fn join(&mut self, address: SocketAddr) -> Option<Action> {
-        let full = self
+        let (full, protected) = self
             .browser
             .servers
             .get(&address)
-            .is_some_and(|(info, _)| info.players >= info.capacity);
-        if full {
+            .map_or((false, false), |(info, _)| {
+                (info.players >= info.capacity, info.password)
+            });
+        if full || protected {
             self.show_info(address);
+            if !full {
+                self.open_password(false);
+            }
             return None;
         }
         Some(self.connect(address))
+    }
+
+    /// Shows Game Info with the password question after a server's refusal.
+    pub(super) fn ask_password(&mut self, address: SocketAddr, wrong: bool) {
+        self.show_info(address);
+        self.open_password(wrong);
+    }
+
+    fn open_password(&mut self, wrong: bool) {
+        let Some(info) = &mut self.game_info else {
+            return;
+        };
+        let saved = self
+            .client
+            .borrow()
+            .server_password(info.watch.address)
+            .to_owned();
+        let previous = match info.password.take() {
+            Some(prompt) => prompt.previous,
+            None => self.field.text().to_owned(),
+        };
+        info.password = Some(PasswordPrompt { wrong, previous });
+        info.retry = false;
+        self.replace(&saved);
+        self.field.select_all();
+        self.input.focus = Some(FIELD);
+        self.caret = Instant::now();
+    }
+
+    fn close_password(&mut self) {
+        if let Some(prompt) = self
+            .game_info
+            .as_mut()
+            .and_then(|info| info.password.take())
+        {
+            self.replace(&prompt.previous);
+            self.input.focus = None;
+        }
+    }
+
+    /// The password question is up in the mounted window.
+    fn prompting(&self) -> bool {
+        self.game_info_owner == self.kind
+            && self
+                .game_info
+                .as_ref()
+                .is_some_and(|info| info.password.is_some())
+    }
+
+    fn password_action(&mut self, id: usize) -> Option<Action> {
+        match id {
+            FIELD | OK | password::CONNECT if !self.field.text().is_empty() => {
+                let address = self.game_info.as_ref()?.watch.address;
+                let typed = self.field.text().to_owned();
+                self.client
+                    .borrow_mut()
+                    .set_server_password(address, &typed);
+                self.close_password();
+                Some(self.connect(address))
+            }
+            CLOSE | CANCEL | password::CLOSE | password::CANCEL => {
+                self.close_password();
+                None
+            }
+            _ => None,
+        }
     }
 
     fn show_info(&mut self, address: SocketAddr) {
@@ -2781,7 +3113,15 @@ impl Utility {
         if let Some(server) = &info.watch.info {
             self.browser.servers.insert(address, server.clone());
         }
-        join.then(|| self.connect(address))
+        if !join {
+            return None;
+        }
+        if info.protected() && self.client.borrow().server_password(address).is_empty() {
+            let owner = self.game_info_owner?;
+            self.with_window(owner, |u| u.open_password(false));
+            return None;
+        }
+        Some(self.connect(address))
     }
 
     fn refresh_server(&mut self, address: SocketAddr) {
@@ -3052,6 +3392,9 @@ impl Utility {
                         info.selection.1 = index;
                     }
                 }
+                if let Some(moving) = &mut self.moving {
+                    moving.dragged |= (self.point[0] - moving.from).abs() >= MOVE_THRESHOLD;
+                }
                 if let Some(id) = self.mouse_drag {
                     if (GRIPS..=GRIP_LAST).contains(&id) {
                         let (x, columns) = self.grabbed;
@@ -3065,6 +3408,9 @@ impl Utility {
                 }
             }
             WindowEvent::CursorLeft { .. } => self.input.leave(),
+            WindowEvent::MouseWheel { .. } if self.prompting() => {}
+            WindowEvent::MouseInput { button, .. }
+                if self.prompting() && *button != MouseButton::Left => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let amount = match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y * 3.0,
@@ -3223,7 +3569,12 @@ impl Utility {
                         }
                     }
                 }
-                if down && !matches!(self.input.hover, Some(COLUMN_ITEMS..=COLUMN_ITEM_LAST)) {
+                if down
+                    && !matches!(
+                        self.input.hover,
+                        Some(COLUMN_ITEMS..=COLUMN_ITEM_LAST | COLUMNS_RESET)
+                    )
+                {
                     self.column_menu = None;
                 }
                 if down && !matches!(self.input.hover, Some(SERVER_MENU..=SERVER_MENU_LAST)) {
@@ -3313,6 +3664,7 @@ impl Utility {
                     }
                 }
                 if self.game_info_owner == self.kind
+                    && !self.prompting()
                     && let Some(info) = &mut self.game_info
                 {
                     if !down && info.grab.is_some() {
@@ -3379,6 +3731,15 @@ impl Utility {
                             self.mouse_drag = Some(id);
                             self.grabbed = (self.point[0], self.columns);
                         }
+                        Some(id @ HEADERS..=HEADER_LAST)
+                            if matches!(self.kind, Some(Kind::Servers)) =>
+                        {
+                            self.moving = Some(Moving {
+                                column: id - HEADERS,
+                                from: self.point[0],
+                                dragged: false,
+                            });
+                        }
                         Some(FIELD) => {
                             self.mouse_drag = Some(FIELD);
                             self.move_caret(self.shift);
@@ -3392,7 +3753,19 @@ impl Utility {
                     {
                         self.save_columns();
                     }
+                    let moving = self.moving.take().filter(|moving| moving.dragged);
                     self.end_drag();
+                    if let Some(moving) = moving {
+                        let slot = self
+                            .columns
+                            .slot(self.point[0] - self.header.x, self.header.w);
+                        let columns = self.columns.moved(moving.column, slot);
+                        if columns != self.columns {
+                            self.columns = columns;
+                            self.save_columns();
+                        }
+                        return None;
+                    }
                     if let Some(id) =
                         activated.filter(|&id| !matches!(id, FIELD | SCROLL) && !self.is_tab(id))
                     {
@@ -3473,6 +3846,9 @@ impl Utility {
         {
             return winit::window::CursorIcon::NwseResize;
         }
+        if self.moving.is_some_and(|moving| moving.dragged) {
+            return winit::window::CursorIcon::Move;
+        }
         let grip = |id: Option<usize>| id.is_some_and(|id| (GRIPS..=GRIP_LAST).contains(&id));
         if grip(self.mouse_drag) || (self.mouse_drag.is_none() && grip(self.input.hover)) {
             winit::window::CursorIcon::ColResize
@@ -3484,6 +3860,7 @@ impl Utility {
     fn save_columns(&mut self) {
         let mut client = self.client.borrow_mut();
         let _ = client.set("ui_server_columns", &self.columns.encode());
+        let _ = client.set("ui_server_column_order", &self.columns.encode_order());
         client.persist();
     }
 
@@ -3534,6 +3911,7 @@ impl Utility {
             return None;
         }
         if self.control
+            && !self.prompting()
             && let Some(info) = &mut self.game_info
         {
             let address = info.watch.address.to_string();
@@ -3569,6 +3947,11 @@ impl Utility {
                         self.keyboard_defaults = false;
                     } else if matches!(self.kind, Some(Kind::Options)) && self.advanced.is_some() {
                         let _ = self.advanced_action(ADV_CANCEL);
+                    } else if self.moving.take().is_some() {
+                        // The release must not sort either.
+                        self.input.pressed = None;
+                    } else if self.prompting() {
+                        self.close_password();
                     } else if matches!(self.kind, Some(Kind::Servers)) && self.server_menu.is_some()
                     {
                         self.server_menu = None;
@@ -3672,6 +4055,11 @@ impl Utility {
                 if console && self.input.focus == Some(SCROLL) {
                     direction = -direction;
                 }
+                if matches!(code, KeyCode::ArrowUp | KeyCode::ArrowDown)
+                    && self.step_server(code == KeyCode::ArrowUp)
+                {
+                    return None;
+                }
                 if !self
                     .input
                     .focus
@@ -3691,6 +4079,42 @@ impl Utility {
             _ => {}
         }
         None
+    }
+
+    /// Move the server selection by one, scrolling to keep it in view. False
+    /// when no server row has focus or the list ends there.
+    fn step_server(&mut self, up: bool) -> bool {
+        if !matches!(self.kind, Some(Kind::Servers)) || self.add_server.is_some() {
+            return false;
+        }
+        let shown = self.rows.len();
+        let Some(row) = self
+            .input
+            .focus
+            .and_then(|id| id.checked_sub(ROWS))
+            .filter(|&row| row < shown)
+        else {
+            return false;
+        };
+        // The wheel scrolls under the focused row, so go by the highlight.
+        let current = self
+            .selected
+            .and_then(|address| self.listed.iter().position(|&a| a == address))
+            .unwrap_or(self.scroll + row);
+        let next = if up {
+            current.checked_sub(1)
+        } else {
+            Some(current + 1)
+        };
+        let Some(next) = next.filter(|&next| next < self.listed.len()) else {
+            return false;
+        };
+        self.scroll = self.scroll.clamp((next + 1).saturating_sub(shown), next);
+        // Another key may arrive before the next paint.
+        self.rows = self.listed[self.scroll..self.scroll + shown].to_vec();
+        self.input.focus = Some(ROWS + next - self.scroll);
+        self.selected = Some(self.listed[next]);
+        true
     }
 
     /// Move the list highlight to the row under the pointer or keyboard focus.
@@ -3889,6 +4313,11 @@ impl Utility {
         text.len()
     }
 
+    /// The text entry holds a password.
+    fn masked(&self) -> bool {
+        self.prompting() || matches!(self.kind, Some(Kind::Options)) && self.option_field == "_pw"
+    }
+
     fn move_caret(&mut self, extend: bool) {
         use ab_glyph::{Font, PxScale, ScaleFont};
         let Some(r) = self.field_bounds else { return };
@@ -3901,9 +4330,12 @@ impl Utility {
         ));
         let mut previous = None;
         let mut pen = 0.0;
-        let glyphs: Vec<_> = self
-            .field
-            .text()
+        let shown = if self.masked() {
+            "*".repeat(self.field.text().len())
+        } else {
+            self.field.text().to_owned()
+        };
+        let glyphs: Vec<_> = shown
             .char_indices()
             .map(|(index, ch)| {
                 let glyph = font.glyph_id(ch);
@@ -3936,7 +4368,14 @@ impl Utility {
         // 12px in list rows and column headers.
         if matches!(
             self.kind,
-            Some(Kind::Console | Kind::Create | Kind::Servers | Kind::Options | Kind::Quit)
+            Some(
+                Kind::Console
+                    | Kind::Create
+                    | Kind::Servers
+                    | Kind::Options
+                    | Kind::Quit
+                    | Kind::Loading
+            )
         ) && matches!(
             role,
             Role::Normal | Role::Small | Role::Title | Role::Console
@@ -3987,7 +4426,7 @@ impl Utility {
     fn min_dimensions(kind: Kind) -> [f32; 2] {
         match kind {
             Kind::Console => [340.0, 190.0],
-            Kind::Options => [512.0, 406.0],
+            Kind::Options => [552.0, 406.0],
             Kind::Servers => [640.0, 400.0],
             Kind::Create => [348.0, 460.0],
             Kind::Loading => [380.0, 112.0],
@@ -4013,10 +4452,7 @@ impl Utility {
         }
         let mut req = [0.0f32; 2];
         for &kind in &order {
-            let mut minimum = Self::min_dimensions(kind);
-            if kind == Kind::Options && self.client.borrow().i18n.active_code() != "en" {
-                minimum[0] = 552.0;
-            }
+            let minimum = Self::min_dimensions(kind);
             req[0] = req[0].max(minimum[0] + 16.0);
             req[1] = req[1].max(minimum[1] + 16.0);
         }
@@ -4043,7 +4479,7 @@ impl Utility {
             kind == Kind::Options && self.client.borrow().i18n.active_code() != "en";
         let dimensions = match kind {
             Kind::Console => [560.0, 400.0],
-            Kind::Options => [if localized_options { 552.0 } else { 512.0 }, 406.0],
+            Kind::Options => [552.0, 406.0],
             // ~1270×678 on 1920×1080 screenshots of the retail Servers dialog.
             Kind::Servers => [1271.0, 679.0],
             // Retail CreateMultiplayerGameDialog: 348×460 (Source GameUI).
@@ -4053,6 +4489,8 @@ impl Utility {
                     (&self.loading_error_layout, rect(0.0, 0.0, 380.0, 136.0))
                 } else if self.loading.secondary.is_some() {
                     (&self.loading_dual_layout, rect(0.0, 0.0, 380.0, 176.0))
+                } else if self.loading.vac_secure {
+                    (&self.loading_vac_layout, rect(0.0, 0.0, 380.0, 215.0))
                 } else {
                     (&self.loading_layout, rect(0.0, 0.0, 380.0, 112.0))
                 };
@@ -4098,6 +4536,7 @@ impl Utility {
                 self.add_favourite(address);
             }
         }
+        let tip_face = self.font(Role::Small);
         let mut widgets = Widgets::new(&self.theme, &self.input, screen);
         use i18n::Key;
         let client = self.client.borrow();
@@ -4118,8 +4557,11 @@ impl Utility {
             Kind::About => catalog.t(Key::AboutTitle),
             Kind::Players => catalog.t(Key::PlayersTitle),
         };
-        if matches!(kind, Kind::Loading | Kind::Quit) {
+        if matches!(kind, Kind::Quit) {
             widgets.fill(screen, [0, 0, 0, 105]);
+        }
+        if matches!(kind, Kind::Loading) && self.loading.blank {
+            widgets.fill(screen, [0, 0, 0, 255]);
         }
         let resize = matches!(kind, Kind::Console | Kind::Servers | Kind::Create).then_some(RESIZE);
         let focus = if modal || options_overlay || servers_overlay || game_info_overlay {
@@ -4142,7 +4584,7 @@ impl Utility {
                 focus,
                 matches!(
                     kind,
-                    Kind::Console | Kind::Create | Kind::Servers | Kind::Quit
+                    Kind::Console | Kind::Create | Kind::Servers | Kind::Quit | Kind::Loading
                 ),
             )
         };
@@ -4316,6 +4758,20 @@ impl Utility {
                         CONTROLS_KEYBOARD_TAB,
                         &labels,
                         usize::from(self.page == PAGE_MOUSE),
+                        &[width, width],
+                    )
+                } else if self.page == PAGE_AUDIO {
+                    let labels = [
+                        catalog.t(i18n::Key::OptionsMixer),
+                        catalog.t(i18n::Key::OptionsDevices),
+                    ];
+                    let sheet = rect(body.x, body.y + 10.0, body.w, body.h - 10.0);
+                    let width = (sheet.w - 1.0) / 2.0;
+                    widgets.property_sheet_tabs(
+                        sheet,
+                        AUDIO_MIXER_TAB,
+                        &labels,
+                        usize::from(self.audio_devices),
                         &[width, width],
                     )
                 } else {
@@ -4640,28 +5096,30 @@ impl Utility {
                                 catalog,
                             );
                         }
-                        if let Some((i, spec)) = mouse_rows()
+                        // The sliders side by side: the second is the scope's.
+                        let sliders = mouse_rows()
                             .iter()
                             .enumerate()
-                            .find(|(_, s)| matches!(s.3, Control::Range(..)))
-                        {
-                            options::caption(
-                                widgets,
-                                rect(content.x + 40.0, content.y + 196.0, 260.0, 24.0),
-                                catalog.t(i18n::Key::OptionsMouseSensitivity),
-                                GRAY,
-                            );
-                            let track = rect(content.x + 40.0, content.y + 222.0, 272.0, 24.0);
+                            .filter(|(_, s)| matches!(s.3, Control::Range(..)));
+                        for (column, (i, spec)) in sliders.enumerate() {
                             let Control::Range(min, max, _) = spec.3 else {
                                 unreachable!()
                             };
-                            let fraction = (settings.number(spec.0) - min) / (max - min);
-                            widgets.slider(
-                                CONTROLS + i,
-                                track,
-                                fraction,
-                                catalog.t(i18n::Key::OptionsMouseSensitivity),
+                            let left = content.x + 28.0 + column as f32 * 264.0;
+                            let label = catalog.t(if column == 0 {
+                                i18n::Key::OptionsMouseSensitivity
+                            } else {
+                                i18n::Key::OptionsMouseZoomSensitivity
+                            });
+                            options::caption(
+                                widgets,
+                                rect(left, content.y + 196.0, 240.0, 24.0),
+                                label,
+                                GRAY,
                             );
+                            let track = rect(left, content.y + 222.0, 190.0, 24.0);
+                            let fraction = (settings.number(spec.0) - min) / (max - min);
+                            widgets.slider(CONTROLS + i, track, fraction, label);
                             for t in 0..=10 {
                                 let x = track.x + 6.0 + (track.w - 12.0) * t as f32 / 10.0;
                                 widgets.fill(rect(x, track.y + track.h - 2.0, 1.0, 4.0), MUTED);
@@ -4669,17 +5127,24 @@ impl Utility {
                             options::caption_small(
                                 widgets,
                                 rect(track.x, track.y + 26.0, 40.0, 18.0),
-                                "0.20",
+                                &format!("{min:.2}"),
                                 MUTED,
                             );
                             options::caption_small(
                                 widgets,
                                 rect(track.x + track.w - 40.0, track.y + 26.0, 48.0, 18.0),
-                                "20.00",
+                                &format!("{max:.2}"),
                                 MUTED,
                             );
-                            let value = rect(content.x + 320.0, content.y + 222.0, 48.0, 24.0);
-                            if self.option_field == "sensitivity" {
+                            let value = rect(left + 196.0, content.y + 222.0, 44.0, 24.0);
+                            if column != 0 {
+                                options::caption(
+                                    widgets,
+                                    rect(value.x + 4.0, value.y, value.w - 4.0, value.h),
+                                    &format!("{:.2}", settings.number(spec.0)),
+                                    GRAY,
+                                );
+                            } else if self.option_field == "sensitivity" {
                                 field = Some(value);
                             } else {
                                 widgets.text_entry(SENSITIVITY_FIELD, value, "");
@@ -4702,13 +5167,18 @@ impl Utility {
                                 h,
                             )
                         };
-                        for (column, heading) in [
-                            (0, i18n::Key::OptionsPlayback),
-                            (1, i18n::Key::OptionsVoiceChat),
-                        ] {
+                        let headings = if self.audio_devices {
+                            [i18n::Key::OptionsPlayback, i18n::Key::OptionsVoiceChat]
+                        } else {
+                            [
+                                i18n::Key::OptionsGameSounds,
+                                i18n::Key::OptionsServerAndVoice,
+                            ]
+                        };
+                        for (column, heading) in headings.into_iter().enumerate() {
                             options::caption(
                                 widgets,
-                                at(column, 12.0, 20.0),
+                                at(column, 10.0, 20.0),
                                 catalog.t(heading),
                                 GOLD,
                             );
@@ -4716,155 +5186,184 @@ impl Utility {
 
                         let current_input = settings.get("voice_input");
                         let current_output = settings.get("audio_output");
-                        for (column, id, label, devices, current) in [
-                            (
-                                0,
-                                AUDIO_OUTPUT,
-                                i18n::Key::OptionsOutputDevice,
-                                &self.output_devices,
-                                current_output,
-                            ),
-                            (
-                                1,
-                                VOICE_INPUT,
-                                i18n::Key::OptionsMicrophoneDevice,
-                                &self.voice_devices,
-                                current_input,
-                            ),
-                        ] {
+                        let quality = at(0, 102.0, 24.0);
+                        // A volume: its name, the percent and the slider
+                        // under them.
+                        let mut volume =
+                            |id: usize, column: usize, line: usize, spec: &OptionRow| {
+                                let Control::Range(min, max, _) = spec.3 else {
+                                    unreachable!()
+                                };
+                                let label = catalog.t(spec.1);
+                                let y = 34.0 + line as f32 * 44.0;
+                                let value = settings.number(spec.0);
+                                options::caption(widgets, at(column, y, 18.0), label, GRAY);
+                                let line = at(column, y, 18.0);
+                                options::caption(
+                                    widgets,
+                                    rect(line.x + line.w - 44.0, line.y, 44.0, line.h),
+                                    &format!("{:.0}%", value * 100.0),
+                                    MUTED,
+                                );
+                                draw_slider(
+                                    widgets,
+                                    id,
+                                    at(column, y + 18.0, 22.0),
+                                    (value - min) / (max - min),
+                                    label,
+                                    spec.4,
+                                );
+                            };
+                        if !self.audio_devices {
+                            // The overall volume and the game's groups, then
+                            // what comes from the server and other players.
+                            for (line, row) in [0, 3, 4, 5, 7].into_iter().enumerate() {
+                                volume(CONTROLS + row, 0, line, &audio_rows()[row]);
+                            }
+                            volume(CONTROLS + 6, 1, 0, &audio_rows()[6]);
+                            volume(CONTROLS + 1, 1, 1, &audio_rows()[1]);
+                            volume(VOICE_ROWS + 2, 1, 2, &voice_rows()[2]);
+                        } else {
+                            for (column, id, label, devices, current) in [
+                                (
+                                    0,
+                                    AUDIO_OUTPUT,
+                                    i18n::Key::OptionsOutputDevice,
+                                    &self.output_devices,
+                                    current_output,
+                                ),
+                                (
+                                    1,
+                                    VOICE_INPUT,
+                                    i18n::Key::OptionsMicrophoneDevice,
+                                    &self.voice_devices,
+                                    current_input,
+                                ),
+                            ] {
+                                options::caption(
+                                    widgets,
+                                    at(column, 32.0, 20.0),
+                                    catalog.t(label),
+                                    GRAY,
+                                );
+                                let selected = devices.iter().find(|(_, value)| value == current);
+                                let value = if current.is_empty() {
+                                    catalog.t(i18n::Key::OptionsDefault)
+                                } else {
+                                    selected.map_or(current, |(label, _)| label)
+                                };
+                                widgets.combo_box(
+                                    id,
+                                    at(column, 52.0, 24.0),
+                                    value,
+                                    self.option_combo == Some(id),
+                                );
+                            }
                             options::caption(
                                 widgets,
-                                at(column, 38.0, 20.0),
-                                catalog.t(label),
+                                at(0, 82.0, 20.0),
+                                catalog.t(audio_rows()[2].1),
                                 GRAY,
                             );
-                            let selected = devices.iter().find(|(_, value)| value == current);
-                            let value = if current.is_empty() {
-                                catalog.t(i18n::Key::OptionsDefault)
-                            } else {
-                                selected.map_or(current, |(label, _)| label)
-                            };
                             widgets.combo_box(
-                                id,
-                                at(column, 60.0, 24.0),
-                                value,
-                                self.option_combo == Some(id),
+                                CONTROLS + 2,
+                                quality,
+                                translated_choice(catalog, hisound_label(settings.get("hisound"))),
+                                self.option_combo == Some(CONTROLS + 2),
                             );
-                        }
+                            widgets.button(
+                                PLAYBACK_TEST,
+                                at(0, 232.0, 24.0),
+                                catalog.t(i18n::Key::OptionsTestPlayback),
+                                false,
+                                "",
+                            );
 
-                        for (column, id, y, spec) in [
-                            (0, CONTROLS, 96.0, &audio_rows()[0]),
-                            (0, CONTROLS + 1, 143.0, &audio_rows()[1]),
-                            (1, VOICE_ROWS + 1, 117.0, &voice_rows()[1]),
-                            (1, VOICE_ROWS + 2, 164.0, &voice_rows()[2]),
-                        ] {
-                            let Control::Range(min, max, _) = spec.3 else {
+                            draw_check(
+                                widgets,
+                                VOICE_ROWS,
+                                at(1, 82.0, 22.0),
+                                catalog.t(i18n::Key::OptionsEnableVoiceInThisGame),
+                                settings.get("voice_enable") == "1",
+                                true,
+                            );
+                            let transmit = &voice_rows()[1];
+                            let Control::Range(min, max, _) = transmit.3 else {
                                 unreachable!()
                             };
-                            let label = catalog.t(spec.1);
-                            options::caption(widgets, at(column, y, 20.0), label, GRAY);
-                            let fraction = (settings.number(spec.0) - min) / (max - min);
+                            let label = catalog.t(transmit.1);
+                            options::caption(widgets, at(1, 108.0, 18.0), label, GRAY);
                             draw_slider(
                                 widgets,
-                                id,
-                                at(column, y + 20.0, 24.0),
-                                fraction,
+                                VOICE_ROWS + 1,
+                                at(1, 126.0, 22.0),
+                                (settings.number(transmit.0) - min) / (max - min),
                                 label,
-                                spec.4,
+                                transmit.4,
+                            );
+                            let boost = &voice_rows()[3];
+                            draw_check(
+                                widgets,
+                                VOICE_ROWS + 3,
+                                at(1, 156.0, 22.0),
+                                catalog.t(boost.1),
+                                settings.get(boost.0) == "1",
+                                boost.4,
+                            );
+                            let tx_vol = settings.number("voice_volume").clamp(0.0, 1.0);
+                            let tx_boost = if settings.get("voice_boost") == "1" {
+                                2.0
+                            } else {
+                                1.0
+                            };
+                            crate::voice::set_mic_test_gain(tx_vol * tx_boost);
+                            crate::voice::set_input_device(current_input);
+
+                            let meter = at(1, 186.0, 20.0);
+                            widgets.inset(meter);
+                            let level = if self.mic_testing {
+                                crate::voice::mic_test_level()
+                            } else {
+                                0.0
+                            };
+                            let segments = 24usize;
+                            let inner_x = meter.x + 3.0;
+                            let inner_y = meter.y + 3.0;
+                            let inner_w = meter.w - 6.0;
+                            let inner_h = meter.h - 6.0;
+                            let step = inner_w / segments as f32;
+                            let lit = (level * segments as f32).round() as usize;
+                            for seg in 0..segments {
+                                let sx = inner_x + seg as f32 * step;
+                                let sw = (step - 2.0).max(2.0);
+                                let color = if seg < lit {
+                                    if seg < 15 {
+                                        [80, 200, 80, 255]
+                                    } else if seg < 20 {
+                                        [220, 200, 60, 255]
+                                    } else {
+                                        [220, 65, 55, 255]
+                                    }
+                                } else {
+                                    [46, 52, 43, 255]
+                                };
+                                widgets.fill(rect(sx, inner_y, sw, inner_h), color);
+                            }
+                            let mic_label = if self.mic_testing {
+                                catalog.t(i18n::Key::OptionsStopTestMicrophone)
+                            } else {
+                                catalog.t(i18n::Key::OptionsTestMicrophone)
+                            };
+                            widgets.button_enabled(
+                                MIC_TEST,
+                                at(1, 232.0, 24.0),
+                                mic_label,
+                                false,
+                                "",
+                                true,
+                                false,
                             );
                         }
-                        options::caption(
-                            widgets,
-                            at(0, 190.0, 20.0),
-                            catalog.t(audio_rows()[2].1),
-                            GRAY,
-                        );
-                        let quality = at(0, 212.0, 24.0);
-                        widgets.combo_box(
-                            CONTROLS + 2,
-                            quality,
-                            translated_choice(catalog, hisound_label(settings.get("hisound"))),
-                            self.option_combo == Some(CONTROLS + 2),
-                        );
-
-                        widgets.button(
-                            PLAYBACK_TEST,
-                            at(0, 252.0, 24.0),
-                            catalog.t(i18n::Key::OptionsTestPlayback),
-                            false,
-                            "",
-                        );
-
-                        draw_check(
-                            widgets,
-                            VOICE_ROWS,
-                            at(1, 91.0, 22.0),
-                            catalog.t(i18n::Key::OptionsEnableVoiceInThisGame),
-                            settings.get("voice_enable") == "1",
-                            true,
-                        );
-                        let boost = &voice_rows()[3];
-                        draw_check(
-                            widgets,
-                            VOICE_ROWS + 3,
-                            at(1, 207.0, 22.0),
-                            catalog.t(boost.1),
-                            settings.get(boost.0) == "1",
-                            boost.4,
-                        );
-                        let tx_vol = settings.number("voice_volume").clamp(0.0, 1.0);
-                        let tx_boost = if settings.get("voice_boost") == "1" {
-                            2.0
-                        } else {
-                            1.0
-                        };
-                        crate::voice::set_mic_test_gain(tx_vol * tx_boost);
-                        crate::voice::set_input_device(current_input);
-
-                        let meter = at(1, 228.0, 20.0);
-                        widgets.inset(meter);
-                        let level = if self.mic_testing {
-                            crate::voice::mic_test_level()
-                        } else {
-                            0.0
-                        };
-                        let segments = 24usize;
-                        let inner_x = meter.x + 3.0;
-                        let inner_y = meter.y + 3.0;
-                        let inner_w = meter.w - 6.0;
-                        let inner_h = meter.h - 6.0;
-                        let step = inner_w / segments as f32;
-                        let lit = (level * segments as f32).round() as usize;
-                        for seg in 0..segments {
-                            let sx = inner_x + seg as f32 * step;
-                            let sw = (step - 2.0).max(2.0);
-                            let color = if seg < lit {
-                                if seg < 15 {
-                                    [80, 200, 80, 255]
-                                } else if seg < 20 {
-                                    [220, 200, 60, 255]
-                                } else {
-                                    [220, 65, 55, 255]
-                                }
-                            } else {
-                                [46, 52, 43, 255]
-                            };
-                            widgets.fill(rect(sx, inner_y, sw, inner_h), color);
-                        }
-                        let mic_label = if self.mic_testing {
-                            catalog.t(i18n::Key::OptionsStopTestMicrophone)
-                        } else {
-                            catalog.t(i18n::Key::OptionsTestMicrophone)
-                        };
-                        widgets.button_enabled(
-                            MIC_TEST,
-                            at(1, 252.0, 24.0),
-                            mic_label,
-                            false,
-                            "",
-                            true,
-                            false,
-                        );
 
                         let (box_r, items, selected, visible) = match self.option_combo {
                             Some(AUDIO_OUTPUT | VOICE_INPUT) => {
@@ -4888,7 +5387,7 @@ impl Utility {
                                     .iter()
                                     .position(|(_, value)| value == current)
                                     .unwrap_or(0);
-                                (at(column, 60.0, 24.0), items, selected, 5)
+                                (at(column, 52.0, 24.0), items, selected, 5)
                             }
                             Some(id) if id == CONTROLS + 2 => (
                                 quality,
@@ -5050,6 +5549,7 @@ impl Utility {
                                 catalog.t(i18n::Key::OptionsAllowCustomAddonContent),
                                 true,
                             ),
+                            (7, 148.0, catalog.t(i18n::Key::OptionsRowGlMsaa), true),
                         ] {
                             let checked = settings.get(video_rows()[idx].0) == "1";
                             draw_check(
@@ -5061,6 +5561,29 @@ impl Utility {
                                 enabled,
                             );
                         }
+
+                        options::caption(
+                            widgets,
+                            at(244.0, 176.0, 180.0, 22.0),
+                            catalog.t(i18n::Key::OptionsTextureQuality),
+                            GRAY,
+                        );
+                        let textures_rect = at(244.0, 198.0, 180.0, 24.0);
+                        let scales = [
+                            catalog.t(i18n::Key::OptionsTexturesOriginal),
+                            "HD (×2)",
+                            "FHD (×4)",
+                        ];
+                        let scale = TEXTURE_SCALES
+                            .iter()
+                            .position(|&value| value == settings.get("gl_hd_textures"))
+                            .unwrap_or(0);
+                        widgets.combo_box(
+                            VIDEO_TEXTURES,
+                            textures_rect,
+                            scales[scale],
+                            self.option_combo == Some(VIDEO_TEXTURES),
+                        );
 
                         if multi_display && self.option_combo == Some(VIDEO_DISPLAY) {
                             let disp_items = self.display_items();
@@ -5109,6 +5632,18 @@ impl Utility {
                                 0,
                                 3,
                                 self.armed_option.or(Some(selected)),
+                                COMBO_ITEMS,
+                            );
+                        }
+                        if self.option_combo == Some(VIDEO_TEXTURES) {
+                            let _ = paint_combo_menu(
+                                widgets,
+                                textures_rect,
+                                &scales,
+                                scale,
+                                0,
+                                scales.len(),
+                                self.armed_option.or(Some(scale)),
                                 COMBO_ITEMS,
                             );
                         }
@@ -5163,6 +5698,16 @@ impl Utility {
                             );
                         }
                     }
+                    PAGE_NETWORK => {
+                        field = network::draw(
+                            widgets,
+                            content,
+                            settings,
+                            &client.net,
+                            self.option_field,
+                            catalog,
+                        );
+                    }
                     PAGE_GAME => {
                         let layout = game::draw(widgets, content, self.game_cat, settings, catalog);
                         let crosshair = self.game_cat == game::CROSSHAIR;
@@ -5206,9 +5751,20 @@ impl Utility {
                                 self.option_combo == Some(game::HUD_PRESET),
                             );
                         }
+                        if let Some(style_box) = layout.style {
+                            widgets.combo_box(
+                                game::STYLE,
+                                style_box,
+                                catalog.t(game::STYLE_NAMES[game::style_index(settings)]),
+                                self.option_combo == Some(game::STYLE),
+                            );
+                        }
                         let area = layout.image;
                         widgets.inset(area);
-                        let status = if let Some(map) = map {
+                        let preview_active = self.focused && is_top && !modal && !options_overlay;
+                        let status = if !preview_active {
+                            Some(Key::OptionsHudPreviewPaused)
+                        } else if let Some(map) = map {
                             if let Some(path) = self.files.find(&format!("maps/{map}.bsp")) {
                                 let preview = self.hud_preview.get_or_insert_with(|| {
                                     crate::hud_preview::Preview::new(self.files.clone())
@@ -5242,7 +5798,8 @@ impl Utility {
                                             .clamp(75.0, 150.0)
                                             as u8,
                                         crosshair: settings.crosshair_style(size[0]),
-                                        dynamic: settings.get("cl_dynamiccrosshair") == "1",
+                                        dynamic: settings.crosshair_kind().1
+                                            != crate::hud::CrosshairDynamics::Still,
                                         gamma,
                                         brightness,
                                         texture_filter: settings.get("gl_texture_filter") != "0",
@@ -5319,6 +5876,13 @@ impl Utility {
                                         .map(|&(key, _)| catalog.t(key))
                                         .collect(),
                                     current,
+                                )
+                            }),
+                            Some(game::STYLE) => layout.style.map(|style_box| {
+                                (
+                                    style_box,
+                                    game::STYLE_NAMES.map(|key| catalog.t(key)).to_vec(),
+                                    game::style_index(settings),
                                 )
                             }),
                             _ => None,
@@ -5518,6 +6082,44 @@ impl Utility {
                                     widescreen.2.map_or("", |key| catalog.t(key)),
                                     MUTED,
                                 );
+
+                                let browser_mode = settings.get("cl_html_browser");
+                                options::caption(
+                                    widgets,
+                                    rect(detail_x, body_y + 132.0, detail_w, 20.0),
+                                    catalog.t(i18n::Key::OptionsHtmlBrowser),
+                                    GRAY,
+                                );
+                                let browser_box = rect(detail_x, body_y + 154.0, 220.0, 24.0);
+                                let browser_index = BROWSER_MODES
+                                    .iter()
+                                    .position(|v| *v == browser_mode)
+                                    .unwrap_or(0);
+                                widgets.combo_box(
+                                    OTHER_BROWSER_COMBO,
+                                    browser_box,
+                                    translated_choice(catalog, BROWSER_MODE_LABELS[browser_index]),
+                                    self.option_combo == Some(OTHER_BROWSER_COMBO),
+                                );
+                                options::caption_small(
+                                    widgets,
+                                    rect(detail_x, body_y + 182.0, detail_w, 16.0),
+                                    catalog.t(i18n::Key::OptionsHtmlBrowserHint),
+                                    MUTED,
+                                );
+                                if self.option_combo == Some(OTHER_BROWSER_COMBO) {
+                                    self.max_scroll = paint_combo_menu(
+                                        widgets,
+                                        browser_box,
+                                        &translated_choices(catalog, BROWSER_MODE_LABELS),
+                                        browser_index,
+                                        self.scroll,
+                                        BROWSER_MODE_LABELS.len(),
+                                        self.armed_option.or(Some(browser_index)),
+                                        COMBO_ITEMS,
+                                    );
+                                    self.scroll = self.scroll.min(self.max_scroll);
+                                }
 
                                 if self.option_combo == Some(OTHER_STARTUP_COMBO) {
                                     let selected = STARTUP_DIALOGS
@@ -6200,13 +6802,29 @@ impl Utility {
                 });
                 let total = addresses.len();
                 let visible = ((list.h - 22.0) / SERVER_ROW).max(0.0) as usize;
+                // Servers still arriving must not slide the selected one, or
+                // with none on screen the top row of a scrolled list.
+                let shown = self.scroll..self.scroll + visible;
+                let anchor = self
+                    .selected
+                    .and_then(|selected| self.listed.iter().position(|&a| a == selected))
+                    .filter(|row| shown.contains(row))
+                    .or((self.scroll > 0).then_some(self.scroll));
+                if let Some(old) = anchor
+                    && let Some(address) = self.listed.get(old)
+                    && let Some(new) = addresses.iter().position(|a| a == address)
+                {
+                    self.scroll = new.saturating_sub(old - self.scroll);
+                }
                 self.max_scroll = total.saturating_sub(visible);
                 self.scroll = self.scroll.min(self.max_scroll);
                 self.rows = addresses
-                    .into_iter()
+                    .iter()
                     .skip(self.scroll)
                     .take(visible)
+                    .copied()
                     .collect();
+                self.listed = addresses;
                 self.header = rect(list.x + 1.0, list.y + 1.0, list.w - 19.0, 18.0);
                 server_list(
                     &mut widgets,
@@ -6226,6 +6844,17 @@ impl Utility {
                         marked: None,
                     },
                 );
+                if let Some(moving) = self.moving.filter(|moving| moving.dragged) {
+                    moving_header(
+                        &mut widgets,
+                        self.header,
+                        &self.columns,
+                        moving,
+                        total,
+                        catalog,
+                        self.point[0],
+                    );
+                }
                 let refreshing = self.browser.refreshing();
                 let muted = [160, 170, 149, 255];
                 if total == 0 && !refreshing {
@@ -6508,10 +7137,11 @@ impl Utility {
                     }
                 }
                 if let Some([x, y]) = self.column_menu {
-                    let h = SERVER_COLUMNS as f32 * 22.0 + 2.0;
+                    let h = (SERVER_COLUMNS + 1) as f32 * 22.0 + 2.0;
                     let servers = i18n::tr!(catalog, i18n::Key::ServersCount, total = total);
                     // Retail's width, grown so a long server count still fits.
-                    let w = (button_width(&servers) + 20.0).max(145.0);
+                    let reset = catalog.t(i18n::Key::ServersResetColumns);
+                    let w = (button_width(&servers).max(button_width(reset)) + 20.0).max(145.0);
                     let menu = rect(
                         (x + 9.0).min(size[0] / self.scale - w),
                         (y - 3.0).min(size[1] / self.scale - h),
@@ -6519,16 +7149,16 @@ impl Utility {
                         h,
                     );
                     widgets.menu(menu);
-                    for (column, name) in COLUMN_NAMES.into_iter().enumerate() {
+                    for (index, column) in self.columns.order.into_iter().enumerate() {
                         let name = if column == NAME_COLUMN && total > 0 {
                             &servers
                         } else {
-                            catalog.t(name)
+                            catalog.t(COLUMN_NAMES[column])
                         };
                         let id = COLUMN_ITEMS + column;
                         let row = rect(
                             menu.x + 1.0,
-                            menu.y + column as f32 * 22.0,
+                            menu.y + index as f32 * 22.0,
                             menu.w - 2.0,
                             22.0,
                         );
@@ -6543,6 +7173,14 @@ impl Utility {
                             hot,
                         );
                     }
+                    let row = rect(menu.x + 1.0, menu.y + h - 24.0, menu.w - 2.0, 22.0);
+                    let hot = widgets.input.hover == Some(COLUMNS_RESET)
+                        || widgets.input.focus == Some(COLUMNS_RESET);
+                    widgets.column_item(COLUMNS_RESET, row, reset, false, true, hot);
+                    widgets.fill(
+                        rect(row.x + 4.0, row.y, row.w - 8.0, 1.0),
+                        [40, 46, 34, 255],
+                    );
                 }
                 if let Some(state) = &mut self.add_server {
                     if self.filters.open {
@@ -6747,27 +7385,77 @@ impl Utility {
                     .theme
                     .0
                     .resolve_color("ProgressBar.FgColor")
-                    .unwrap_or([196, 171, 95, 255]);
+                    .unwrap_or([196, 181, 80, 255]);
                 let dull_color = self
                     .theme
                     .0
                     .resolve_color("Label.TextDullColor")
                     .unwrap_or([160, 170, 149, 255]);
+                let text_color = self
+                    .theme
+                    .0
+                    .resolve_color("Label.TextColor")
+                    .unwrap_or([216, 222, 211, 255]);
                 let draw_bar = |widgets: &mut Widgets<'_>, area: Rect, fraction: f32| {
                     widgets.inset(area);
-                    let count = ((area.w - 8.0) / 10.0).max(0.0) as usize;
+                    // VGUI2 ProgressBar: 8px wide segments with 4px gap, 4px inner padding.
+                    let segment_wide = 8.0;
+                    let segment_gap = 4.0;
+                    let pitch = segment_wide + segment_gap;
+                    let inner_w = (area.w - 8.0).max(0.0);
+                    let count = ((inner_w + segment_gap) / pitch).floor().max(0.0) as usize;
                     let filled = (count as f32 * fraction.clamp(0.0, 1.0)).round() as usize;
                     for i in 0..filled {
                         widgets.fill(
                             rect(
-                                area.x + 4.0 + i as f32 * 10.0,
+                                area.x + 3.0 + i as f32 * pitch,
                                 area.y + 4.0,
-                                8.0,
-                                area.h - 8.0,
+                                segment_wide,
+                                (area.h - 8.0).max(0.0),
                             ),
                             progress_color,
                         );
                     }
+                };
+                let draw_vac = |widgets: &mut Widgets<'_>, slot: Rect, vac_info: Rect| {
+                    let line_h = 17.0;
+                    // Cyrillic runs wider than Latin at the same size.
+                    let glyph = if catalog.t(Key::LoadingVacNotice).is_ascii() {
+                        7.6
+                    } else {
+                        9.0
+                    };
+                    let max_chars = ((vac_info.w / glyph).floor() as usize).max(20);
+                    // The last row may overhang the slot by a few pixels: the
+                    // frame has room, and a translated notice must not be cut.
+                    let max_rows = (((vac_info.h + 4.0) / line_h).floor() as usize).max(1);
+                    let mut lines = Vec::new();
+                    for paragraph in catalog.t(Key::LoadingVacNotice).split('\n') {
+                        if paragraph.is_empty() {
+                            lines.push(String::new());
+                        } else {
+                            lines.extend(wrap_dialog_lines(paragraph, max_chars));
+                        }
+                    }
+                    if lines.len() > max_rows {
+                        lines.retain(|line| !line.is_empty());
+                    }
+                    for (row, line) in lines.iter().take(max_rows).enumerate() {
+                        widgets.caption(
+                            rect(
+                                vac_info.x,
+                                vac_info.y + row as f32 * line_h,
+                                vac_info.w,
+                                line_h,
+                            ),
+                            line,
+                            text_color,
+                        );
+                    }
+                    self.vac_icon.as_ref().map(|icon| Draw {
+                        clip: slot.intersect(screen),
+                        paint: Paint::Image(slot, "resource/icon_vac".into(), icon.clone()),
+                    })
                 };
 
                 if let Some(error) = &self.loading.error {
@@ -6835,12 +7523,46 @@ impl Utility {
                         place("Progress2", 20.0, 132.0, 260.0, 24.0),
                         secondary.fraction,
                     );
-                    widgets.button(
+                    // `"Default" "1"` in the dual progress resource.
+                    widgets.button_enabled(
                         CANCEL,
                         place("CancelButton", 288.0, 132.0, 72.0, 24.0),
                         catalog.t(Key::CommonCancel),
                         false,
                         "",
+                        true,
+                        true,
+                    );
+                } else if self.loading.vac_secure {
+                    let place = |name, x, y, w, h| {
+                        self.loading_vac_layout.bounds(
+                            name,
+                            bounds,
+                            rect(bounds.x + x, bounds.y + y, w, h),
+                        )
+                    };
+                    widgets.caption(
+                        place("InfoLabel", 20.0, 34.0, 340.0, 24.0),
+                        &self.loading.label,
+                        dull_color,
+                    );
+                    draw_bar(
+                        &mut widgets,
+                        place("Progress", 20.0, 64.0, 260.0, 24.0),
+                        self.loading.fraction,
+                    );
+                    widgets.button(
+                        CANCEL,
+                        place("CancelButton", 288.0, 64.0, 72.0, 24.0),
+                        catalog.t(Key::CommonCancel),
+                        false,
+                        "",
+                    );
+                    widgets.divider(place("Divider1", 20.0, 104.0, 340.0, 2.0));
+                    page_image = draw_vac(
+                        &mut widgets,
+                        place("VACImage", 30.0, 130.0, 64.0, 64.0),
+                        place("VACInfoLabel", 90.0, 120.0, 260.0, 74.0),
                     );
                 } else {
                     let place = |name, x, y, w, h| {
@@ -7059,7 +7781,31 @@ impl Utility {
                 .targets
                 .retain(|target| !matches!(target.id, DRAG | RESIZE));
         }
-        if let Some(field) = field {
+        let mut prompt_icon = None;
+        let prompting = self.prompting();
+        if let Some(info) = &self.game_info
+            && prompting
+            && let Some(prompt) = &info.password
+        {
+            // The one text entry moves to the question; keep the Map box drawn.
+            if matches!(kind, Kind::Servers) && self.filters.open {
+                filter_map_stand_in(&mut widgets, bounds, &self.filters.map);
+            }
+            let centre = [
+                bounds.x + bounds.w * 0.5 + info.offset[0],
+                bounds.y + bounds.h * 0.5 + info.offset[1],
+            ];
+            let filled = !self.field.text().is_empty();
+            let (r, icon) = prompt.paint(&mut widgets, screen, centre, filled, catalog);
+            field = Some(r);
+            prompt_icon = icon;
+        }
+        if matches!(kind, Kind::Loading) {
+            widgets.targets.retain(|target| target.id != DRAG);
+        }
+        if let Some(field) = field
+            && !prompting
+        {
             widgets.text_entry(FIELD, field, "");
         }
         // Drawn after the entry so its background does not cover the hint.
@@ -7133,7 +7879,10 @@ impl Utility {
             } else {
                 &tooltip
             };
-            widgets.tooltip(self.point, tooltip);
+            let width = tip_face
+                .as_ref()
+                .map_or(0.0, |face| text_width(face, self.scale, tooltip));
+            widgets.tooltip(self.point, tooltip, width);
         }
         let Widgets {
             targets, paints, ..
@@ -7155,11 +7904,45 @@ impl Utility {
                 paint: Paint::Image(slot, "resource/icon_steam".into(), icon.clone()),
             });
         }
-        let split = overlay_from.unwrap_or(paints.len());
+        // The password text goes over every window of this dialog.
+        let split = overlay_from.filter(|_| !prompting).unwrap_or(paints.len());
+        let masked = self.masked();
         let mut paints = paints.into_iter();
         let page: Vec<_> = paints.by_ref().take(split).collect();
         let convert = |out: &mut Vec<Draw>, paint: WidgetPaint| match paint {
             WidgetPaint::Fill(bounds, color) => solid(out, screen, bounds, color),
+            WidgetPaint::Picture(bounds, number) if number >= ICON_PICTURES => {
+                if let Some(&icon) = Icon::ALL.get(usize::from(number - ICON_PICTURES)) {
+                    // Whole screen pixels, one image pixel to each.
+                    let [x, y] = [bounds.x, bounds.y].map(|v| (v * scale).round());
+                    let [w, h] = [bounds.w, bounds.h].map(|v| (v * scale).round().max(1.0));
+                    let area = rect(
+                        (x - 0.5) / scale,
+                        (y - 0.5) / scale,
+                        (w + 1.0) / scale,
+                        (h + 1.0) / scale,
+                    );
+                    out.push(Draw {
+                        clip: area.intersect(screen),
+                        paint: Paint::Image(
+                            area,
+                            format!("icon:{number}:{w}x{h}"),
+                            server_icons::image(icon, w as u32, h as u32),
+                        ),
+                    });
+                }
+            }
+            WidgetPaint::Picture(bounds, number) => {
+                if let Some(flag) = u8::try_from(number)
+                    .ok()
+                    .and_then(|country| regions::get()?.flag(country))
+                {
+                    out.push(Draw {
+                        clip: bounds.intersect(screen),
+                        paint: Paint::Image(bounds, format!("flag:{number}"), flag.clone()),
+                    });
+                }
+            }
             WidgetPaint::Selected(bounds, value, color, plate, selection) => {
                 if let Some(face) = regular.clone() {
                     out.push(Draw {
@@ -7229,7 +8012,7 @@ impl Utility {
                 clip: bounds.intersect(screen),
                 paint: Paint::Text(
                     bounds,
-                    if matches!(kind, Kind::Options) && self.option_field == "_pw" {
+                    if masked {
                         "*".repeat(self.field.text().len())
                     } else {
                         self.field.text().into()
@@ -7247,7 +8030,10 @@ impl Utility {
         for paint in paints {
             convert(out, paint);
         }
-        if let (Some(slot), Some(icon)) = (info_icon, &self.title_icon) {
+        for slot in [info_icon, prompt_icon].into_iter().flatten() {
+            let Some(icon) = &self.title_icon else {
+                break;
+            };
             out.push(Draw {
                 clip: slot.intersect(screen),
                 paint: Paint::Image(slot, "resource/icon_steam".into(), icon.clone()),
@@ -7272,6 +8058,28 @@ impl Utility {
             }
         }
     }
+}
+
+/// Width of `text` in interface units, as the renderer lays it out.
+fn text_width(face: &Face, scale: f32, text: &str) -> f32 {
+    use ab_glyph::{Font, ScaleFont};
+    let Some(font) = face_font(face) else {
+        // Wider than any glyph of the interface, so nothing is cut off.
+        return text.chars().count() as f32 * 10.0;
+    };
+    let pixels = f32::from(scaled_pixels(face.pixels, scale));
+    let width: f32 = if face.em {
+        let units = font.units_per_em().unwrap_or(1000.0);
+        text.chars()
+            .map(|ch| (font.h_advance_unscaled(font.glyph_id(ch)) * pixels / units).round())
+            .sum()
+    } else {
+        let scaled = font.as_scaled(pixels);
+        text.chars()
+            .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+            .sum()
+    };
+    width / scale
 }
 
 const WHITE_TEXT: [u8; 4] = [216, 222, 211, 255];
@@ -7382,6 +8190,25 @@ fn load_title_icon(files: &GameFiles) -> Option<Arc<Tga>> {
     None
 }
 
+fn load_vac_icon(files: &GameFiles) -> Option<Arc<Tga>> {
+    for relative in ["resource/icon_vac.tga", "icon_vac.tga", "resource/icon_vac"] {
+        let Some(path) = files
+            .find(relative)
+            .or_else(|| files.platform_resource(relative))
+        else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let Ok(tga) = crate::tga::Tga::parse(&bytes) else {
+            continue;
+        };
+        return Some(Arc::new(tga));
+    }
+    None
+}
+
 #[derive(Default)]
 struct Scrollback {
     columns: usize,
@@ -7462,45 +8289,26 @@ fn server_order(browser: &Browser, a: &SocketAddr, b: &SocketAddr, column: usize
         7 => a_info
             .map(|(_, ping)| *ping)
             .cmp(&b_info.map(|(_, ping)| *ping)),
+        REGION_COLUMN => {
+            let country = |address| regions::get().and_then(|regions| regions.country(address));
+            // Countries are numbered in the order of their codes.
+            country(a).cmp(&country(b))
+        }
         _ => a.cmp(b),
     }
     .then_with(|| a.cmp(b))
 }
 
 const SERVER_ROW: f32 = 16.0;
-const LOCK_ICON: &[&str] = &[
-    "..####..", ".#....#.", ".#....#.", "########", "########", "########", "########", "########",
-];
-const BOT_ICON: &[&str] = &[
-    ".########.",
-    "###...####",
-    "###.##.###",
-    "###...####",
-    "###.##.###",
-    "###...####",
-    ".########.",
-];
-const SHIELD_ICON: &[&str] = &[
-    "##.###.##",
-    "#########",
-    "#########",
-    ".#######.",
-    ".#######.",
-    "..#####..",
-    "...###...",
-];
+/// Numbers of `Paint::Picture` below this are countries, the rest icons.
+const ICON_PICTURES: u16 = 256;
 
-fn paint_icon(ui: &mut Widgets<'_>, x: f32, y: f32, rows: &[&str]) {
-    for (dy, row) in rows.iter().enumerate() {
-        for (dx, pixel) in row.bytes().enumerate() {
-            if pixel == b'#' {
-                ui.fill(
-                    rect(x + dx as f32, y + dy as f32, 1.0, 1.0),
-                    [216, 222, 211, 255],
-                );
-            }
-        }
-    }
+fn paint_icon(ui: &mut Widgets<'_>, x: f32, y: f32, icon: Icon) {
+    let [w, h] = icon.size();
+    ui.paints.push(WidgetPaint::Picture(
+        rect(x, y, w, h),
+        ICON_PICTURES + icon as u16,
+    ));
 }
 
 /// What differs between the browser's list and the Add Server results.
@@ -7511,6 +8319,109 @@ struct ListView<'a> {
     interactive: bool,
     /// Names of these servers are starred.
     marked: Option<&'a std::collections::BTreeSet<SocketAddr>>,
+}
+
+/// Title of the name column.
+fn server_count(catalog: &i18n::Catalog, total: usize) -> String {
+    if total > 0 {
+        i18n::tr!(catalog, i18n::Key::ServersCount, total = total)
+    } else {
+        catalog.t(i18n::Key::ServersServers).into()
+    }
+}
+
+fn header_cell(
+    ui: &mut Widgets<'_>,
+    column: usize,
+    cell: Rect,
+    count: &str,
+    catalog: &i18n::Catalog,
+    held: bool,
+) {
+    // Pressed like any button: sunken bevel, contents 2px to the right.
+    let shift = if held { 2.0 } else { 0.0 };
+    ui.fill(cell, [76, 88, 68, 255]);
+    let border = if held {
+        "buttondepressedborder"
+    } else {
+        "buttonborder"
+    };
+    ui.bevel(cell, border, held);
+    let icon = match column {
+        0 => Icon::Lock,
+        1 => Icon::Bot,
+        2 => Icon::Vac,
+        REGION_COLUMN => Icon::Globe,
+        _ => {
+            let title = if column == NAME_COLUMN {
+                count
+            } else {
+                catalog.t(COLUMN_NAMES[column])
+            };
+            let area = rect(
+                cell.x + 5.0 + shift,
+                cell.y,
+                (cell.w - 6.0).max(0.0),
+                cell.h,
+            );
+            ui.paints.push(WidgetPaint::Text(
+                area,
+                title.into(),
+                [255; 4],
+                Align::Left,
+                Role::Small,
+            ));
+            return;
+        }
+    };
+    let [w, h] = icon.size();
+    paint_icon(
+        ui,
+        cell.x + (cell.w - w) * 0.5 + shift,
+        cell.y + (cell.h - h) * 0.5,
+        icon,
+    );
+}
+
+/// What a header with an icon stands for; the others say it themselves.
+fn column_tip(column: usize, catalog: &i18n::Catalog) -> &str {
+    match column {
+        2 => catalog.t(i18n::Key::ServersVacProtection),
+        0 | 1 | REGION_COLUMN => catalog.t(COLUMN_NAMES[column]),
+        _ => "",
+    }
+}
+
+/// The header being dragged, and a line where it would land.
+fn moving_header(
+    ui: &mut Widgets<'_>,
+    header: Rect,
+    layout: &Columns,
+    moving: Moving,
+    total: usize,
+    catalog: &i18n::Catalog,
+    pointer: f32,
+) {
+    let cells = layout.cells(header.w);
+    let shown: Vec<_> = layout.shown().collect();
+    let slot = layout.slot(pointer - header.x, header.w);
+    let gap = match shown.get(slot) {
+        Some(&right) => cells[right].0,
+        None => shown.last().map_or(0.0, |&c| cells[c].0 + cells[c].1),
+    };
+    let (x, width) = cells[moving.column];
+    let x = (x + pointer - moving.from).clamp(0.0, (header.w - width).max(0.0));
+    let cell = rect(header.x + x, header.y, width, header.h);
+    header_cell(
+        ui,
+        moving.column,
+        cell,
+        &server_count(catalog, total),
+        catalog,
+        false,
+    );
+    let line = (header.x + gap - 1.0).clamp(header.x, header.x + header.w - 2.0);
+    ui.fill(rect(line, header.y, 2.0, header.h), CREATE_GOLD);
 }
 
 /// Column header cells and the visible rows of the server list.
@@ -7528,70 +8439,18 @@ fn server_list(
 ) {
     ui.list_panel(area);
     let header = rect(area.x + 1.0, area.y + 1.0, area.w - 19.0, 18.0);
-    let widths = layout.layout(header.w);
-    let count = if total > 0 {
-        i18n::tr!(catalog, i18n::Key::ServersCount, total = total)
-    } else {
-        catalog.t(i18n::Key::ServersServers).into()
-    };
-    let titles = [
-        "",
-        "",
-        "",
-        catalog.t(i18n::Key::ServersPlayers),
-        &count,
-        catalog.t(i18n::Key::ServersGame),
-        catalog.t(i18n::Key::ServersMap),
-        catalog.t(i18n::Key::ServersLatency),
-        catalog.t(i18n::Key::ServersIpAddress),
-    ];
-    let mut columns = [0.0; SERVER_COLUMNS];
-    let mut x = header.x;
-    let mut shift = [0.0; SERVER_COLUMNS];
-    for (index, (title, width)) in titles.into_iter().zip(widths).enumerate() {
-        columns[index] = x;
-        if layout.hidden[index] {
-            continue;
-        }
-        let cell = rect(x, header.y, width, header.h);
+    let count = server_count(catalog, total);
+    let cells = layout.cells(header.w);
+    let columns = cells.map(|(x, _)| header.x + x);
+    let widths = cells.map(|(_, width)| width);
+    for column in layout.shown() {
+        let cell = rect(columns[column], header.y, widths[column], header.h);
         if view.interactive {
-            ui.hit(HEADERS + index, cell, true, "");
+            ui.hit(HEADERS + column, cell, true, column_tip(column, catalog));
         }
-        // Pressed like any button: sunken bevel, contents 2px to the right.
         let held =
-            ui.input.pressed == Some(HEADERS + index) && ui.input.hover == Some(HEADERS + index);
-        if held {
-            shift[index] = 2.0;
-        }
-        ui.fill(cell, [76, 88, 68, 255]);
-        let border = if held {
-            "buttondepressedborder"
-        } else {
-            "buttonborder"
-        };
-        ui.bevel(cell, border, held);
-        ui.paints.push(WidgetPaint::Text(
-            rect(
-                x + 5.0 + shift[index],
-                header.y,
-                (width - 6.0).max(0.0),
-                header.h,
-            ),
-            title.into(),
-            [255; 4],
-            Align::Left,
-            Role::Small,
-        ));
-        x += width;
-    }
-    if !layout.hidden[0] {
-        paint_icon(ui, columns[0] + 4.0 + shift[0], header.y + 5.0, LOCK_ICON);
-    }
-    if !layout.hidden[1] {
-        paint_icon(ui, columns[1] + 4.0 + shift[1], header.y + 5.0, BOT_ICON);
-    }
-    if !layout.hidden[2] {
-        paint_icon(ui, columns[2] + 4.0 + shift[2], header.y + 5.0, SHIELD_ICON);
+            ui.input.pressed == Some(HEADERS + column) && ui.input.hover == Some(HEADERS + column);
+        header_cell(ui, column, cell, &count, catalog, held);
     }
     // After the cells, so an edge wins over the column it borders.
     for column in (0..SERVER_COLUMNS).filter(|&c| view.interactive && layout.resizable(c)) {
@@ -7626,8 +8485,9 @@ fn server_list(
                 rect(
                     columns[column] + 6.0,
                     y + 1.0,
-                    // A two-digit bot count spills into the shield column's margin.
-                    (widths[column] - 7.0 + if column == 1 { 5.0 } else { 0.0 }).max(0.0),
+                    (widths[column] - 7.0)
+                        .min(header.x + header.w - columns[column] - 6.0)
+                        .max(0.0),
                     SERVER_ROW,
                 ),
                 value,
@@ -7636,18 +8496,48 @@ fn server_list(
                 Role::Small,
             ));
         };
+        // Known from the address alone, so servers that do not answer have it too.
+        if !layout.hidden[REGION_COLUMN]
+            && let Some(country) = regions::get().and_then(|regions| regions.country(address))
+        {
+            ui.paints.push(WidgetPaint::Picture(
+                rect(
+                    columns[REGION_COLUMN] + (widths[REGION_COLUMN] - 16.0) * 0.5,
+                    y + 2.0,
+                    16.0,
+                    12.0,
+                ),
+                country.into(),
+            ));
+        }
         let Some((info, ping)) = browser.servers.get(address) else {
             cell(ui, 4, address.to_string());
             continue;
         };
+        // Left edge of something `width` wide in the middle of an icon column.
+        let middle = |column: usize, width: f32| columns[column] + (widths[column] - width) * 0.5;
         if info.password && !layout.hidden[0] {
-            paint_icon(ui, columns[0] + 4.0, y + 4.0, LOCK_ICON);
+            paint_icon(ui, middle(0, 14.0), y + 1.0, Icon::GoldLock);
         }
-        if info.bots > 0 {
-            cell(ui, 1, info.bots.to_string());
+        if info.bots > 0 && !layout.hidden[1] {
+            let pill = if info.bots < 10 {
+                Icon::Pill
+            } else {
+                Icon::WidePill
+            };
+            let [w, h] = pill.size();
+            paint_icon(ui, middle(1, w), y + 2.0, pill);
+            ui.paints.push(WidgetPaint::Text(
+                rect(middle(1, w), y + 2.0, w, h),
+                info.bots.to_string(),
+                color,
+                Align::Center,
+                Role::Small,
+            ));
         }
         if info.vac && !layout.hidden[2] {
-            paint_icon(ui, columns[2] + 4.0, y + 5.0, SHIELD_ICON);
+            paint_icon(ui, middle(2, 22.0), y + 2.0, Icon::VacPlate);
+            paint_icon(ui, middle(2, 22.0), y + 2.0, Icon::Vac);
         }
         cell(ui, 3, format!("{} / {}", info.players, info.capacity));
         let star = view.marked.is_some_and(|marked| marked.contains(address));
@@ -7720,9 +8610,46 @@ mod tests {
         let traded = columns.dragged(5, 500.0, total);
         assert_eq!((traded.widths[5], traded.widths[6]), (182.0, 20.0));
         columns.hidden[6] = true;
-        let restored = super::Columns::parse(&columns.encode());
+        let restored = super::Columns::parse(&columns.encode(), "");
         assert!(restored.hidden[6] && restored.hidden[8]);
         assert_eq!(restored.layout(total).iter().sum::<f32>(), total);
+    }
+
+    #[test]
+    fn server_columns_change_places() {
+        use super::Columns;
+        let total = 1000.0;
+        let columns = Columns::default();
+        // Latency to the front, then the password column to the end; the
+        // address is hidden, so the end is after the map.
+        let moved = columns.moved(7, 0);
+        assert_eq!(moved.order, [7, 0, 1, 2, 9, 3, 4, 5, 6, 8]);
+        assert_eq!(moved.cells(total)[7].0, 0.0);
+        let moved = moved.moved(0, 9);
+        assert_eq!(moved.order, [7, 1, 2, 9, 3, 4, 5, 6, 0, 8]);
+        // Either gap beside a column leaves it where it is.
+        assert_eq!(moved.moved(2, 2), moved);
+        assert_eq!(moved.moved(2, 3), moved);
+        assert_eq!(moved.slot(-5.0, total), 0);
+        assert_eq!(moved.slot(total, total), 9);
+        let restored = Columns::parse(&moved.encode(), &moved.encode_order());
+        assert_eq!(restored, moved);
+        // Broken and incomplete orders still list every column once.
+        assert_eq!(
+            Columns::parse("", "7,7,99,x,4").order,
+            [0, 1, 2, 9, 3, 7, 5, 6, 4, 8]
+        );
+        // Settings from before the region column get it in its default place.
+        let old = Columns::parse("-16,20,16,55,0,112,90,56,-130", "");
+        assert_eq!(old.order, columns.order);
+        assert!(old.hidden[0] && !old.hidden[super::REGION_COLUMN]);
+        // With the name last, every edge widens its own column.
+        let last = columns.moved(4, 9);
+        assert_eq!(last.dragged(6, 30.0, total).widths[6], 120.0);
+        // An icon column in between does not stop an edge.
+        let split = columns.moved(0, 6);
+        assert!(split.resizable(4));
+        assert_eq!(split.dragged(4, -30.0, total).widths[5], 142.0);
     }
 
     #[test]
@@ -7842,7 +8769,7 @@ mod tests {
         click(&mut ui, game::HUD_POSITION);
         click(&mut ui, COMBO_ITEMS + 1);
         assert_eq!(ui.hud_preview_position, 1);
-        click(&mut ui, CONTROLS + 8);
+        click(&mut ui, CONTROLS + 6);
         click(&mut ui, APPLY);
         assert_eq!(client.borrow().get("hud_color"), "255 160 1");
         assert_eq!(client.borrow().number("hud_opacity"), 50.0);
@@ -7864,10 +8791,23 @@ mod tests {
     }
 
     #[test]
+    fn the_video_page_picks_the_texture_quality() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-graphics-test/cstrike"));
+        let client = Client::default();
+        let mut ui = Utility::new(&files, client.clone());
+        ui.open(Kind::Options);
+        ui.options_page(PAGE_VIDEO);
+        click(&mut ui, VIDEO_TEXTURES);
+        click(&mut ui, COMBO_ITEMS + 2);
+        click(&mut ui, APPLY);
+        assert_eq!(client.borrow().get("gl_hd_textures"), "4");
+    }
+
+    #[test]
     fn graphics_tab_edits_brightness_gamma_and_texture_filter() {
-        let files = GameFiles::for_game_dir(Path::new(
-            "/nonexistent/rustclient-graphics-test/cstrike",
-        ));
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-graphics-test/cstrike"));
         let client = Client::default();
         let mut ui = Utility::new(&files, client.clone());
         ui.open(Kind::Options);
@@ -7877,11 +8817,20 @@ mod tests {
 
         let brightness = ui.options.as_ref().unwrap().1.number("brightness");
         let gamma = ui.options.as_ref().unwrap().1.number("gamma");
-        let filter = ui.options.as_ref().unwrap().1.get("gl_texture_filter").to_owned();
+        let filter = ui
+            .options
+            .as_ref()
+            .unwrap()
+            .1
+            .get("gl_texture_filter")
+            .to_owned();
         assert!(ui.adjust(CONTROLS, 1.0));
         assert!(ui.adjust(CONTROLS + 1, 1.0));
         click(&mut ui, CONTROLS + 2);
-        assert_ne!(ui.options.as_ref().unwrap().1.get("gl_texture_filter"), filter);
+        assert_ne!(
+            ui.options.as_ref().unwrap().1.get("gl_texture_filter"),
+            filter
+        );
         click(&mut ui, APPLY);
 
         assert!(client.borrow().number("brightness") > brightness);
@@ -7997,6 +8946,24 @@ mod tests {
         assert_eq!(ui.columns.widths[5], 152.0);
         assert!(ui.client.borrow().get("ui_server_columns").contains("152"));
 
+        // A dragged header changes places, a clicked one sorts.
+        let (x, y) = centre(&mut ui, HEADERS + 7);
+        move_to(&mut ui, x, y);
+        button(&mut ui, MouseButton::Left, ElementState::Pressed);
+        let (x, y) = centre(&mut ui, HEADERS);
+        move_to(&mut ui, x - 6.0, y);
+        assert_eq!(ui.cursor(), winit::window::CursorIcon::Move);
+        button(&mut ui, MouseButton::Left, ElementState::Released);
+        assert_eq!(ui.columns.order[..2], [7, 0]);
+        assert_eq!(ui.sort.order(7), Some(false));
+        let saved = ui.client.borrow().get("ui_server_column_order").to_owned();
+        assert_eq!(saved, ui.columns.encode_order());
+        let (x, y) = centre(&mut ui, HEADERS + 7);
+        move_to(&mut ui, x, y);
+        button(&mut ui, MouseButton::Left, ElementState::Pressed);
+        button(&mut ui, MouseButton::Left, ElementState::Released);
+        assert_eq!(ui.sort.order(7), Some(true));
+
         let (x, y) = centre(&mut ui, HEADERS + NAME_COLUMN);
         move_to(&mut ui, x, y);
         button(&mut ui, MouseButton::Right, ElementState::Pressed);
@@ -8007,7 +8974,83 @@ mod tests {
         button(&mut ui, MouseButton::Left, ElementState::Released);
         assert!(ui.columns.hidden[6]);
         assert!(ui.column_menu.is_none());
+
+        let (x, y) = centre(&mut ui, HEADERS + NAME_COLUMN);
+        move_to(&mut ui, x, y);
+        button(&mut ui, MouseButton::Right, ElementState::Pressed);
+        button(&mut ui, MouseButton::Right, ElementState::Released);
+        let (x, y) = centre(&mut ui, COLUMNS_RESET);
+        move_to(&mut ui, x, y);
+        button(&mut ui, MouseButton::Left, ElementState::Pressed);
+        button(&mut ui, MouseButton::Left, ElementState::Released);
+        assert_eq!(ui.columns, Columns::default());
         ui.close();
+    }
+
+    #[test]
+    fn a_protected_server_asks_for_its_password_over_game_info() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-password-test/cstrike"));
+        let mut ui = Utility::new(&files, Client::default());
+        let address = SocketAddr::from(([127, 0, 0, 1], 9));
+        ui.client.borrow_mut().favourites.insert(address);
+        ui.client
+            .borrow_mut()
+            .set("ui_server_tab", "Favorites")
+            .unwrap();
+        ui.open(Kind::Servers);
+        ui.browser.servers.insert(
+            address,
+            (
+                crate::server_browser::Info {
+                    name: "locked".into(),
+                    map: "de_dust2".into(),
+                    game: "Counter-Strike".into(),
+                    players: 1,
+                    capacity: 16,
+                    bots: 0,
+                    password: true,
+                    vac: false,
+                },
+                5,
+            ),
+        );
+        let prompt_open = |ui: &Utility| {
+            ui.game_info
+                .as_ref()
+                .is_some_and(|info| info.password.is_some())
+        };
+
+        assert!(ui.join(address).is_none());
+        assert!(prompt_open(&ui));
+        // Nothing to send yet, and nothing behind the question reacts.
+        click(&mut ui, password::CANCEL);
+        assert!(!prompt_open(&ui) && ui.game_info.is_some());
+
+        assert!(click(&mut ui, game_info::JOIN).is_none());
+        assert!(prompt_open(&ui));
+        ui.paint([1280.0, 720.0], 1.5, &mut Vec::new());
+        assert!(!ui.targets.iter().any(|t| t.id == game_info::JOIN));
+        ui.field.insert("sekret");
+        assert!(matches!(
+            click(&mut ui, password::CONNECT),
+            Some(Action::Command(Effect::Connect(to))) if to == address
+        ));
+        assert!(!prompt_open(&ui));
+        assert_eq!(ui.client.borrow().server_password(address), "sekret");
+        assert_eq!(
+            ui.client
+                .borrow()
+                .server_password(SocketAddr::from(([127, 0, 0, 1], 10))),
+            ""
+        );
+
+        ui.ask_password(address, true);
+        assert_eq!(ui.field.text(), "sekret");
+        assert!(matches!(
+            ui.action(FIELD),
+            Some(Action::Command(Effect::Connect(to))) if to == address
+        ));
     }
 
     #[test]
@@ -8064,6 +9107,109 @@ mod tests {
         click(&mut ui, game_info::JOIN_MODE);
         let info = ui.game_info.as_ref().unwrap();
         assert!(info.retry && info.auto_join);
+        ui.close();
+    }
+
+    #[test]
+    fn arrow_keys_scroll_the_server_list_past_its_visible_rows() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
+        let mut ui = Utility::new(&files, Client::default());
+        let addresses: Vec<_> = (1..=100)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        ui.client
+            .borrow_mut()
+            .favourites
+            .extend(addresses.iter().copied());
+        ui.client
+            .borrow_mut()
+            .set("ui_server_tab", "Favorites")
+            .unwrap();
+        ui.open(Kind::Servers);
+        click(&mut ui, ROWS);
+        let shown = ui.rows.len();
+        assert!(shown < addresses.len());
+
+        // No repaint in between, as with queued key repeats.
+        for index in 1..addresses.len() {
+            assert!(ui.step_server(false));
+            assert_eq!(ui.selected, Some(ui.listed[index]));
+            assert_eq!(ui.input.focus, Some(ROWS + index.min(shown - 1)));
+            assert_eq!(ui.rows[index.min(shown - 1)], ui.listed[index]);
+        }
+        assert!(!ui.step_server(false), "the last server ends the list");
+        for index in (0..addresses.len() - 1).rev() {
+            assert!(ui.step_server(true));
+            assert_eq!(ui.selected, Some(ui.listed[index]));
+        }
+        assert_eq!(ui.scroll, 0);
+        assert!(!ui.step_server(true));
+        ui.close();
+    }
+
+    #[test]
+    fn arriving_servers_do_not_shift_a_scrolled_list() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
+        let mut ui = Utility::new(&files, Client::default());
+        ui.client
+            .borrow_mut()
+            .set("ui_server_tab", "Internet")
+            .unwrap();
+        ui.open(Kind::Servers);
+        let address = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let info = crate::server_browser::Info {
+            name: "server".into(),
+            map: "de_dust2".into(),
+            game: "Counter-Strike".into(),
+            players: 1,
+            capacity: 32,
+            bots: 0,
+            password: false,
+            vac: true,
+        };
+        ui.browser.servers.clear();
+        for port in 100..200 {
+            let entry = (info.clone(), u128::from(port));
+            ui.browser.servers.insert(address(port), entry);
+        }
+        let paint = |ui: &mut Utility| ui.paint([1280.0, 720.0], 1.5, &mut Vec::new());
+
+        paint(&mut ui);
+        ui.scroll = 20;
+        paint(&mut ui);
+        let shown = ui.rows.clone();
+        // Lower pings sort above the view.
+        for port in 1..10 {
+            let entry = (info.clone(), u128::from(port));
+            ui.browser.servers.insert(address(port), entry);
+        }
+        paint(&mut ui);
+        assert_eq!(ui.rows, shown);
+        assert_eq!(ui.scroll, 29);
+
+        // The selected server keeps its row when others arrive inside the view.
+        ui.scroll = 0;
+        paint(&mut ui);
+        let row = ui.rows.len() - 1;
+        let selected = ui.rows[row];
+        ui.selected = Some(selected);
+        for port in 10..15 {
+            let entry = (info.clone(), 100);
+            ui.browser.servers.insert(address(port), entry);
+        }
+        paint(&mut ui);
+        assert_eq!(ui.rows.get(row), Some(&selected));
+        ui.selected = None;
+
+        // At the top the best servers still show up as they come.
+        ui.scroll = 0;
+        paint(&mut ui);
+        ui.browser.servers.insert(address(50), (info, 0));
+        paint(&mut ui);
+        assert_eq!(ui.scroll, 0);
+        assert_eq!(ui.rows.first(), Some(&address(50)));
         ui.close();
     }
 
@@ -8561,5 +9707,15 @@ mod tests {
             Some(Action::CancelLoading)
         ));
         assert!(ui.kind.is_none());
+    }
+
+    #[test]
+    fn loading_dialog_cannot_be_dragged() {
+        let files =
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-widget-test/cstrike"));
+        let mut ui = Utility::new(&files, Client::default());
+        ui.open(Kind::Loading);
+        ui.paint([1280.0, 720.0], 1.0, &mut Vec::new());
+        assert!(ui.targets.iter().all(|target| target.id != DRAG));
     }
 }

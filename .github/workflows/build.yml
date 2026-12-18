@@ -18,10 +18,10 @@ jobs:
         include:
           - os: ubuntu-latest
             platform: linux
-            binary: target/release/rustclient
+            binary: target/dist/rustclient
           - os: windows-latest
             platform: windows
-            binary: target/release/rustclient.exe
+            binary: target/dist/rustclient.exe
 
     steps:
       - name: Check out source
@@ -34,7 +34,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build RustClient
-        run: cargo build --locked --release -p rustclient
+        run: cargo build --locked --profile dist -p rustclient
 
       - name: Upload executable
         uses: actions/upload-artifact@v6

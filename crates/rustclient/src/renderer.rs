@@ -17,12 +17,13 @@ use crate::light_styles::STYLE_COUNT;
 use crate::lightmaps::LightmapAtlas;
 use crate::mesh::{Batch, FaceBucket, FaceDraw, Part, Vertex};
 use crate::particles::{ParticleRenderer, ParticleVertex};
+use crate::perf::{self, Counter, Stage};
 use crate::pvs::Pvs;
 use crate::render_fx::RenderMode;
 use crate::sky::SkyBox;
 use crate::sprite_renderer::SpriteRenderer;
-use crate::sprites::SpriteDraw;
-use crate::studio_models::StudioDraw;
+use crate::sprites::{SpriteDraw, SpriteScene};
+use crate::studio_models::{StudioDraw, StudioScene};
 use crate::studio_renderer::StudioRenderer;
 
 /// Matches `MAX_DLIGHTS`: world additive lights in `world.wgsl`.
@@ -33,6 +34,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 // without converting from sRGB, so neither textures nor the surface are sRGB.
 const TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const ANISOTROPY: u16 = 16;
+/// Samples a pixel with `gl_msaa`; four is what every adapter offers.
+const MSAA_SAMPLES: u32 = 4;
 /// Seen only outside the map, where GoldSrc would show leftovers of the
 /// previous frame.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color::BLACK;
@@ -83,12 +86,17 @@ pub struct Renderer {
     sprites: SpriteRenderer,
     hud: HudRenderer,
     gui: Option<GuiRenderer>,
+    /// Where to save the next frame shown.
+    capture: Option<std::path::PathBuf>,
     particles: ParticleRenderer,
     target: Target,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
+    samples: u32,
+    /// What the scene is drawn into and resolved from; none without MSAA.
+    msaa_view: Option<wgpu::TextureView>,
     /// Indexed by `Style` order, culling back faces.
     pipelines: Vec<wgpu::RenderPipeline>,
     /// The same without culling, for liquids of entities, which the engine
@@ -204,7 +212,8 @@ pub struct FrameInput<'a> {
     pub entities: &'a [BrushEntity],
     pub visible: &'a [Visible],
     pub studio: &'a [StudioDraw],
-    /// Solid ones first, see `SpriteScene::draws`.
+    /// In the order they draw in: the solid ones, then the stretches that
+    /// `translucent` names.
     pub sprites: &'a [SpriteDraw],
     /// Translucent brush entities and sprites, far to near.
     pub translucent: &'a [Translucent],
@@ -212,8 +221,8 @@ pub struct FrameInput<'a> {
     pub particles: &'a [ParticleVertex],
     /// Drawn over everything.
     pub hud: &'a [HudRect],
-    /// Optional packed `sprites/hud.txt` atlas for textured HUD rects.
-    pub hud_atlas: Option<(&'a [u8], [u32; 2])>,
+    /// Optional packed `sprites/hud.txt` atlas for textured HUD rects + revision.
+    pub hud_atlas: Option<(&'a [u8], [u32; 2], u64)>,
     /// Optional spectator overview BMP layer (`overviews/<map>.bmp`) + generation.
     pub overview_atlas: Option<(&'a [u8], [u32; 2], u64)>,
     /// Optional packed Steam player avatar atlas + generation.
@@ -227,12 +236,31 @@ pub struct FrameInput<'a> {
 }
 
 /// A translucent thing to draw, in the order they all sort in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Translucent {
     /// Index into `FrameInput::visible`.
     Brush(usize),
-    /// Index into `FrameInput::sprites`.
-    Sprite(usize),
+    /// A stretch of `FrameInput::sprites`.
+    Sprites(Range<usize>),
+}
+
+/// What `vid_renderer` offers: `wgpu` picks for itself.
+#[cfg(windows)]
+pub const BACKEND_CHOICES: &[&str] = &["wgpu", "vulkan", "dx12", "opengl"];
+#[cfg(not(windows))]
+pub const BACKEND_CHOICES: &[&str] = &["wgpu", "vulkan", "opengl"];
+
+static PREFERRED_BACKEND: std::sync::OnceLock<wgpu::Backends> = std::sync::OnceLock::new();
+
+/// Takes `vid_renderer`; it holds for the outputs opened after.
+pub fn prefer_backend(name: &str) {
+    let backends = match name {
+        "vulkan" => wgpu::Backends::VULKAN,
+        "dx12" => wgpu::Backends::DX12,
+        "opengl" => wgpu::Backends::GL,
+        _ => return,
+    };
+    let _ = PREFERRED_BACKEND.set(backends);
 }
 
 static ACTIVE_BACKEND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
@@ -252,6 +280,43 @@ fn backend_label(backend: wgpu::Backend) -> &'static str {
     }
 }
 
+pub(crate) struct GpuOutput {
+    pub target: Target,
+    pub config: wgpu::SurfaceConfiguration,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+async fn open_adapter(
+    output: &Output,
+    backends: Option<wgpu::Backends>,
+) -> Result<(Option<wgpu::Surface<'static>>, wgpu::Adapter), Box<dyn Error>> {
+    let (instance, surface) = match output {
+        Output::Window { window, .. } => {
+            let display = Box::new(window.clone());
+            let mut descriptor =
+                wgpu::InstanceDescriptor::new_with_display_handle_from_env(display);
+            descriptor.backends = backends.unwrap_or(descriptor.backends);
+            let instance = wgpu::Instance::new(descriptor);
+            let surface = instance.create_surface(window.clone())?;
+            (instance, Some(surface))
+        }
+        Output::Offscreen { .. } => {
+            let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+            descriptor.backends = backends.unwrap_or(descriptor.backends);
+            (wgpu::Instance::new(descriptor), None)
+        }
+    };
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: surface.as_ref(),
+            ..Default::default()
+        })
+        .await?;
+    Ok((surface, adapter))
+}
+
 pub(crate) async fn open_output(
     output: Output,
 ) -> Result<
@@ -263,28 +328,25 @@ pub(crate) async fn open_output(
     ),
     Box<dyn Error>,
 > {
-    let (instance, surface) = match &output {
-        Output::Window { window, .. } => {
-            let display = Box::new(window.clone());
-            let instance = wgpu::Instance::new(
-                wgpu::InstanceDescriptor::new_with_display_handle_from_env(display),
-            );
-            let surface = instance.create_surface(window.clone())?;
-            (instance, Some(surface))
+    // The chosen API first; whatever works when it has no adapter here.
+    let mut choices = vec![None];
+    if let Some(&backends) = PREFERRED_BACKEND.get() {
+        choices.insert(0, Some(backends));
+    }
+    let mut found = None;
+    let mut failure: Option<Box<dyn Error>> = None;
+    for choice in choices {
+        match open_adapter(&output, choice).await {
+            Ok(opened) => {
+                found = Some(opened);
+                break;
+            }
+            Err(error) => failure = Some(error),
         }
-        Output::Offscreen { .. } => (
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
-            None,
-        ),
+    }
+    let Some((surface, adapter)) = found else {
+        return Err(failure.unwrap_or_else(|| "no graphics adapter".into()));
     };
-
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: surface.as_ref(),
-            ..Default::default()
-        })
-        .await?;
     let info = adapter.get_info();
     let _ = ACTIVE_BACKEND.set(backend_label(info.backend));
     println!("gpu: {} ({:?})", info.name, info.backend);
@@ -305,6 +367,9 @@ pub(crate) async fn open_output(
             let mut config = surface
                 .get_default_config(&adapter, size.width.max(1), size.height.max(1))
                 .ok_or("the GPU cannot present to this window")?;
+            // Lets `snapshot` read the frame back.
+            config.usage |=
+                surface.get_capabilities(&adapter).usages & wgpu::TextureUsages::COPY_SRC;
             if let Some(linear) = surface
                 .get_capabilities(&adapter)
                 .formats
@@ -366,6 +431,15 @@ pub(crate) fn read_offscreen(
     let Target::Offscreen(texture) = target else {
         return Err("the frames go to a window".into());
     };
+    read_texture(texture, config, device, queue)
+}
+
+fn read_texture(
+    texture: &wgpu::Texture,
+    config: &wgpu::SurfaceConfiguration,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<(Vec<u8>, [u32; 2]), Box<dyn Error>> {
     let [width, height] = [config.width, config.height];
     let row = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -402,6 +476,27 @@ pub(crate) fn read_offscreen(
     Ok((pixels, [width, height]))
 }
 
+/// A 24-bit bitmap of four-byte texels, rows from the top.
+fn bmp(pixels: &[u8], width: u32, height: u32, bgr: bool) -> Vec<u8> {
+    let row = (width * 3).next_multiple_of(4);
+    let size = 54 + row * height;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(b"BM");
+    for value in [size, 0, 54, 40, width, height] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&[1, 0, 24, 0]);
+    out.resize(54, 0);
+    for line in pixels.chunks_exact(width as usize * 4).rev() {
+        for texel in line.as_chunks::<4>().0 {
+            let [a, b, c, _] = *texel;
+            out.extend_from_slice(&if bgr { [a, b, c] } else { [c, b, a] });
+        }
+        out.resize(out.len() + (row - width * 3) as usize, 0);
+    }
+    out
+}
+
 pub(crate) fn acquire(
     target: &Target,
     device: &wgpu::Device,
@@ -433,6 +528,24 @@ impl Renderer {
         scene: &Scene,
         map: &MapState,
     ) -> Result<Self, Box<dyn Error>> {
+        let (target, config, device, queue) = open_output(output).await?;
+        Self::from_gpu(
+            GpuOutput {
+                target,
+                config,
+                device,
+                queue,
+            },
+            scene,
+            map,
+        )
+    }
+
+    pub(crate) fn from_gpu(
+        gpu: GpuOutput,
+        scene: &Scene,
+        map: &MapState,
+    ) -> Result<Self, Box<dyn Error>> {
         let Scene {
             mesh,
             images,
@@ -441,9 +554,20 @@ impl Renderer {
             gamma,
         } = scene;
 
-        let (target, config, device, queue) = open_output(output).await?;
+        let GpuOutput {
+            target,
+            config,
+            device,
+            queue,
+        } = gpu;
 
-        let depth_view = create_depth_view(&device, &config);
+        let samples = if map.settings.borrow().get("gl_msaa") == "1" {
+            MSAA_SAMPLES
+        } else {
+            1
+        };
+        let depth_view = create_depth_view(&device, &config, samples);
+        let msaa_view = create_msaa_view(&device, &config, samples);
 
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("frame"),
@@ -548,12 +672,18 @@ impl Renderer {
         let mut texture_bind_groups_linear = Vec::with_capacity(images.len());
         let mut texture_bind_groups_nearest = Vec::with_capacity(images.len());
         for image in images {
-            let levels = image.levels.each_ref().map(Vec::as_slice);
+            let (scale, levels): (u32, Vec<&[u8]>) = match &image.upscaled {
+                Some(larger) => (
+                    larger.scale,
+                    larger.levels.iter().map(Vec::as_slice).collect(),
+                ),
+                None => (1, image.levels.iter().map(Vec::as_slice).collect()),
+            };
             let view = upload_levels(
                 &device,
                 &queue,
                 &image.name,
-                [image.width, image.height],
+                [image.width * scale, image.height * scale],
                 &levels,
             );
             for (groups, sampler) in [
@@ -612,7 +742,12 @@ impl Renderer {
             }],
         });
 
-        let shader = device.create_shader_module(wgpu::include_wgsl!("world.wgsl"));
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("world"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("light.wgsl"), include_str!("world.wgsl")).into(),
+            ),
+        });
         let world_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
             bind_group_layouts: &[
@@ -632,6 +767,7 @@ impl Renderer {
                         &world_layout,
                         config.format,
                         PipelineSpec::for_style(style, cull_mode),
+                        samples,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -660,6 +796,7 @@ impl Renderer {
                         entries: ["vs_sky", "fs_sky"],
                         ..PipelineSpec::for_style(Style::Opaque, Some(wgpu::Face::Back))
                     },
+                    samples,
                 ),
                 bind_group: create_sky_bind_group(&device, &queue, &sky_layout, sky_box),
                 indices: mesh.parts[0].sky.clone(),
@@ -685,31 +822,39 @@ impl Renderer {
             &map.studio.models,
             map.studio.entities.len(),
             gamma,
+            map.studio.shell.as_ref(),
+            samples,
         );
         let sprites = SpriteRenderer::new(
             &device,
             &queue,
             config.format,
             DEPTH_FORMAT,
+            &frame_layout,
+            &frame_bind_group,
             &map.sprites.models,
             map.sprites.entities.len(),
             gamma,
+            samples,
         );
 
-        let hud = HudRenderer::new(&device, config.format, DEPTH_FORMAT);
-        let particles = ParticleRenderer::new(&device, config.format, DEPTH_FORMAT);
+        let hud = HudRenderer::new(&device, config.format, DEPTH_FORMAT, samples);
+        let particles = ParticleRenderer::new(&device, config.format, DEPTH_FORMAT, samples);
 
         Ok(Renderer {
             studio,
             sprites,
             hud,
             gui: None,
+            capture: None,
             particles,
             target,
             device,
             queue,
             config,
             depth_view,
+            samples,
+            msaa_view,
             pipelines,
             two_sided_pipelines,
             frame_buffer,
@@ -779,6 +924,15 @@ impl Renderer {
         }
     }
 
+    pub(crate) fn into_gpu(self) -> GpuOutput {
+        GpuOutput {
+            target: self.target,
+            config: self.config,
+            device: self.device,
+            queue: self.queue,
+        }
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -789,7 +943,8 @@ impl Renderer {
         if let Target::Surface(surface) = &self.target {
             surface.configure(&self.device, &self.config);
         }
-        self.depth_view = create_depth_view(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, &self.config, self.samples);
+        self.msaa_view = create_msaa_view(&self.device, &self.config, self.samples);
     }
 
     pub fn prepare_gui(&mut self, paints: &[Draw]) {
@@ -802,11 +957,112 @@ impl Renderer {
             .prepare(&self.device, &self.queue, size, paints);
     }
 
-    pub fn render(&mut self, input: &FrameInput) {
+    /// Uploads what joined the map's models and sprites since it was loaded,
+    /// such as the logo a player just sent.
+    pub fn sync_models(&mut self, studio: &StudioScene, sprites: &mut SpriteScene) {
+        self.studio.sync(&self.device, &self.queue, &studio.models);
+        let replaced = sprites.take_replaced();
+        self.sprites
+            .sync(&self.device, &self.queue, &sprites.models, &replaced);
+    }
+
+    /// Draws `input` and over it, inside `rect`, another view of the world
+    /// without a HUD.
+    pub fn render_views(&mut self, input: &FrameInput, inset: Option<(&FrameInput, [f32; 4])>) {
         let Ok(frame) = acquire(&self.target, &self.device, &self.config) else {
             return;
         };
 
+        let draws = self.upload_scene(input);
+
+        let timer = perf::stage(Stage::HudUpload);
+        perf::count(Counter::HudRects, input.hud.len());
+        if let Some((rgba, atlas_size, revision)) = input.hud_atlas {
+            self.hud
+                .set_atlas(&self.device, &self.queue, rgba, atlas_size, revision);
+        }
+        if let Some((rgba, atlas_size, revision)) = input.overview_atlas {
+            self.hud
+                .set_overview(&self.device, &self.queue, rgba, atlas_size, revision);
+        }
+        if let Some((rgba, atlas_size, revision)) = input.avatar_atlas {
+            self.hud
+                .set_avatars(&self.device, &self.queue, rgba, atlas_size, revision);
+        }
+        self.hud
+            .prepare(&self.device, &self.queue, self.size(), input.hud);
+        drop(timer);
+
+        let view = match (&frame, &self.target) {
+            (Some(frame), _) => frame.texture.create_view(&Default::default()),
+            (None, Target::Offscreen(texture)) => texture.create_view(&Default::default()),
+            (None, Target::Surface(_)) => return,
+        };
+        let timer = perf::stage(Stage::Record);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("frame"),
+            });
+
+        self.bake_lightmap(&mut encoder, input.light_styles);
+        self.rebuild_pvs_draws(input.pvs);
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: self.msaa_view.as_ref().unwrap_or(&view),
+                    depth_slice: None,
+                    resolve_target: self.msaa_view.as_ref().map(|_| &view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            let size = [self.config.width as f32, self.config.height as f32];
+            self.draw_scene(&mut pass, input, &draws, [0.0, 0.0, size[0], size[1]]);
+            self.hud.draw(&mut pass);
+        }
+
+        if let Some(gui) = &self.gui {
+            gui.draw(&mut encoder, &view, wgpu::LoadOp::Load);
+        }
+        let commands = encoder.finish();
+        drop(timer);
+        let _timer = perf::stage(Stage::Submit);
+        self.queue.submit([commands]);
+        // A second submission, so that its uploads replace the first's only
+        // once that is on its way.
+        if let Some((inset, rect)) = inset {
+            self.render_inset(&view, inset, rect);
+        }
+        if let Some(frame) = frame {
+            if let Some(path) = self.capture.take()
+                && let Err(error) = self.save_bmp(&frame.texture, &path)
+            {
+                eprintln!("snapshot: {}: {error}", path.display());
+            }
+            self.queue.present(frame);
+        }
+    }
+
+    /// Puts what `input` shows into the GPU's buffers.
+    fn upload_scene(&mut self, input: &FrameInput) -> Vec<EntityDraw> {
+        let _timer = perf::stage(Stage::SceneUpload);
         let mut gpu_lights = [GpuDLight {
             origin: [0.0; 3],
             radius: 0.0,
@@ -851,56 +1107,107 @@ impl Renderer {
             input.right,
             input.studio,
         );
-        self.sprites.prepare(
-            &self.device,
-            &self.queue,
-            input.view_projection,
-            input.sprites,
-        );
-        if let Some((rgba, atlas_size)) = input.hud_atlas {
-            self.hud
-                .set_atlas(&self.device, &self.queue, rgba, atlas_size);
-        }
-        if let Some((rgba, atlas_size, revision)) = input.overview_atlas {
-            self.hud
-                .set_overview(&self.device, &self.queue, rgba, atlas_size, revision);
-        }
-        if let Some((rgba, atlas_size, revision)) = input.avatar_atlas {
-            self.hud
-                .set_avatars(&self.device, &self.queue, rgba, atlas_size, revision);
-        }
-        self.hud
-            .prepare(&self.device, &self.queue, self.size(), input.hud);
+        self.sprites
+            .prepare(&self.device, &self.queue, input.sprites);
         self.particles.prepare(
             &self.device,
             &self.queue,
             input.view_projection,
             input.particles,
         );
+        draws
+    }
 
-        let view = match (&frame, &self.target) {
-            (Some(frame), _) => frame.texture.create_view(&Default::default()),
-            (None, Target::Offscreen(texture)) => texture.create_view(&Default::default()),
-            (None, Target::Surface(_)) => return,
-        };
+    /// Records the world as `input` shows it into `pass`, whose viewport is
+    /// `rect`.
+    fn draw_scene(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        input: &FrameInput,
+        draws: &[EntityDraw],
+        rect: [f32; 4],
+    ) {
+        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+
+        self.draw_world(pass, input.seconds, input.pvs);
+
+        // Solid entities, brush and studio alike, go before the
+        // translucent ones, which come sorted far to near.
+        let solid_end = 1 + input
+            .visible
+            .iter()
+            .take_while(|visible| input.entities[visible.entity].is_opaque())
+            .count();
+        for (slot, draw) in draws.iter().enumerate().take(solid_end).skip(1) {
+            self.draw_entity(pass, slot, draw, input.seconds);
+        }
+
+        self.studio.draw(pass, input.studio, rect);
+        pass.set_viewport(rect[0], rect[1], rect[2], rect[3], 0.0, 1.0);
+
+        let solid_sprites = input
+            .sprites
+            .iter()
+            .take_while(|sprite| sprite.sort.is_none())
+            .count();
+        self.sprites.draw(pass, input.sprites, 0..solid_sprites);
+
+        let mut world_bound = false;
+        for item in input.translucent {
+            match item {
+                &Translucent::Brush(visible) => {
+                    if !world_bound {
+                        pass.set_bind_group(0, &self.frame_bind_group, &[]);
+                        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+                        pass.set_index_buffer(
+                            self.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        world_bound = true;
+                    }
+                    // Slot 0 holds the world.
+                    let slot = visible + 1;
+                    self.draw_entity(pass, slot, &draws[slot], input.seconds);
+                }
+                Translucent::Sprites(run) => {
+                    self.sprites.draw(pass, input.sprites, run.clone());
+                    world_bound = false;
+                }
+            }
+        }
+        self.particles.draw(pass);
+    }
+
+    fn render_inset(&mut self, view: &wgpu::TextureView, input: &FrameInput, rect: [f32; 4]) {
+        // The whole of the rectangle must be on the target.
+        let size = [self.config.width as f32, self.config.height as f32];
+        if rect[0] < 0.0
+            || rect[1] < 0.0
+            || rect[2] < 1.0
+            || rect[3] < 1.0
+            || rect[0] + rect[2] > size[0]
+            || rect[1] + rect[3] > size[1]
+        {
+            return;
+        }
+        let draws = self.upload_scene(input);
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame"),
+                label: Some("inset"),
             });
-
-        self.bake_lightmap(&mut encoder, input.light_styles);
         self.rebuild_pvs_draws(input.pvs);
-
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("world"),
+                label: Some("inset"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: self.msaa_view.as_ref().unwrap_or(view),
                     depth_slice: None,
-                    resolve_target: None,
+                    resolve_target: self.msaa_view.as_ref().map(|_| view),
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        load: wgpu::LoadOp::Load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -916,71 +1223,39 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-
-            pass.set_bind_group(0, &self.frame_bind_group, &[]);
-            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-
-            self.draw_world(&mut pass, input.seconds, input.pvs);
-
-            // Solid entities, brush and studio alike, go before the
-            // translucent ones, which come sorted far to near.
-            let solid_end = 1 + input
-                .visible
-                .iter()
-                .take_while(|visible| input.entities[visible.entity].is_opaque())
-                .count();
-            for (slot, draw) in draws.iter().enumerate().take(solid_end).skip(1) {
-                self.draw_entity(&mut pass, slot, draw, input.seconds);
-            }
-
-            let size = [self.config.width as f32, self.config.height as f32];
-            self.studio.draw(&mut pass, input.studio, size);
-            pass.set_viewport(0.0, 0.0, size[0], size[1], 0.0, 1.0);
-
-            let solid_sprites = input
-                .sprites
-                .iter()
-                .take_while(|sprite| sprite.sort.is_none())
-                .count();
-            for index in 0..solid_sprites {
-                self.sprites.draw(&mut pass, input.sprites, index);
-            }
-
-            let mut world_bound = false;
-            for &item in input.translucent {
-                match item {
-                    Translucent::Brush(visible) => {
-                        if !world_bound {
-                            pass.set_bind_group(0, &self.frame_bind_group, &[]);
-                            pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-                            pass.set_index_buffer(
-                                self.index_buffer.slice(..),
-                                wgpu::IndexFormat::Uint32,
-                            );
-                            world_bound = true;
-                        }
-                        // Slot 0 holds the world.
-                        let slot = visible + 1;
-                        self.draw_entity(&mut pass, slot, &draws[slot], input.seconds);
-                    }
-                    Translucent::Sprite(index) => {
-                        self.sprites.draw(&mut pass, input.sprites, index);
-                        world_bound = false;
-                    }
-                }
-            }
-            self.particles.draw(&mut pass);
-            self.hud.draw(&mut pass);
-        }
-
-        if let Some(gui) = &self.gui {
-            gui.draw(&mut encoder, &view, wgpu::LoadOp::Load);
+            pass.set_viewport(rect[0], rect[1], rect[2], rect[3], 0.0, 1.0);
+            pass.set_scissor_rect(
+                rect[0] as u32,
+                rect[1] as u32,
+                rect[2] as u32,
+                rect[3] as u32,
+            );
+            self.draw_scene(&mut pass, input, &draws, rect);
         }
         self.queue.submit([encoder.finish()]);
-        if let Some(frame) = frame {
-            self.queue.present(frame);
+    }
+
+    /// Saves the next frame shown to the window as a BMP.
+    pub fn capture(&mut self, path: std::path::PathBuf) {
+        self.capture = Some(path);
+    }
+
+    fn save_bmp(
+        &self,
+        texture: &wgpu::Texture,
+        path: &std::path::Path,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err("this GPU cannot read the window back".into());
         }
+        let (pixels, [width, height]) =
+            read_texture(texture, &self.config, &self.device, &self.queue)?;
+        let bgr = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        std::fs::write(path, bmp(&pixels, width, height, bgr))?;
+        Ok(())
     }
 
     /// The RGBA texels of the offscreen target, row by row from the top.
@@ -1000,6 +1275,7 @@ impl Renderer {
             return;
         }
 
+        perf::count(Counter::LightmapBakes, 1);
         bake.uniform.values = values;
         self.queue
             .write_buffer(&bake.buffer, 0, bytemuck::bytes_of(&bake.uniform));
@@ -1521,9 +1797,36 @@ fn upload_layers(
     })
 }
 
+fn create_msaa_view(
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+    samples: u32,
+) -> Option<wgpu::TextureView> {
+    (samples > 1).then(|| {
+        device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("multisampled colour"),
+                size: wgpu::Extent3d {
+                    width: config.width,
+                    height: config.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default())
+    })
+}
+
 fn create_depth_view(
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
+    samples: u32,
 ) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth"),
@@ -1533,7 +1836,7 @@ fn create_depth_view(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: samples,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -1674,6 +1977,7 @@ fn create_pipeline(
     layout: &wgpu::PipelineLayout,
     color_format: wgpu::TextureFormat,
     spec: PipelineSpec,
+    samples: u32,
 ) -> wgpu::RenderPipeline {
     let [vertex_entry, fragment_entry] = spec.entries;
 
@@ -1709,7 +2013,10 @@ fn create_pipeline(
             stencil: Default::default(),
             bias: Default::default(),
         }),
-        multisample: Default::default(),
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            ..Default::default()
+        },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment_entry),

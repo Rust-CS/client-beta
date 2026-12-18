@@ -35,6 +35,8 @@ type FriendsGetSmallAvatar = unsafe extern "C" fn(*mut c_void, u64) -> i32;
 type FriendsRequestUserInfo = unsafe extern "C" fn(*mut c_void, u64, bool) -> bool;
 type UtilsGetImageSize = unsafe extern "C" fn(*mut c_void, i32, *mut u32, *mut u32) -> bool;
 type UtilsGetImageRgba = unsafe extern "C" fn(*mut c_void, i32, *mut u8, i32) -> bool;
+type DecompressVoice =
+    unsafe extern "C" fn(*mut c_void, *const u8, u32, *mut i16, u32, *mut u32, u32) -> i32;
 
 /// Decoded RGBA Steam avatar image (typically 32x32 for small avatars).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +71,10 @@ struct Api {
     terminate: TerminateGameConnection,
     logged_on: UserBool,
     get_steam_id: Option<UserSteamId>,
+    run_callbacks: Option<SteamApiRunCallbacks>,
+    last_callbacks: Instant,
     avatars: Option<AvatarApi>,
+    decompress_voice: Option<DecompressVoice>,
 }
 
 // libsteam_api handles are process-global; the Mutex serialises our use.
@@ -97,10 +102,14 @@ fn steam_roots() -> Vec<PathBuf> {
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
             return Vec::new();
         };
-        [".steam/steam", ".steam/debian-installation", ".local/share/Steam"]
-            .into_iter()
-            .map(|root| home.join(root))
-            .collect()
+        [
+            ".steam/steam",
+            ".steam/debian-installation",
+            ".local/share/Steam",
+        ]
+        .into_iter()
+        .map(|root| home.join(root))
+        .collect()
     }
 }
 
@@ -131,6 +140,13 @@ fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
         "Half-Life 2/bin/linux64/libsteam_api.so",
         "Steamworks SDK Redist/lib/linux64/libsteam_api.so",
     ];
+    // A copy placed next to the executable (or in the working directory) wins.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.join(STEAM_API_NAME));
+    }
+    paths.push(PathBuf::from(STEAM_API_NAME));
     if let Some(game_dir) = game_dir {
         // <common>/<game>/cstrike → <common>
         if let Some(common) = game_dir.parent().and_then(Path::parent) {
@@ -147,10 +163,31 @@ fn library_candidates(game_dir: Option<&Path>) -> Vec<PathBuf> {
         for relative in relative_libraries {
             paths.push(common.join(relative));
         }
+        // Any installed Steam game ships a copy: look through them as a last resort.
+        scan_for_library(&common, 3, &mut paths);
     }
     paths
 }
 
+/// Collects `STEAM_API_NAME` files below `dir` (at most `depth` levels, bounded work).
+fn scan_for_library(dir: &Path, depth: u32, found: &mut Vec<PathBuf>) {
+    if depth == 0 || found.len() > 64 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten().take(400) {
+        let path = entry.path();
+        if path.is_dir() {
+            let candidate = path.join(STEAM_API_NAME);
+            if candidate.is_file() {
+                found.push(candidate);
+            }
+            scan_for_library(&path, depth - 1, found);
+        }
+    }
+}
 
 fn load_interface(
     library: &Library,
@@ -317,7 +354,19 @@ fn ensure_api(game_dir: Option<&Path>) -> Result<(), String> {
                         .ok()
                         .map(|f| *f)
                 };
+                let run_callbacks = unsafe {
+                    library
+                        .get::<SteamApiRunCallbacks>(b"SteamAPI_RunCallbacks\0")
+                        .ok()
+                        .map(|f| *f)
+                };
                 let avatars = load_avatar_api(&library);
+                let decompress_voice = unsafe {
+                    library
+                        .get::<DecompressVoice>(b"SteamAPI_ISteamUser_DecompressVoice\0")
+                        .ok()
+                        .map(|f| *f)
+                };
                 println!("Steam auth ready ({})", path.display());
                 *slot = Some(Api {
                     _library: library,
@@ -326,7 +375,10 @@ fn ensure_api(game_dir: Option<&Path>) -> Result<(), String> {
                     terminate,
                     logged_on,
                     get_steam_id,
+                    run_callbacks,
+                    last_callbacks: Instant::now() - Duration::from_secs(1),
                     avatars,
+                    decompress_voice,
                 });
                 return Ok(());
             }
@@ -355,13 +407,22 @@ fn ipv4_parts(address: SocketAddr) -> Result<(u32, u16), String> {
     }
 }
 
+/// Steam sentinel GS ids from `steamclientpublic.h` (universe Invalid).
+/// Pass these through to `InitiateGameConnection` — official HL does the same.
+const STEAM_ID_NOT_INIT_YET_GS: u64 = 1;
+const STEAM_ID_NON_STEAM_GS: u64 = 2;
+
 /// Game-server SteamIDs sit in account-type GameServer / AnonGameServer.
-/// Challenge replies sometimes carry `1` (or other junk) when the GS is not
-/// logged on to Steam — pass `k_steamIDNil` (0) like the Steamworks docs say.
+/// Challenge replies may also carry Steam's sentinel values (`k_steamIDNotInitYetGS`
+/// = 1, `k_steamIDNonSteamGS` = 2) when the GS has not finished Steam logon —
+/// those must be forwarded as-is. Other junk becomes `k_steamIDNil` (0).
 fn usable_game_server_id(id: u64) -> u64 {
+    if id == 0 || id == STEAM_ID_NOT_INIT_YET_GS || id == STEAM_ID_NON_STEAM_GS {
+        return id;
+    }
     // Bits 52..55 are the account type; 3 = GameServer, 4 = AnonGameServer.
     let account_type = (id >> 52) & 0xF;
-    if id > 1 && (account_type == 3 || account_type == 4) {
+    if account_type == 3 || account_type == 4 {
         id
     } else {
         0
@@ -488,6 +549,66 @@ pub fn current_steam_id() -> Option<u64> {
     (id != 0).then_some(id)
 }
 
+/// Whether [`decompress_voice`] works: Steam runs and can decode every
+/// codec its voice packets carry.
+pub fn voice_ready() -> bool {
+    API.lock().is_ok_and(|slot| {
+        slot.as_ref()
+            .is_some_and(|api| api.decompress_voice.is_some())
+    })
+}
+
+/// Decodes a Steam voice packet, SILK ones too, as mono samples at `rate`
+/// (11025 to 48000 Hz).
+pub fn decompress_voice(data: &[u8], rate: u32) -> Option<Vec<i16>> {
+    let slot = API.lock().ok()?;
+    let api = slot.as_ref()?;
+    let decompress = api.decompress_voice?;
+    // Two seconds, far more than one packet holds.
+    let mut samples = vec![0i16; rate as usize * 2];
+    let mut bytes = 0u32;
+    // SAFETY: the lengths passed are those of the two buffers, and Steam
+    // reports how many bytes it wrote.
+    let result = unsafe {
+        decompress(
+            api.user,
+            data.as_ptr(),
+            u32::try_from(data.len()).ok()?,
+            samples.as_mut_ptr(),
+            u32::try_from(samples.len() * 2).ok()?,
+            &mut bytes,
+            rate,
+        )
+    };
+    samples.truncate(bytes as usize / 2);
+    (result == 0 && !samples.is_empty()).then_some(samples)
+}
+
+/// Pumps Steam client callbacks (auth handshake, deny notices, avatars).
+/// Official HL calls this every frame via `CSteam3Client::RunFrame`.
+pub fn run_callbacks() {
+    let Ok(mut slot) = API.lock() else {
+        return;
+    };
+    let Some(api) = slot.as_mut() else {
+        return;
+    };
+    let Some(run) = api.run_callbacks else {
+        return;
+    };
+    let now = Instant::now();
+    // Steam docs ask for frequent pumps; throttle slightly so a busy redraw
+    // loop does not spam the IPC pipe harder than needed.
+    if now.duration_since(api.last_callbacks) < Duration::from_millis(16) {
+        return;
+    }
+    api.last_callbacks = now;
+    unsafe { run() };
+    if let Some(avatars) = api.avatars.as_mut() {
+        avatars.last_callbacks = now;
+    }
+}
+
 /// Builds the auth blob appended after the connect string's newline.
 pub fn game_connection_ticket(
     game_dir: Option<&Path>,
@@ -506,6 +627,12 @@ pub fn game_connection_ticket(
         println!(
             "Steam GS id {server_steam_id} looks invalid — using nil for InitiateGameConnection"
         );
+    } else if gs_id == STEAM_ID_NOT_INIT_YET_GS {
+        println!(
+            "Steam GS id is NotInitYetGS (1) — server Steam logon incomplete; ticket may be rejected later"
+        );
+    } else if gs_id == STEAM_ID_NON_STEAM_GS {
+        println!("Steam GS id is NonSteamGS (2)");
     }
     let slot = API.lock().map_err(|_| "steam api lock poisoned")?;
     let api = slot.as_ref().ok_or("steam api not initialised")?;
@@ -616,9 +743,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_placeholder_game_server_ids() {
+    fn keeps_steam_sentinel_and_real_game_server_ids() {
         assert_eq!(usable_game_server_id(0), 0);
-        assert_eq!(usable_game_server_id(1), 0);
+        // k_steamIDNotInitYetGS / k_steamIDNonSteamGS — pass through.
+        assert_eq!(usable_game_server_id(1), 1);
+        assert_eq!(usable_game_server_id(2), 2);
+        // Random junk account type → nil.
+        assert_eq!(usable_game_server_id(42), 0);
         // Real anon game server id sample (universe public, type anon GS).
         let sample = (1u64 << 56) | (4u64 << 52) | 12345;
         assert_eq!(usable_game_server_id(sample), sample);

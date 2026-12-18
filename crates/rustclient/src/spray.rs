@@ -160,7 +160,12 @@ fn resize_nearest(src: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: u
     out
 }
 
-fn write_wad(width: usize, height: usize, level0: &[u8], palette: &[[u8; 3]; 256]) -> Vec<u8> {
+pub(crate) fn write_wad(
+    width: usize,
+    height: usize,
+    level0: &[u8],
+    palette: &[[u8; 3]; 256],
+) -> Vec<u8> {
     let m0 = width * height;
     let m1 = m0 / 4;
     let m2 = m0 / 16;

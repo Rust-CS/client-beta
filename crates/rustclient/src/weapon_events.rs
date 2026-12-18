@@ -270,6 +270,11 @@ pub fn shoot_sequences<'a>(
         .filter(|(_, label)| label.starts_with("shoot"))
         .filter(|(_, label)| !has_unsilenced || label.ends_with("_unsil") != shot.silenced)
         .filter(|(_, label)| side.is_none_or(|side| label.contains(side)))
+        // The Glock's `shoot` and `shoot2` show three rounds each, while every
+        // round, those of a burst too, comes with a shot of its own.
+        .filter(|(_, label)| {
+            !shot.script.ends_with("glock18.sc") || !matches!(*label, "shoot" | "shoot2")
+        })
         .collect();
     let is_last = |label: &str| label.contains("empty") || label.contains("last");
     let pick = |last: bool| -> Vec<usize> {
@@ -336,7 +341,7 @@ impl PlayerBox {
     }
 
     /// Where along `start..end` the segment enters the box, as a share.
-    fn entry(&self, start: Vec3, end: Vec3) -> Option<f32> {
+    pub fn entry(&self, start: Vec3, end: Vec3) -> Option<f32> {
         let delta = end - start;
         let mut low: f32 = 0.0;
         let mut high: f32 = 1.0;
@@ -581,6 +586,9 @@ mod tests {
             pick(&elite, shot("events/elite_right.sc", false, false)),
             [3]
         );
+        let glock = ["idle1", "shoot", "shoot2", "shoot3", "shoot_empty"];
+        assert_eq!(pick(&glock, shot("events/glock18.sc", false, false)), [3]);
+        assert_eq!(pick(&glock, shot("events/glock18.sc", true, false)), [4]);
     }
 
     #[test]

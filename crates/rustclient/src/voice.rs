@@ -2,6 +2,7 @@
 //! `libopus` decode/encode, per-player PLC state, mute/`vban` tracking, and
 //! raw PCM fallback.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
 use std::io::Read;
@@ -154,7 +155,6 @@ fn opus_lib() -> Option<&'static OpusLib> {
 }
 
 /// Returns whether system `libopus` is available at runtime.
-#[allow(dead_code)]
 pub fn opus_available() -> bool {
     opus_lib().is_some()
 }
@@ -287,6 +287,26 @@ pub fn speex_quality_params(goldsrc_quality: u8) -> (c_int, usize) {
         5 => (8, 38),
         _ => (4, 20),
     }
+}
+
+/// The size of each frame of a GoldSrc Speex packet, read from the frames
+/// themselves: a narrowband frame opens with a zero bit and its submode, which
+/// sets its length. `None` when `data` is not such a packet.
+pub fn speex_frame_bytes(data: &[u8]) -> Option<usize> {
+    let header = data.first()? >> 3;
+    let size = match header {
+        1 => 6,
+        2 => 15,
+        3 => 20,
+        4 => 28,
+        5 => 38,
+        6 => 46,
+        7 => 62,
+        8 => 10,
+        _ => return None,
+    };
+    (data.len() % size == 0 && data.chunks(size).all(|frame| frame[0] >> 3 == header))
+        .then_some(size)
 }
 
 #[repr(C)]
@@ -427,16 +447,13 @@ pub struct SpeexDecoder {
     lib: &'static SpeexLib,
     state: *mut c_void,
     bits: SpeexBits,
-    quality: u8,
-    frame_bytes: usize,
 }
 
 unsafe impl Send for SpeexDecoder {}
 
 impl SpeexDecoder {
-    pub fn new(goldsrc_quality: u8) -> Option<Self> {
+    pub fn new() -> Option<Self> {
         let lib = speex_lib()?;
-        let (_, frame_bytes) = speex_quality_params(goldsrc_quality);
         let mode = unsafe { (lib.get_mode)(SPEEX_MODEID_NB) };
         if mode.is_null() {
             return None;
@@ -457,28 +474,18 @@ impl SpeexDecoder {
                 (&mut rate as *mut c_int).cast(),
             );
         }
-        Some(Self {
-            lib,
-            state,
-            bits,
-            quality: goldsrc_quality,
-            frame_bytes,
-        })
+        Some(Self { lib, state, bits })
     }
 
     pub fn decode_frames(&mut self, data: &[u8]) -> Vec<i16> {
         let mut out = Vec::new();
-        if self.frame_bytes == 0 || data.len() < self.frame_bytes {
+        let Some(frame_bytes) = speex_frame_bytes(data) else {
             return out;
-        }
+        };
         let mut frame_buf = [0i16; SPEEX_FRAME_SAMPLES];
-        for chunk in data.chunks_exact(self.frame_bytes) {
+        for chunk in data.chunks_exact(frame_bytes) {
             unsafe {
-                (self.lib.bits_read_from)(
-                    &mut self.bits,
-                    chunk.as_ptr(),
-                    self.frame_bytes as c_int,
-                );
+                (self.lib.bits_read_from)(&mut self.bits, chunk.as_ptr(), frame_bytes as c_int);
                 if (self.lib.decode_int)(self.state, &mut self.bits, frame_buf.as_mut_ptr()) == 0 {
                     out.extend_from_slice(&frame_buf);
                 }
@@ -1002,6 +1009,7 @@ impl MicCapture {
         std::thread::spawn(move || {
             let mut buf = [0u8; STEAM_VOICE_FRAME_SAMPLES * 2];
             let mut leftover: Option<u8> = None;
+            let mut start = true;
             loop {
                 let Ok(n) = stdout.read(&mut buf) else {
                     break;
@@ -1009,20 +1017,30 @@ impl MicCapture {
                 if n == 0 {
                     break;
                 }
+                // `pw-record` puts an AU header ahead of the samples.
+                let skip = if std::mem::take(&mut start) {
+                    au_header(&buf[..n])
+                } else {
+                    0
+                };
+                let (data, n) = (&buf[skip..n], n - skip);
+                if n == 0 {
+                    continue;
+                }
                 let Ok(mut queue) = sink.lock() else {
                     break;
                 };
                 let mut i = 0;
                 if let Some(prev) = leftover.take() {
-                    queue.push_back(i16::from_le_bytes([prev, buf[0]]));
+                    queue.push_back(i16::from_le_bytes([prev, data[0]]));
                     i = 1;
                 }
                 while i + 1 < n {
-                    queue.push_back(i16::from_le_bytes([buf[i], buf[i + 1]]));
+                    queue.push_back(i16::from_le_bytes([data[i], data[i + 1]]));
                     i += 2;
                 }
                 if i < n {
-                    leftover = Some(buf[i]);
+                    leftover = Some(data[i]);
                 }
                 if queue.len() > MAX_MIC_BUFFER_SAMPLES {
                     let excess = queue.len() - MAX_MIC_BUFFER_SAMPLES;
@@ -1044,6 +1062,16 @@ impl Drop for MicCapture {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// The length of the AU header a capture starts with, 0 without one.
+fn au_header(data: &[u8]) -> usize {
+    match data.get(..8) {
+        Some([b'd', b'n', b's', b'.', a, b, c, d]) => {
+            (u32::from_le_bytes([*a, *b, *c, *d]) as usize).min(data.len())
+        }
+        _ => 0,
     }
 }
 
@@ -1350,45 +1378,29 @@ impl VoiceChat {
             return None;
         }
         if let Some(packet) = parse_steam_voice(data) {
-            return self
+            let opus = self
                 .decoders
                 .entry(player)
                 .or_default()
                 .decode_steam(&packet);
+            // SILK, as ReVoice sends Speex players to Steam clients, is left
+            // to Steam.
+            return opus.or_else(|| {
+                let pcm = crate::steam::decompress_voice(data, STEAM_VOICE_RATE)?;
+                Some((pcm, STEAM_VOICE_RATE))
+            });
         }
-        if self.is_speex_codec() {
-            let quality = self.effective_speex_quality();
-            let needs_new = self
-                .speex_decoders
-                .get(&player)
-                .is_none_or(|dec| dec.quality != quality);
-            if needs_new {
-                if let Some(dec) = SpeexDecoder::new(quality) {
-                    self.speex_decoders.insert(player, dec);
-                } else {
-                    return None;
-                }
-            }
-            let pcm = self.speex_decoders.get_mut(&player)?.decode_frames(data);
-            return (!pcm.is_empty()).then_some((pcm, SPEEX_VOICE_RATE));
-        }
-        self.decode_raw_pcm(data)
-    }
-
-    /// Raw little-endian PCM16 fallback when not using a compressed codec.
-    fn decode_raw_pcm(&self, data: &[u8]) -> Option<(Vec<i16>, u32)> {
-        if data.len() < 4 || data.len() % 2 != 0 {
-            return None;
-        }
-        let codec = self.codec.to_ascii_lowercase();
-        if codec.contains("speex") || codec.contains("silk") || codec.contains("opus") {
-            return None;
-        }
-        let samples: Vec<i16> = data
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        Some((samples, 8_000))
+        // Without ReVoice the server passes on what each player's client made,
+        // whatever codec and quality it announced itself. So the packet tells:
+        // Speex is decoded, and anything else stays silent rather than being
+        // played as noise.
+        speex_frame_bytes(data)?;
+        let decoder = match self.speex_decoders.entry(player) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(SpeexDecoder::new()?),
+        };
+        let pcm = decoder.decode_frames(data);
+        (!pcm.is_empty()).then_some((pcm, SPEEX_VOICE_RATE))
     }
 }
 
@@ -1417,6 +1429,15 @@ mod tests {
         assert!(voice.transmitting());
         voice.set_transmit(false);
         assert!(!voice.transmitting());
+    }
+
+    #[test]
+    fn the_capture_header_is_not_sound() {
+        let mut data = b"dns.".to_vec();
+        data.extend(24u32.to_le_bytes());
+        data.resize(40, 0);
+        assert_eq!(au_header(&data), 24);
+        assert_eq!(au_header(&data[24..]), 0);
     }
 
     #[test]
@@ -1586,6 +1607,16 @@ mod tests {
         assert_eq!(rate, SPEEX_VOICE_RATE);
         assert_eq!(pcm.len(), SPEEX_FRAME_SAMPLES * 2);
         assert!(pcm.iter().any(|&s| s.abs() > 100));
+
+        // The server's word about the codec and quality does not matter.
+        let mut rx = VoiceChat::default();
+        rx.init("voice_miles".into(), 5);
+        let (pcm, _) = rx.decode(0, &payload).expect("speex by its frames");
+        assert_eq!(pcm.len(), SPEEX_FRAME_SAMPLES * 2);
+        // What is neither is left unplayed.
+        assert_eq!(rx.decode(0, &[0xA5; 64]), None);
+        rx.init(String::new(), 0);
+        assert_eq!(rx.decode(0, &[0x12, 0x34, 0x56, 0x78]), None);
     }
 
     #[test]

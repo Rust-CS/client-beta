@@ -39,6 +39,24 @@ impl fmt::Display for TgaError {
 impl std::error::Error for TgaError {}
 
 impl Tga {
+    /// Reads an image the way the engine reads a sky side: rows from the
+    /// bottom up, whatever the header says. Some maps ship skies marked as
+    /// top-down, drawn upright only because the mark is ignored.
+    pub fn parse_as_engine(data: &[u8]) -> Result<Self, TgaError> {
+        let mut image = Self::parse(data)?;
+        if data[17] & TOP_TO_BOTTOM != 0 {
+            let row = image.width as usize * 4;
+            image.rgba = image
+                .rgba
+                .chunks_exact(row)
+                .rev()
+                .flatten()
+                .copied()
+                .collect();
+        }
+        Ok(image)
+    }
+
     /// Reads 24- and 32-bit true color images, plain or run-length encoded:
     /// the kinds GoldSrc sky boxes come in.
     pub fn parse(data: &[u8]) -> Result<Self, TgaError> {
@@ -171,6 +189,17 @@ mod tests {
         let image = Tga::parse(&data).unwrap();
 
         assert_eq!(image.rgba, [3, 2, 1, 10, 6, 5, 4, 20]);
+    }
+
+    #[test]
+    fn a_sky_side_is_read_bottom_up_whatever_it_says() {
+        let pixels = [1, 2, 3, 4, 5, 6];
+        let mut plain = header(UNCOMPRESSED_TRUE_COLOR, 1, 2, 24, 0);
+        let mut marked = header(UNCOMPRESSED_TRUE_COLOR, 1, 2, 24, TOP_TO_BOTTOM);
+        plain.extend_from_slice(&pixels);
+        marked.extend_from_slice(&pixels);
+
+        assert_eq!(Tga::parse_as_engine(&marked), Tga::parse_as_engine(&plain));
     }
 
     #[test]

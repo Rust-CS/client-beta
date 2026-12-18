@@ -161,7 +161,11 @@ fn render(
         settings.set("hud_scale", &request.overlay.scale.to_string())?;
         settings.set(
             "gl_texture_filter",
-            if request.overlay.texture_filter { "1" } else { "0" },
+            if request.overlay.texture_filter {
+                "1"
+            } else {
+                "0"
+            },
         )?;
         settings.set("gamma", &request.overlay.gamma.to_string())?;
         settings.set("brightness", &request.overlay.brightness.to_string())?;

@@ -87,6 +87,8 @@ pub struct SpriteDraw {
     pub uvs: [[f32; 2]; 4],
     /// The render color and the blend at each corner.
     pub colors: [[f32; 4]; 4],
+    /// Where the corners are in the lightmap, for marks on a lit surface.
+    pub light_uvs: Option<[[f32; 2]; 4]>,
     /// Set when the texture repeats along v, as on beams.
     pub repeat: bool,
     pub mode: RenderMode,
@@ -94,17 +96,108 @@ pub struct SpriteDraw {
     pub sort: Option<SortKey>,
 }
 
+/// A quad the client library places itself, shown this frame only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Card {
+    pub model: usize,
+    pub frame: usize,
+    pub shape: CardShape,
+    pub center: Vec3,
+    /// Half the width and half the height.
+    pub half: (f32, f32),
+    pub color: [f32; 4],
+    pub mode: RenderMode,
+}
+
+/// How a card turns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CardShape {
+    /// Faces the camera, rolled by so many radians.
+    Facing(f32),
+    /// Stretched along a direction, turned about it to the camera.
+    Streak(Vec3),
+    /// Lies level.
+    Flat,
+}
+
+impl Card {
+    fn draw(&self, model: &Sprite, view: &View) -> SpriteDraw {
+        let (right, up) = match self.shape {
+            CardShape::Facing(roll) => {
+                let (sin, cos) = roll.sin_cos();
+                (
+                    view.right * cos + view.up * sin,
+                    view.right * -sin + view.up * cos,
+                )
+            }
+            CardShape::Streak(along) => {
+                let up = -along.normalize_or_zero();
+                let right = up.cross(view.eye - self.center).normalize_or_zero();
+                (right, up)
+            }
+            CardShape::Flat => (Vec3::X, Vec3::Y),
+        };
+        let (right, up) = (right * self.half.0, up * self.half.1);
+        SpriteDraw {
+            model: self.model,
+            image: model.image(self.frame.min(model.frames.len() - 1) as i32, 0.0),
+            corners: [
+                self.center - right - up,
+                self.center - right + up,
+                self.center + right + up,
+                self.center + right - up,
+            ],
+            uvs: QUAD_UVS,
+            colors: [self.color; 4],
+            light_uvs: None,
+            repeat: false,
+            mode: self.mode,
+            sort: Some(SortKey::new(
+                (view.eye - self.center).length_squared(),
+                self.mode,
+            )),
+        }
+    }
+}
+
 pub struct SpriteScene {
     pub models: Vec<Sprite>,
     pub entities: Vec<SpriteEntity>,
     /// Effects shown this frame only, refilled every frame.
     pub transient: Vec<SpriteEntity>,
+    /// Cleared with `transient`.
+    pub cards: Vec<Card>,
     random: FxRandom,
     /// Indices into `models` by path, `None` for a sprite that failed.
     loaded: HashMap<String, Option<usize>>,
+    /// Models with other images than the renderer has uploaded.
+    replaced: Vec<usize>,
 }
 
 impl SpriteScene {
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        SpriteScene {
+            models: Vec::new(),
+            entities: Vec::new(),
+            transient: Vec::new(),
+            cards: Vec::new(),
+            random: FxRandom::default(),
+            loaded: HashMap::new(),
+            replaced: Vec::new(),
+        }
+    }
+
+    /// Shows `sprite` wherever model `index` is drawn.
+    pub fn replace(&mut self, index: usize, sprite: Sprite) {
+        self.models[index] = sprite;
+        self.replaced.push(index);
+    }
+
+    pub fn take_replaced(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.replaced)
+    }
+
     pub fn spawn(entities: &[Entity], files: &GameFiles) -> Self {
         let mut loader = Loader {
             files,
@@ -122,8 +215,10 @@ impl SpriteScene {
             models: loader.models,
             entities: spawned,
             transient: Vec::new(),
+            cards: Vec::new(),
             random: FxRandom::default(),
             loaded: loader.loaded,
+            replaced: Vec::new(),
         }
     }
 
@@ -185,6 +280,13 @@ impl SpriteScene {
                 });
             }
         }
+
+        let models = &self.models;
+        translucent.extend(
+            self.cards
+                .iter()
+                .map(|card| card.draw(&models[card.model], view)),
+        );
 
         solid.extend(translucent);
         solid
@@ -337,6 +439,7 @@ impl SpriteEntity {
             corners,
             uvs: QUAD_UVS,
             colors: [[red, green, blue, blend]; 4],
+            light_uvs: None,
             repeat: false,
             mode: self.render.mode,
             sort: None,
@@ -377,8 +480,34 @@ impl Loader<'_> {
         }
 
         let read = || -> Result<Sprite, Box<dyn std::error::Error>> {
+            use std::path::PathBuf;
+            use std::sync::{Mutex, OnceLock};
+            use std::time::SystemTime;
+
+            type CacheKey = (PathBuf, u64, Option<SystemTime>);
+            static CACHE: OnceLock<Mutex<HashMap<CacheKey, Sprite>>> = OnceLock::new();
+            const MAX_CACHED_SPRITES: usize = 1024;
+
             let found = self.files.find(&key).ok_or("file not found")?;
-            Ok(sprite::parse(&std::fs::read(found)?)?)
+            let cache_key = std::fs::metadata(&found)
+                .ok()
+                .map(|meta| (found.clone(), meta.len(), meta.modified().ok()));
+            if let Some(ck) = &cache_key
+                && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+                && let Some(cached) = guard.get(ck)
+            {
+                return Ok(cached.clone());
+            }
+            let parsed = sprite::parse(&std::fs::read(found)?)?;
+            if let Some(ck) = cache_key
+                && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+            {
+                if guard.len() >= MAX_CACHED_SPRITES {
+                    guard.clear();
+                }
+                guard.insert(ck, parsed.clone());
+            }
+            Ok(parsed)
         };
         let index = match read() {
             Ok(model) => {

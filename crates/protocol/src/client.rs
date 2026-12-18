@@ -11,6 +11,23 @@ use crate::state::{ENTITY_BEAM, EntityState, Fields};
 use crate::temp_entity::{self, TempEntity};
 
 pub const PROTOCOL_VERSION: i32 = 48;
+/// GoldRust extended-player-limit protocol (33..=100 slots).
+pub const EXTENDED_PROTOCOL_VERSION: i32 = 248;
+/// Largest player roster the extended protocol carries.
+pub const MAX_PLAYERS: usize = 100;
+
+fn supported_protocol(version: i32) -> bool {
+    version == PROTOCOL_VERSION || version == EXTENDED_PROTOCOL_VERSION
+}
+
+/// Bits of a zero-based player slot in `svc_pings`.
+fn ping_slot_bits(protocol: i32) -> u32 {
+    if protocol == EXTENDED_PROTOCOL_VERSION {
+        7
+    } else {
+        CLIENT_BITS
+    }
+}
 /// Packets the client keeps for deltas to refer back to.
 pub const UPDATE_BACKUP: usize = 64;
 const UPDATE_MASK: usize = UPDATE_BACKUP - 1;
@@ -104,11 +121,13 @@ mod svc {
     pub const EXEC: u8 = 59;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ServerInfo {
     pub server_count: i32,
     pub map_checksum: i32,
     pub max_clients: u8,
+    /// Negotiated protocol: 48, or 248 for servers with more than 32 slots.
+    pub protocol: i32,
     pub player_number: u8,
     pub game_dir: String,
     pub host_name: String,
@@ -204,6 +223,10 @@ pub enum Event {
         channel: u8,
     },
     TempEntity(TempEntity),
+    /// `svc_director` `DRC_CMD_MESSAGE`, as sent by AMXX `show_dhudmessage`.
+    DirectorMessage(crate::temp_entity::TextMessage),
+    /// `svc_director` `DRC_CMD_EVENT`: the player worth watching.
+    DirectorTarget(u16),
     /// A playback event; `packet_index` names an entity of this packet.
     PlaybackEvent {
         index: u16,
@@ -289,6 +312,8 @@ pub struct Client {
     /// HTTP FastDL base from `svc_resourcelocation`, when the server sets one.
     pub download_url: Option<String>,
     pub move_vars: MoveVars,
+    /// `svc_choke` messages seen: datagrams the server held back for `rate`.
+    pub choke_count: u32,
     /// The last server time, which time windows in deltas count back from.
     pub time: f32,
     /// Player info strings by slot.
@@ -299,7 +324,11 @@ pub struct Client {
     tables: HashMap<String, DeltaTable>,
     user_messages: HashMap<u8, UserMessage>,
     spectator: bool,
+    /// What an HLTV proxy leaves to the client: how it watches and whom.
+    hltv_view: Option<Fields>,
     baselines: Vec<EntityState>,
+    /// What `svc_spawnstatic` placed for the length of the map.
+    statics: Vec<EntityState>,
     instanced: Vec<EntityState>,
     ring: Vec<EntityState>,
     /// How many entities were ever written to `ring`.
@@ -315,6 +344,7 @@ pub struct Client {
 impl Default for Client {
     fn default() -> Self {
         Client {
+            choke_count: 0,
             server: None,
             resources: Vec::new(),
             consistency: Vec::new(),
@@ -327,7 +357,9 @@ impl Default for Client {
             tables: HashMap::new(),
             user_messages: HashMap::new(),
             spectator: false,
+            hltv_view: None,
             baselines: vec![EntityState::default(); MAX_ENTITIES],
+            statics: Vec::new(),
             instanced: Vec::new(),
             ring: vec![EntityState::default(); ENTITY_RING],
             next_entity: 0,
@@ -347,9 +379,46 @@ impl Client {
         (first..first + count).map(|at| &self.ring[at % ENTITY_RING])
     }
 
+    /// The entities `svc_spawnstatic` placed on this map.
+    pub fn statics(&self) -> &[EntityState] {
+        &self.statics
+    }
+
     /// The last `clientdata_t` the server sent about this client.
+    /// `weapon_data_t` by weapon id, sent while `cl_lw` is on.
+    pub fn weapon_data(&self) -> Option<&[Fields]> {
+        self.client_frame
+            .map(|index| self.frames[index].weapons.as_slice())
+    }
+
     pub fn client_data(&self) -> Option<&Fields> {
+        if self.spectator {
+            return self.hltv_view.as_ref();
+        }
         self.client_frame.map(|index| &self.frames[index].client)
+    }
+
+    /// Connected to an HLTV proxy, which sends no data about this client.
+    pub fn is_hltv(&self) -> bool {
+        self.spectator
+    }
+
+    /// Stands in for the data a game server would send: observer `mode`,
+    /// watched player and where the free camera is.
+    pub fn set_hltv_view(&mut self, mode: i32, target: u16, origin: [f32; 3]) {
+        let mut fields = Fields::default();
+        let values = [
+            ("iuser1", crate::delta::Value::Integer(i64::from(mode))),
+            ("iuser2", crate::delta::Value::Integer(i64::from(target))),
+            ("health", crate::delta::Value::Float(100.0)),
+            ("origin[0]", crate::delta::Value::Float(origin[0])),
+            ("origin[1]", crate::delta::Value::Float(origin[1])),
+            ("origin[2]", crate::delta::Value::Float(origin[2])),
+        ];
+        for (name, value) in values {
+            fields.0.insert(name.to_owned(), value);
+        }
+        self.hltv_view = Some(fields);
     }
 
     pub fn max_clients(&self) -> usize {
@@ -399,17 +468,13 @@ impl Client {
     ) -> Result<(), ProtocolError> {
         match command {
             svc::BAD => return Err(ProtocolError::Bad("svc_bad")),
-            svc::NOP
-            | svc::DAMAGE
-            | svc::SPAWN_STATIC
-            | svc::KILLED_MONSTER
-            | svc::FOUND_SECRET => {}
-            svc::CHOKE => {}
+            svc::NOP | svc::DAMAGE | svc::KILLED_MONSTER | svc::FOUND_SECRET => {}
+            svc::CHOKE => self.choke_count = self.choke_count.wrapping_add(1),
             svc::DISCONNECT => events.push(Event::Disconnect(reader.string()?)),
             svc::EVENT => self.read_events(reader, events)?,
             svc::VERSION => {
                 let version = reader.i32()?;
-                if version != PROTOCOL_VERSION {
+                if !supported_protocol(version) {
                     return Err(ProtocolError::BadProtocol(version));
                 }
             }
@@ -429,7 +494,12 @@ impl Client {
                 ];
                 events.push(Event::SetAngle(angles));
             }
+            svc::SPAWN_STATIC => {
+                let state = read_static(reader)?;
+                self.statics.push(state);
+            }
             svc::SERVER_INFO => {
+                self.statics.clear();
                 self.read_server_info(reader)?;
                 events.push(Event::ServerInfo);
             }
@@ -467,8 +537,13 @@ impl Client {
                 });
             }
             svc::PINGS => {
+                let slot_bits = ping_slot_bits(
+                    self.server
+                        .as_ref()
+                        .map_or(PROTOCOL_VERSION, |server| server.protocol),
+                );
                 while reader.bit()? {
-                    let slot = reader.bits(CLIENT_BITS)? as u8;
+                    let slot = reader.bits(slot_bits)? as u8;
                     let ping = reader.bits(12)? as u16;
                     self.pings.insert(slot, ping);
                     let _loss = reader.bits(7)?;
@@ -636,7 +711,12 @@ impl Client {
             },
             svc::DIRECTOR => {
                 let size = usize::from(reader.u8()?);
-                let _data = reader.bytes(size)?;
+                let data = reader.bytes(size)?;
+                if let Some(message) = parse_director_message(&data) {
+                    events.push(Event::DirectorMessage(message));
+                } else if let Some(target) = parse_director_target(&data) {
+                    events.push(Event::DirectorTarget(target));
+                }
             }
             svc::VOICE_INIT => {
                 events.push(Event::VoiceInit {
@@ -699,7 +779,7 @@ impl Client {
 
     fn read_server_info(&mut self, reader: &mut BitReader) -> Result<(), ProtocolError> {
         let protocol = reader.i32()?;
-        if protocol != PROTOCOL_VERSION {
+        if !supported_protocol(protocol) {
             return Err(ProtocolError::BadProtocol(protocol));
         }
         let server_count = reader.i32()?;
@@ -713,6 +793,7 @@ impl Client {
             server_count,
             map_checksum,
             max_clients,
+            protocol,
             player_number,
             game_dir: reader.string()?,
             host_name: reader.string()?,
@@ -729,6 +810,8 @@ impl Client {
             server,
             tables,
             user_messages,
+            // A proxy says what it is just before it describes the server.
+            spectator: self.spectator,
             ..Client::default()
         };
         Ok(())
@@ -1150,6 +1233,30 @@ impl Client {
     }
 }
 
+/// `PF_makestatic_I`'s message: an entity that never changes.
+fn read_static(reader: &mut BitReader) -> Result<EntityState, ProtocolError> {
+    let mut state = EntityState {
+        model_index: i32::from(reader.i16()?),
+        sequence: i32::from(reader.u8()?),
+        frame: f32::from(reader.u8()?),
+        color_map: i32::from(reader.i16()?),
+        skin: i16::from(reader.u8()?),
+        ..EntityState::default()
+    };
+    for axis in 0..3 {
+        state.origin[axis] = reader.coord()?;
+        state.angles[axis] = reader.angle8()?;
+    }
+    state.render_mode = i32::from(reader.u8()?);
+    if state.render_mode != 0 {
+        state.render_amount = i32::from(reader.u8()?);
+        state.render_color = [reader.u8()?, reader.u8()?, reader.u8()?];
+        state.render_fx = i32::from(reader.u8()?);
+    }
+    state.frame_rate = 1.0;
+    Ok(state)
+}
+
 fn read_sound(reader: &mut BitReader) -> Result<Sound, ProtocolError> {
     let flags = reader.bits(9)?;
     let volume = if flags & SOUND_VOLUME != 0 {
@@ -1187,4 +1294,124 @@ fn read_sound(reader: &mut BitReader) -> Result<Sound, ProtocolError> {
         pitch,
         origin,
     })
+}
+
+/// Channel used for director (DHUD) messages, clear of the 0..=3 `HudText` channels.
+pub const DIRECTOR_TEXT_CHANNEL: u8 = 200;
+
+/// `DRC_CMD_EVENT`: cmd, primary and secondary entity, flags.
+fn parse_director_target(data: &[u8]) -> Option<u16> {
+    const DRC_CMD_EVENT: u8 = 3;
+    let &[DRC_CMD_EVENT, low, high, ..] = data else {
+        return None;
+    };
+    Some(u16::from_le_bytes([low, high])).filter(|&target| target != 0 && data.len() >= 9)
+}
+
+/// Parses a `DRC_CMD_MESSAGE` payload: cmd, effect, RGB long, six floats, text.
+fn parse_director_message(data: &[u8]) -> Option<crate::temp_entity::TextMessage> {
+    const DRC_CMD_MESSAGE: u8 = 6;
+    if data.first() != Some(&DRC_CMD_MESSAGE) || data.len() < 30 {
+        return None;
+    }
+    let float =
+        |at: usize| f32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let color = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+    let text_bytes = &data[30..];
+    let text_bytes = text_bytes.split(|&b| b == 0).next().unwrap_or_default();
+    let rgb = [color as u8, (color >> 8) as u8, (color >> 16) as u8, 255];
+    Some(crate::temp_entity::TextMessage {
+        channel: DIRECTOR_TEXT_CHANNEL,
+        position: [float(6), float(10)],
+        effect: data[1],
+        color: rgb,
+        highlight: rgb,
+        fade_in: float(14),
+        fade_out: float(18),
+        hold: float(22),
+        effect_time: float(26),
+        text: String::from_utf8_lossy(text_bytes).into_owned(),
+    })
+}
+
+#[cfg(test)]
+mod protocol_248_tests {
+    use super::*;
+    use crate::bits::BitWriter;
+
+    fn pings(slot_bits: u32, slots: &[u32]) -> Vec<u8> {
+        let mut writer = BitWriter::default();
+        for &slot in slots {
+            writer.bits(1, 1);
+            writer.bits(slot, slot_bits);
+            writer.bits(40, 12);
+            writer.bits(0, 7);
+        }
+        writer.bits(0, 1);
+        let mut bytes = vec![svc::PINGS];
+        bytes.extend(writer.into_bytes());
+        bytes
+    }
+
+    fn client_with_protocol(protocol: i32) -> Client {
+        let mut client = Client::default();
+        client.server = Some(ServerInfo {
+            max_clients: 100,
+            protocol,
+            ..ServerInfo::default()
+        });
+        client
+    }
+
+    #[test]
+    fn extended_protocol_reads_seven_bit_ping_slots() {
+        let mut client = client_with_protocol(EXTENDED_PROTOCOL_VERSION);
+        client.read_message(&pings(7, &[0, 32, 99]), 1).unwrap();
+        assert_eq!(client.pings.get(&99), Some(&40));
+        assert_eq!(client.pings.get(&32), Some(&40));
+    }
+
+    #[test]
+    fn legacy_protocol_keeps_five_bit_ping_slots() {
+        let mut client = client_with_protocol(PROTOCOL_VERSION);
+        client.read_message(&pings(5, &[0, 31]), 1).unwrap();
+        assert_eq!(client.pings.get(&31), Some(&40));
+    }
+
+    #[test]
+    fn director_message_becomes_dhud_text() {
+        let mut data = vec![6u8, 0];
+        data.extend(0x0033_66FFu32.to_le_bytes());
+        for value in [0.25f32, -1.0, 0.5, 1.0, 5.0, 0.0] {
+            data.extend(value.to_le_bytes());
+        }
+        data.extend(b"hello\0");
+        let message = parse_director_message(&data).unwrap();
+        assert_eq!(message.color, [0xFF, 0x66, 0x33, 255]);
+        assert_eq!(message.position, [0.25, -1.0]);
+        assert_eq!(message.hold, 5.0);
+        assert_eq!(message.text, "hello");
+    }
+}
+
+#[cfg(test)]
+mod static_tests {
+    use super::*;
+
+    #[test]
+    fn a_static_entity_is_read_whole() {
+        let mut bytes = vec![7, 0, 2, 0, 0, 0, 1];
+        for coord in [80i16, -16, 8] {
+            bytes.extend_from_slice(&coord.to_le_bytes());
+            bytes.push(64);
+        }
+        bytes.extend_from_slice(&[5, 128, 1, 2, 3, 0, 99]);
+        let mut reader = BitReader::new(&bytes);
+        let state = read_static(&mut reader).unwrap();
+        assert_eq!(state.model_index, 7);
+        assert_eq!(state.origin, [10.0, -2.0, 1.0]);
+        assert_eq!(state.angles, [90.0; 3]);
+        assert_eq!(state.render_amount, 128);
+        assert_eq!(reader.u8().unwrap(), 99);
+    }
 }

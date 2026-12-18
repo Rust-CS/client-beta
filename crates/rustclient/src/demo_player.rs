@@ -16,14 +16,27 @@ use crate::camera::Camera;
 use crate::effects::Effects;
 use crate::entity_tracks::{EntityTracks, INTERPOLATION_DELAY, model_lerps};
 use crate::game_files::GameFiles;
+use crate::live_hud::LiveHud;
 use crate::player_animation::PlayerAnimation;
 use crate::render_fx::{Render, RenderMode};
 use crate::sprites::{SpriteDraw, SpriteEntity, SpriteScene, View};
-use crate::studio_models::{Attachments, ModelEntity, StudioScene};
-use crate::temp_entities::{Palette, TempEntities, read_palette};
+use crate::studio_models::{Attachments, ModelEntity, StudioScene, Worn};
+use crate::temp_entities::TempEntities;
 use crate::weapon_events::{EventArgs, PlayerBox};
 use crate::world_trace::WorldTrace;
 use studio::pose::{AnimationState, Transition, sequence_frame};
+
+const MOVETYPE_FOLLOW: i32 = 12;
+const KNIFE_ID: i32 = 29;
+const OBSERVER_CHASE_LOCKED: i32 = 1;
+const OBSERVER_CHASE_FREE: i32 = 2;
+const EF_NODRAW: i32 = 128;
+/// The entity jumps to where it is rather than gliding there.
+const EF_NOINTERP: i32 = 32;
+/// A light all around the entity.
+const EF_BRIGHTLIGHT: i32 = 4;
+/// A player's flashlight.
+const EF_DIMLIGHT: i32 = 8;
 
 /// `OBS_IN_EYE`: a spectator looking through the eyes of the player
 /// `iuser2` of its client data.
@@ -36,6 +49,8 @@ const SEQUENCE_BLEND_TIME: f32 = 0.2;
 const DEFAULT_MAX_VELOCITY: f32 = 2000.0;
 /// `sv_gravity` when the server has not said.
 const DEFAULT_GRAVITY: f32 = 800.0;
+/// An event played this much after its time was passed over by a jump.
+const LATE_EVENT: f32 = 0.5;
 /// The span a player's speed is measured over.
 const VELOCITY_SPAN: f32 = 0.05;
 
@@ -76,6 +91,8 @@ struct HeardSound {
 }
 
 pub struct DemoPlayer {
+    /// `ex_interp`: entities are drawn this many seconds in the past.
+    pub interp: f32,
     /// The frames after loading, played by their time.
     frames: Vec<Frame>,
     next: usize,
@@ -112,7 +129,8 @@ pub struct DemoPlayer {
     sound_names: HashMap<u16, String>,
     temp_entities: TempEntities,
     beams: Beams,
-    palette: Palette,
+    /// The entities of the last packet that are beams, not models.
+    beam_entities: Vec<EntityState>,
     /// Where each entity of the last packet was placed, which beams
     /// start and end at.
     origins: HashMap<usize, Vec3>,
@@ -120,6 +138,8 @@ pub struct DemoPlayer {
     event_scripts: HashMap<u16, String>,
     /// Events received and not yet played.
     events: Vec<QueuedEvent>,
+    /// User messages of the loading segment, until a HUD reads them.
+    startup_messages: Vec<Event>,
     /// The local player's latest shot, until the view takes it.
     pub local_shot: Option<crate::weapon_events::LocalShot>,
 }
@@ -147,6 +167,7 @@ impl DemoPlayer {
         let mut client = Client::default();
         let mut frames = Vec::new();
         let mut light_styles = Vec::new();
+        let mut startup_messages = Vec::new();
 
         for segment in demo.segments {
             match segment.kind {
@@ -159,8 +180,12 @@ impl DemoPlayer {
                         } = &frame.data
                         {
                             for event in client.read_message(message, *incoming_sequence)? {
-                                if let Event::LightStyle { index, pattern } = event {
-                                    light_styles.push((index, pattern));
+                                match event {
+                                    Event::LightStyle { index, pattern } => {
+                                        light_styles.push((index, pattern));
+                                    }
+                                    Event::UserMessage { .. } => startup_messages.push(event),
+                                    _ => {}
                                 }
                             }
                         }
@@ -170,8 +195,10 @@ impl DemoPlayer {
             }
         }
 
+        let mut player = Self::new(frames, client, light_styles);
+        player.startup_messages = startup_messages;
         Ok(OpenDemo {
-            player: Self::new(frames, client, light_styles),
+            player,
             map: demo.header.map_name,
             game_dir: demo.header.game_dir,
         })
@@ -184,6 +211,7 @@ impl DemoPlayer {
 
     fn new(frames: Vec<Frame>, client: Client, light_styles: Vec<(u8, String)>) -> Self {
         Self {
+            interp: INTERPOLATION_DELAY,
             frames,
             next: 0,
             client,
@@ -205,10 +233,11 @@ impl DemoPlayer {
             sound_names: HashMap::new(),
             temp_entities: TempEntities::default(),
             beams: Beams::default(),
-            palette: read_palette(None),
+            beam_entities: Vec::new(),
             origins: HashMap::new(),
             event_scripts: HashMap::new(),
             events: Vec::new(),
+            startup_messages: Vec::new(),
             local_shot: None,
         }
     }
@@ -337,6 +366,27 @@ impl DemoPlayer {
             .and_then(|data| usize::try_from(data.i32("iuser2")).ok())
     }
 
+    pub fn set_hltv_view(&mut self, mode: i32, target: u16, origin: Vec3) {
+        self.client.set_hltv_view(mode, target, origin.to_array());
+    }
+
+    /// The living players of the latest packet, for an HLTV observer.
+    pub fn living_players(&self) -> Vec<(u16, String)> {
+        self.client
+            .entities()
+            .filter(|state| (1..=32).contains(&state.number) && state.solid != 0)
+            .map(|state| {
+                let name = self
+                    .client
+                    .user_info
+                    .get(&((state.number - 1) as u8))
+                    .and_then(|info| info_value(info, "name"))
+                    .unwrap_or_default();
+                (state.number, name.to_owned())
+            })
+            .collect()
+    }
+
     /// The hands to show while looking through another player's eyes: the
     /// server names only the weapon they carry.
     pub fn watched_view_model(&self) -> Option<usize> {
@@ -351,7 +401,64 @@ impl DemoPlayer {
 
     /// Whether viewmodel `model` is flipped to sit in the wanted hand.
     pub fn mirrors_view(&self, model: usize, right_hand: bool) -> bool {
-        right_hand != self.right_handed.contains(&model)
+        // The knife's models are built for the right hand, a server's own
+        // too, wherever it keeps them.
+        let knife = self
+            .client
+            .client_data()
+            .is_some_and(|data| data.i32("m_iId") == KNIFE_ID);
+        right_hand != (knife || self.right_handed.contains(&model))
+    }
+
+    /// The animation the server says the hands in view play: the watched
+    /// player's when looking through their eyes.
+    pub fn server_weapon_anim(&self) -> u8 {
+        self.client
+            .client_data()
+            .and_then(|data| u8::try_from(data.i32("weaponanim")).ok())
+            .unwrap_or(0)
+    }
+
+    /// Whether the body of the player watched in eye is reloading.
+    pub fn watched_reloading(&self, models: &[studio::StudioModel], min_models: bool) -> bool {
+        let Some(watched) = self.watched_in_eye() else {
+            return false;
+        };
+        let Some(state) = self
+            .client
+            .entities()
+            .find(|state| usize::from(state.number) == watched)
+        else {
+            return false;
+        };
+        watched
+            .checked_sub(1)
+            .and_then(|slot| self.player_model_for(slot, min_models))
+            .and_then(|model| models.get(model))
+            .zip(usize::try_from(state.sequence).ok())
+            .and_then(|(model, sequence)| model.sequences.get(sequence))
+            .is_some_and(|sequence| sequence.label.contains("reload"))
+    }
+
+    /// The boxes bullets and blades can strike.
+    pub fn player_boxes(&self) -> Vec<PlayerBox> {
+        let max_clients = self.client.max_clients();
+        self.client
+            .entities()
+            // Shots pass through a player the server made not solid.
+            .filter(|state| {
+                (1..=max_clients).contains(&usize::from(state.number)) && state.solid != 0
+            })
+            .map(|state| {
+                let number = usize::from(state.number);
+                let origin = self.origins.get(&number).copied();
+                PlayerBox::at(
+                    number,
+                    origin.unwrap_or(Vec3::from_array(state.origin)),
+                    state.use_hull == 1,
+                )
+            })
+            .collect()
     }
 
     pub fn is_local_weapon_event(
@@ -372,8 +479,14 @@ impl DemoPlayer {
                 .is_some_and(|event| event.entity == usize::from(server.player_number) + 1)
     }
 
-    /// Reads the messages due by `seconds` of playback.
-    pub fn advance(&mut self, seconds: f32) {
+    /// Reads the messages due by `seconds` of playback, into `hud` too
+    /// when there is one.
+    pub fn advance(&mut self, seconds: f32, mut hud: Option<&mut LiveHud>) {
+        if let Some(hud) = hud.as_deref_mut() {
+            for event in self.startup_messages.drain(..) {
+                crate::bench::feed_hud(hud, &event, &self.client);
+            }
+        }
         while !self.stopped
             && self.next < self.frames.len()
             && self.frames[self.next].time <= seconds
@@ -441,7 +554,14 @@ impl DemoPlayer {
                 angles: Vec3::from_array(info.view_angles),
             };
             match self.client.read_message(message, *incoming_sequence) {
-                Ok(events) => self.apply_events(&events, seconds),
+                Ok(events) => {
+                    if let Some(hud) = hud.as_deref_mut() {
+                        for event in &events {
+                            crate::bench::feed_hud(hud, event, &self.client);
+                        }
+                    }
+                    self.apply_events(&events, seconds);
+                }
                 Err(error) => {
                     eprintln!("demo: message at {seconds:.2} s: {error}; playback stops");
                     self.stopped = true;
@@ -534,7 +654,7 @@ impl DemoPlayer {
     /// Where player `number` was a moment ago (`ex_interp`), for a camera
     /// that should track the same pose the model is drawn at.
     pub fn player_pose(&self, number: u16, seconds: f32) -> Option<(Vec3, Vec3)> {
-        let time = self.client_time(seconds) - INTERPOLATION_DELAY;
+        let time = self.client_time(seconds) - self.interp;
         self.tracks.player(number, time)
     }
 
@@ -615,8 +735,9 @@ impl DemoPlayer {
         studio.entities.clear();
         sprites.entities.clear();
         self.origins.clear();
+        self.beam_entities.clear();
         let elapsed = self.placed_at.map_or(0.0, |placed_at| time - placed_at);
-        let lerp_time = time - INTERPOLATION_DELAY;
+        let lerp_time = time - self.interp;
         self.placed_at = Some(time);
 
         let local_player = self
@@ -627,27 +748,108 @@ impl DemoPlayer {
         // The view is the eyes of the local player, or of the player it
         // watches; the game library leaves that player out.
         let watched = self.watched_in_eye();
-
-        for state in self.client.entities() {
+        // Where one's own body lies while the death view looks at it. Its
+        // entity carries no origin; the client data does.
+        let own_body = self
+            .client
+            .client_data()
+            .filter(|data| {
+                matches!(
+                    data.i32("iuser1"),
+                    OBSERVER_CHASE_LOCKED | OBSERVER_CHASE_FREE
+                ) && usize::try_from(data.i32("iuser2")).ok() == local_player
+            })
+            .map(|data| Vec3::from_array(data.vec3("origin")));
+        // What follows another entity is put on it once all are placed.
+        let mut following = Vec::new();
+        // Static entities have no number and never move.
+        let statics: Vec<EntityState> = self
+            .client
+            .statics()
+            .iter()
+            .map(|state| EntityState {
+                effects: state.effects | EF_NOINTERP,
+                ..state.clone()
+            })
+            .collect();
+        for state in self.client.entities().chain(&statics) {
             let number = usize::from(state.number);
-            if Some(number) == local_player || Some(number) == watched {
+            if state.move_type == MOVETYPE_FOLLOW
+                && let Ok(wearer) = usize::try_from(state.aim_entity)
+                && wearer != 0
+            {
+                if let NetModel::Studio(model) = net_model(&self.models, state) {
+                    let worn = Worn {
+                        model,
+                        skin: i32::from(state.skin).max(0),
+                        body: state.body,
+                    };
+                    following.push((wearer, worn));
+                    continue;
+                }
+            }
+            // Others' flashlights and plugins' glows.
+            if Some(number) != local_player {
+                let at = Vec3::from_array(state.origin);
+                let key = i32::from(state.number);
+                if state.effects & EF_BRIGHTLIGHT != 0 {
+                    let above = at + Vec3::Z * 16.0;
+                    effects
+                        .dlights
+                        .alloc_dynamic(key, above, 400.0, [250; 3], time + 0.001, 0.0);
+                } else if state.effects & EF_DIMLIGHT != 0 {
+                    // A player's body pitches a third as far as the eyes, the
+                    // other way.
+                    let pitch = (-state.angles[0] * 3.0).to_radians();
+                    let yaw = state.angles[1].to_radians();
+                    let forward = Vec3::new(
+                        pitch.cos() * yaw.cos(),
+                        pitch.cos() * yaw.sin(),
+                        -pitch.sin(),
+                    );
+                    effects.dlights.update_flashlight(
+                        key,
+                        at + Vec3::Z * 17.0,
+                        forward,
+                        time,
+                        world,
+                    );
+                }
+            }
+            // The server sends one's own entity whether or not it is drawn:
+            // seen only while dying, not once watching as an observer.
+            let own = Some(number) == local_player;
+            let own_hidden =
+                own && (own_body.is_none() || state.effects & EF_NODRAW != 0 || state.solid != 0);
+            if own_hidden || Some(number) == watched {
                 self.origins.insert(number, Vec3::from_array(state.origin));
                 continue;
             }
+            // A laser's angles are its far end: no model to stand up.
+            if state.entity_type & ENTITY_BEAM != 0 {
+                self.origins.insert(number, Vec3::from_array(state.origin));
+                self.beam_entities.push(state.clone());
+                continue;
+            }
             let model = net_model(&self.models, state);
+            // A server hides a thing from one player by this flag, as
+            // `AddToFullPack` hooks do. A brush stays in the way all the same.
+            let nodraw = state.effects & EF_NODRAW != 0;
+            if nodraw && !matches!(model, NetModel::Brush(_)) {
+                self.origins.insert(number, Vec3::from_array(state.origin));
+                continue;
+            }
             let mut origin = Vec3::from_array(state.origin);
             let mut angles = Vec3::from_array(state.angles);
-            if state.entity_type & ENTITY_BEAM == 0 {
-                angles = angles.map(|angle| {
-                    if angle > 180.0 {
-                        angle - 360.0
-                    } else if angle < -180.0 {
-                        angle + 360.0
-                    } else {
-                        angle
-                    }
-                });
-            }
+            angles = angles.map(|angle| {
+                if angle > 180.0 {
+                    angle - 360.0
+                } else if angle < -180.0 {
+                    angle + 360.0
+                } else {
+                    angle
+                }
+            });
             let render = render(state);
             let is_player = (1..=self.client.max_clients()).contains(&number);
             let model = match model {
@@ -664,9 +866,10 @@ impl DemoPlayer {
                 } else {
                     self.tracks.model(state.number, lerp_time)
                 };
-                let smoothed = is_player
-                    || matches!(model, NetModel::Brush(_))
-                    || model_lerps(state.move_type);
+                let smoothed = state.effects & EF_NOINTERP == 0
+                    && (is_player
+                        || matches!(model, NetModel::Brush(_))
+                        || model_lerps(state.move_type));
                 match lerped {
                     Some((at, facing)) if smoothed => {
                         origin = at;
@@ -681,6 +884,9 @@ impl DemoPlayer {
                 }
             }
 
+            if own && let Some(body) = own_body {
+                origin = body;
+            }
             self.origins.insert(number, origin);
             match model {
                 NetModel::Missing => {}
@@ -700,6 +906,7 @@ impl DemoPlayer {
                     // its scale.
                     entity.wave_height = state.scale;
                     entity.number = number;
+                    entity.nodraw = nodraw;
                     entity.hidden =
                         matches!(entity.classname.as_str(), "func_ladder" | "func_friction");
                     entity.solid = state.solid == 4;
@@ -725,8 +932,10 @@ impl DemoPlayer {
                         },
                         gait: None,
                         carried: None,
+                        worn: Vec::new(),
                         transition: None,
                         number: Some(number),
+                        starts: Some(self.tracks.starts(state.number)),
                         view_model: false,
                         mirror_view: false,
                         render,
@@ -757,6 +966,16 @@ impl DemoPlayer {
             }
         }
 
+        for (wearer, worn) in following {
+            if let Some(entity) = studio
+                .entities
+                .iter_mut()
+                .find(|entity| entity.number == Some(wearer))
+            {
+                entity.worn.push(worn);
+            }
+        }
+
         let models = &self.models;
         let sprite = |index: i32| match usize::try_from(index)
             .ok()
@@ -772,7 +991,39 @@ impl DemoPlayer {
             Some(NetModel::Studio(model)) => Some(*model),
             _ => None,
         };
-        for (at, te) in self.new_temp_entities.drain(..) {
+        for (at, mut te) in self.new_temp_entities.drain(..) {
+            match te.kind {
+                // A projectile flies straight: it ends where it hits.
+                kind::PROJECTILE => {
+                    let start = Vec3::from_array(te.origin);
+                    let end = start + Vec3::from_array(te.end) * te.life;
+                    te.life *= world.trace(start, end).fraction;
+                }
+                kind::PLAYER_SPRITES => {
+                    let player = usize::try_from(te.start_entity).unwrap_or(0);
+                    if let Some(origin) = self.origins.get(&player) {
+                        te.origin = origin.to_array();
+                    }
+                }
+                kind::ARMOR_RICOCHET => {
+                    let origin = Vec3::from_array(te.origin);
+                    if let Some(model) = effects.ricochet {
+                        self.temp_entities.ricochet(origin, te.scale, model, at);
+                    }
+                    effects.ricochet_sound(origin);
+                }
+                _ => {}
+            }
+            if te.kind == kind::EXPLODE_MODEL
+                && let Some(model) = studio_model(te.model)
+            {
+                effects.explode_model(&te, model, studio, at);
+            }
+            if te.kind == kind::PROJECTILE
+                && let Some(model) = studio_model(te.model)
+            {
+                effects.projectile(&te, model, at);
+            }
             if te.kind == kind::SMOKE {
                 effects.note_smoke(Vec3::from_array(te.origin), te.scale, at);
             }
@@ -824,13 +1075,20 @@ impl DemoPlayer {
                     at,
                 );
             }
+            if te.kind == kind::BREAK_MODEL
+                && let Some(model) = studio_model(te.model)
+            {
+                effects.shatter(&te, model, studio, at);
+            }
             effects.temp_lights(&te, at);
             effects.temp_particles(&te, at);
             self.temp_entities
-                .spawn(&te, at, sprite, sprites, &self.palette);
+                .spawn(&te, at, sprite, sprites, effects.palette());
             self.beams.spawn(&te, at, sprite);
         }
         self.temp_entities.place(time, sprites);
+        self.temp_entities
+            .place_attached(time, &self.origins, sprites);
 
         self.play_events(time, world, effects, local_player, watched, sprites);
         let gravity = match self.client.move_vars.gravity {
@@ -936,21 +1194,7 @@ impl DemoPlayer {
             return;
         }
 
-        let max_clients = self.client.max_clients();
-        let players: Vec<PlayerBox> = self
-            .client
-            .entities()
-            .filter(|state| (1..=max_clients).contains(&usize::from(state.number)))
-            .map(|state| {
-                let number = usize::from(state.number);
-                let origin = self.origins.get(&number).copied();
-                PlayerBox::at(
-                    number,
-                    origin.unwrap_or(Vec3::from_array(state.origin)),
-                    state.use_hull == 1,
-                )
-            })
-            .collect();
+        let players = self.player_boxes();
 
         for event in due {
             let Some(script) = self.event_scripts.get(&event.index) else {
@@ -958,7 +1202,14 @@ impl DemoPlayer {
             };
             let local =
                 Some(event.args.entity) == local_player || Some(event.args.entity) == watched;
-            if effects.fire(script, &event.args, local, world, &players, time, sprites)
+            // What a jump in time passed over ended back then: it leaves
+            // its marks, but not minutes of shells in one frame.
+            let at = if time - event.fire_time > LATE_EVENT {
+                event.fire_time
+            } else {
+                time
+            };
+            if effects.fire(script, &event.args, local, world, &players, at, sprites)
                 && (Some(event.args.entity) == local_player
                     || Some(event.args.entity) == self.watched_in_eye())
             {
@@ -994,7 +1245,7 @@ impl DemoPlayer {
             .client_data()
             .map(|data| Vec3::from_array(data.vec3("origin")));
 
-        self.beams.draws(time, view, &sprites.models, |index| {
+        let point = |index: i32| {
             // The low 12 bits name the entity, the next 4 an attachment
             // counted from one; user entities, below zero, are not kept.
             let index = usize::try_from(index).ok()?;
@@ -1014,7 +1265,39 @@ impl DemoPlayer {
                 return Some(origin);
             }
             origins.get(&number).copied()
-        })
+        };
+        let mut draws = self.beams.draws(time, view, &sprites.models, point);
+        const EF_NODRAW: i32 = 128;
+        for state in &self.beam_entities {
+            let sprite = usize::try_from(state.model_index)
+                .ok()
+                .and_then(|index| self.models.get(index));
+            let Some(&NetModel::Sprite(model)) = sprite else {
+                continue;
+            };
+            if state.effects & EF_NODRAW != 0 {
+                continue;
+            }
+            let blend = render(state).blend(
+                usize::from(state.number),
+                Vec3::from_array(state.origin),
+                time,
+                view.eye,
+                view.forward,
+                0,
+            );
+            self.beams.draw_entity(
+                state,
+                model,
+                blend.clamp(0, 255) as f32 / 255.0,
+                time,
+                view,
+                &sprites.models,
+                point,
+                &mut draws,
+            );
+        }
+        draws
     }
 
     /// The model of player `slot` by its info, if loaded.

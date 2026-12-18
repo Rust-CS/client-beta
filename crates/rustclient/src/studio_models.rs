@@ -13,9 +13,10 @@ use studio::pose::{
 
 use crate::c_parse::{atof, atoi, vector};
 use crate::dlights::{self, ActiveLight};
+use crate::frustum::Frustum;
 use crate::game_files::GameFiles;
 use crate::light_styles::STYLE_COUNT;
-use crate::render_fx::{FxRandom, Render, RenderMode};
+use crate::render_fx::{FX_GLOW_SHELL, FxRandom, Render, RenderMode};
 use crate::world_light::{ModelLight, WorldLight};
 
 /// The model a hostage gets when the map names none.
@@ -48,6 +49,14 @@ const ARMOURY_MODELS: [&str; 19] = [
     "models/w_smokegrenade.mdl",
 ];
 
+/// A model on another's bones (`MOVETYPE_FOLLOW`).
+#[derive(Debug, Clone, Copy)]
+pub struct Worn {
+    pub model: usize,
+    pub skin: i32,
+    pub body: i32,
+}
+
 #[derive(Clone)]
 pub struct ModelEntity {
     /// Index into `StudioScene::models`.
@@ -61,10 +70,15 @@ pub struct ModelEntity {
     pub gait: Option<Gait>,
     /// A model carried on its bones, such as a player's weapon.
     pub carried: Option<usize>,
+    /// Models that follow this one, such as hats.
+    pub worn: Vec<Worn>,
     /// The sequence it is fading in from.
     pub transition: Option<Transition>,
     /// The entity number a server gave it.
     pub number: Option<usize>,
+    /// How often a server restarted its animation, which a new `anim_time`
+    /// does not say: a player's is new with every packet.
+    pub starts: Option<u32>,
     /// The gun in the player's hands: drawn in front of the world.
     pub view_model: bool,
     /// Mirror the viewmodel on X (`cl_righthand` 1 → right hand).
@@ -72,7 +86,11 @@ pub struct ModelEntity {
     pub render: Render,
 }
 
+/// Units a glow shell swells for each step of `renderamt`.
+const SHELL_WIDTH: f32 = 0.05;
+
 /// One model to draw this frame.
+#[derive(Clone)]
 pub struct StudioDraw {
     pub model: usize,
     pub skin: i32,
@@ -88,6 +106,8 @@ pub struct StudioDraw {
     pub blend: f32,
     /// RGB tint for `TransColor`; otherwise the light color.
     pub tint: [f32; 3],
+    /// A glow shell: the model swollen by this many units, in `tint`.
+    pub shell: Option<f32>,
 }
 
 /// Attachments of a visible model. The index identifies the source entity
@@ -101,12 +121,30 @@ pub struct Attachments {
 
 pub struct StudioScene {
     pub models: Vec<StudioModel>,
+    /// The game's `sprites/shellchrome.spr`, the skin of glow shells.
+    pub shell: Option<studio::Texture>,
     pub entities: Vec<ModelEntity>,
     /// Models shown this frame only, refilled every frame.
     pub transient: Vec<ModelEntity>,
     /// Indices into `models` by path, `None` for a model that failed.
     loaded: HashMap<String, Option<usize>>,
     random: FxRandom,
+    /// Of each model, how far from each bone its vertices reach.
+    reach: Vec<Vec<f32>>,
+}
+
+fn shell_texture(files: &GameFiles) -> Option<studio::Texture> {
+    let data = std::fs::read(files.find("sprites/shellchrome.spr")?).ok()?;
+    let mut sprite = sprite::parse(&data).ok()?;
+    let image = sprite.images.drain(..).next()?;
+    Some(studio::Texture {
+        name: "shellchrome".into(),
+        flags: 0,
+        width: image.width,
+        height: image.height,
+        pixels: image.pixels,
+        palette: sprite.palette,
+    })
 }
 
 impl StudioScene {
@@ -125,10 +163,12 @@ impl StudioScene {
 
         StudioScene {
             models: loader.models,
+            shell: shell_texture(files),
             entities: spawned,
             transient: Vec::new(),
             loaded: loader.loaded,
             random: FxRandom::default(),
+            reach: Vec::new(),
         }
     }
 
@@ -147,7 +187,8 @@ impl StudioScene {
     }
 
     /// The models to draw this frame, and the attachment points of the
-    /// server's entities among them.
+    /// server's entities among them. Those outside `frustum` are not drawn
+    /// but still have attachments: their muzzle flashes light the view.
     pub fn draws(
         &mut self,
         seconds: f32,
@@ -156,8 +197,19 @@ impl StudioScene {
         eye: Vec3,
         forward: Vec3,
         lights: &[ActiveLight],
+        frustum: Option<&Frustum>,
         mut in_pvs: impl FnMut(Vec3) -> bool,
     ) -> (Vec<StudioDraw>, Vec<Attachments>) {
+        for model in &self.models[self.reach.len()..] {
+            self.reach.push(bone_reach(model));
+        }
+        let in_sight = |reach: &[f32], bones: &[Matrix3x4]| {
+            frustum.is_none_or(|frustum| {
+                let (mins, maxs) = posed_bounds(reach, bones);
+                !frustum.hides_box(mins, maxs)
+            })
+        };
+
         let entity_count = self.entities.len();
         let total = entity_count + self.transient.len();
         let mut appearance = Vec::with_capacity(total);
@@ -227,14 +279,19 @@ impl StudioScene {
                     &root,
                 ),
             };
-            let mut light = world.model_light(entity.origin, styles);
-            dlights::light_model(
-                &mut light.ambient,
-                &mut light.shade,
-                &mut light.color,
-                entity.origin,
-                lights,
-            );
+            let light = || {
+                let mut light = world.model_light(entity.origin, styles);
+                dlights::light_model(
+                    &mut light.ambient,
+                    &mut light.shade,
+                    &mut light.color,
+                    entity.origin,
+                    lights,
+                );
+                light
+            };
+            let first_draw = draws.len();
+            let mut shared_light = None;
             let mut points = attachment_points(model, &bones);
 
             if let Some(carried) = entity.carried {
@@ -252,31 +309,77 @@ impl StudioScene {
                 if !carried_points.is_empty() {
                     points = carried_points;
                 }
+                if entity.view_model || in_sight(&self.reach[carried], &carried_bones) {
+                    draws.push(StudioDraw {
+                        model: carried,
+                        skin: 0,
+                        body: 0,
+                        bones: carried_bones,
+                        light: *shared_light.get_or_insert_with(light),
+                        view_model: entity.view_model,
+                        mirror_view: entity.mirror_view,
+                        mode,
+                        blend,
+                        tint,
+                        shell: None,
+                    });
+                }
+            }
+            for worn in &entity.worn {
+                let worn_bones = merged_bone_matrices(
+                    &self.models[worn.model],
+                    &entity.state,
+                    seconds,
+                    &root,
+                    model,
+                    &bones,
+                );
+                if in_sight(&self.reach[worn.model], &worn_bones) {
+                    draws.push(StudioDraw {
+                        model: worn.model,
+                        skin: worn.skin,
+                        body: worn.body,
+                        bones: worn_bones,
+                        light: *shared_light.get_or_insert_with(light),
+                        view_model: entity.view_model,
+                        mirror_view: entity.mirror_view,
+                        mode,
+                        blend,
+                        tint,
+                        shell: None,
+                    });
+                }
+            }
+            if entity.view_model || in_sight(&self.reach[entity.model], &bones) {
                 draws.push(StudioDraw {
-                    model: carried,
-                    skin: 0,
-                    body: 0,
-                    bones: carried_bones,
-                    light,
+                    model: entity.model,
+                    skin: entity.skin,
+                    body: entity.body,
+                    bones,
+                    light: *shared_light.get_or_insert_with(light),
                     view_model: entity.view_model,
                     mirror_view: entity.mirror_view,
                     mode,
                     blend,
                     tint,
+                    shell: None,
                 });
             }
-            draws.push(StudioDraw {
-                model: entity.model,
-                skin: entity.skin,
-                body: entity.body,
-                bones,
-                light,
-                view_model: entity.view_model,
-                mirror_view: entity.mirror_view,
-                mode,
-                blend,
-                tint,
-            });
+            // `kRenderFxGlowShell`, as plugins mark players: what was just
+            // drawn once more, swollen and glowing.
+            if entity.render.fx == FX_GLOW_SHELL && self.shell.is_some() {
+                let width = entity.render.amount as f32 * SHELL_WIDTH;
+                let color = entity.render.color.map(|c| f32::from(c) / 255.0);
+                for index in first_draw..draws.len() {
+                    let shell = StudioDraw {
+                        mode: RenderMode::TransAdd,
+                        tint: color,
+                        shell: Some(width),
+                        ..draws[index].clone()
+                    };
+                    draws.push(shell);
+                }
+            }
             attachments.push(Attachments {
                 studio_index: index,
                 number: entity.number,
@@ -292,7 +395,7 @@ impl StudioScene {
     /// light it gets.
     pub fn dump(&mut self, world: &WorldLight, styles: &[u32; STYLE_COUNT]) {
         let draws = self
-            .draws(0.0, world, styles, Vec3::ZERO, Vec3::X, &[], |_| true)
+            .draws(0.0, world, styles, Vec3::ZERO, Vec3::X, &[], None, |_| true)
             .0;
         for (draw, entity) in draws.iter().zip(&self.entities) {
             let model = &self.models[draw.model];
@@ -340,6 +443,34 @@ impl StudioScene {
     }
 }
 
+/// How far from each bone the vertices it moves reach, whatever the body.
+fn bone_reach(model: &StudioModel) -> Vec<f32> {
+    let mut reach = vec![0.0_f32; model.bones.len()];
+    for sub_model in model.body_parts.iter().flat_map(|part| &part.models) {
+        for (vertex, &bone) in sub_model.vertices.iter().zip(&sub_model.vertex_bones) {
+            let reach = &mut reach[usize::from(bone)];
+            *reach = reach.max(Vec3::from_array(*vertex).length());
+        }
+    }
+    reach
+}
+
+/// A box around every vertex of a posed model. Bones turn and move but do
+/// not stretch, so each keeps its vertices within its reach.
+fn posed_bounds(reach: &[f32], bones: &[Matrix3x4]) -> (Vec3, Vec3) {
+    let mut mins = Vec3::splat(f32::INFINITY);
+    let mut maxs = Vec3::splat(f32::NEG_INFINITY);
+    for (bone, &reach) in bones.iter().zip(reach) {
+        let at = Vec3::new(bone[0][3], bone[1][3], bone[2][3]);
+        // Bones without vertices do not count.
+        if reach > 0.0 {
+            mins = mins.min(at - reach);
+            maxs = maxs.max(at + reach);
+        }
+    }
+    (mins, maxs)
+}
+
 struct Loader<'a> {
     files: &'a GameFiles,
     loaded: HashMap<String, Option<usize>>,
@@ -376,13 +507,33 @@ pub fn read_model(
     files: &GameFiles,
     path: &str,
 ) -> Result<StudioModel, Box<dyn std::error::Error>> {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheKey = (PathBuf, u64, Option<SystemTime>);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, StudioModel>>> = OnceLock::new();
+    const MAX_CACHED_MODELS: usize = 512;
+
+    let main_path = files.find(path).ok_or("file not found")?;
+    let cache_key = std::fs::metadata(&main_path)
+        .ok()
+        .map(|meta| (main_path.clone(), meta.len(), meta.modified().ok()));
+
+    if let Some(key) = &cache_key
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some(cached) = guard.get(key)
+    {
+        return Ok(cached.clone());
+    }
+
     let read = |path: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let found = files.find(path).ok_or("file not found")?;
         Ok(std::fs::read(found)?)
     };
     let stem = path.strip_suffix(".mdl").unwrap_or(path);
 
-    let data = read(path)?;
+    let data = std::fs::read(&main_path)?;
     let companions = studio::companions(&data)?;
     let textures = if companions.texture_file {
         Some(read(&format!("{stem}t.mdl"))?)
@@ -394,7 +545,16 @@ pub fn read_model(
         .collect::<Result<Vec<_>, _>>()?;
     let group_slices: Vec<&[u8]> = groups.iter().map(Vec::as_slice).collect();
 
-    Ok(studio::parse(&data, textures.as_deref(), &group_slices)?)
+    let model = studio::parse(&data, textures.as_deref(), &group_slices)?;
+    if let Some(key) = cache_key
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() >= MAX_CACHED_MODELS {
+            guard.clear();
+        }
+        guard.insert(key, model.clone());
+    }
+    Ok(model)
 }
 
 fn spawn_one(
@@ -471,8 +631,10 @@ fn spawn_one(
         state,
         gait: None,
         carried: None,
+        worn: Vec::new(),
         transition: None,
         number: None,
+        starts: None,
         view_model: false,
         mirror_view: false,
         render: Render::from_entity(entity),
@@ -522,5 +684,28 @@ impl Random {
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
         (self.0 % limit.max(1) as u32) as i32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posed_bounds_hold_every_turn_of_a_bone() {
+        let turned = |yaw: f32| entity_matrix([100.0, 0.0, 0.0], [0.0, yaw, 0.0]);
+        let vertex = Vec3::new(3.0, 4.0, 0.0);
+        for yaw in [0.0, 33.0, 90.0, 200.0] {
+            let bone = turned(yaw);
+            // The second bone moves nothing, so it does not count.
+            let still = entity_matrix([-500.0; 3], [0.0; 3]);
+            let (mins, maxs) = posed_bounds(&[vertex.length(), 0.0], &[bone, still]);
+
+            let point = Vec3::from_array(
+                bone.map(|[x, y, z, offset]| Vec3::new(x, y, z).dot(vertex) + offset),
+            );
+            assert!(point.cmpge(mins - 1e-3).all() && point.cmple(maxs + 1e-3).all());
+            assert_eq!(mins.x, 95.0);
+        }
     }
 }

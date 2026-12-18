@@ -20,19 +20,23 @@ pub(super) const PAGE_OTHER: usize = 6;
 pub(super) const PREVIEW_ADVANCED: usize = PAGE_OTHER + 5;
 pub(super) const PAGE_GAME: usize = PREVIEW_ADVANCED + 1;
 pub(super) const PREVIEW_CROSSHAIR: usize = PAGE_GAME + 1;
+pub(super) const PAGE_NETWORK: usize = PREVIEW_CROSSHAIR + 1;
 pub(super) const OPTION_TABS: usize = 2800;
-pub(super) const MAIN_PAGES: [usize; 6] = [
+pub(super) const MAIN_PAGES: [usize; 7] = [
     PAGE_MULTIPLAYER,
     PAGE_GAME,
     PAGE_KEYBOARD,
     PAGE_AUDIO,
     PAGE_VIDEO,
+    PAGE_NETWORK,
     PAGE_OTHER,
 ];
-const TAB_WIDTHS: &[f32] = &[92.0, 64.0, 92.0, 64.0, 64.0, 64.0];
+const TAB_WIDTHS: &[f32] = &[92.0, 56.0, 92.0, 56.0, 56.0, 56.0, 56.0];
 pub(super) const OPTION_TAB_LAST: usize = OPTION_TABS + MAIN_PAGES.len() - 1;
 pub(super) const CONTROLS_KEYBOARD_TAB: usize = OPTION_TAB_LAST + 1;
 pub(super) const CONTROLS_MOUSE_TAB: usize = CONTROLS_KEYBOARD_TAB + 1;
+pub(super) const AUDIO_MIXER_TAB: usize = CONTROLS_MOUSE_TAB + 1;
+pub(super) const AUDIO_DEVICES_TAB: usize = AUDIO_MIXER_TAB + 1;
 pub(super) const CONTROLS: usize = 3000;
 pub(super) const EDIT_KEY: usize = 2900;
 pub(super) const ADD_KEY: usize = 2901;
@@ -57,6 +61,9 @@ pub(super) const PLAYBACK_TEST: usize = 2905;
 pub(super) const VOICE_ROWS: usize = CONTROLS + AUDIO.len();
 pub(super) const VIDEO_DISPLAY: usize = 2918;
 pub(super) const VIDEO_DISPLAY_MODE: usize = 2919;
+pub(super) const VIDEO_TEXTURES: usize = 2907;
+/// The values of `gl_hd_textures`, in the order the Video page lists them.
+pub(super) const TEXTURE_SCALES: [&str; 3] = ["0", "2", "4"];
 pub(super) const OTHER_CAT_BASE: usize = 2920;
 pub(super) const OTHER_STARTUP_COMBO: usize = 2925;
 pub(super) const OTHER_CFG_LOAD: usize = 2926;
@@ -80,6 +87,7 @@ pub(super) const OTHER_CFG_IMPORT_FAVS: usize = 2992;
 pub(super) const OTHER_CFG_REMOVE_SRV: usize = 2993;
 pub(super) const OTHER_CFG_SRV_BASE: usize = 2994;
 pub(super) const OTHER_CFG_SRV_LAST: usize = 2999;
+pub(super) const OTHER_BROWSER_COMBO: usize = 3000;
 /// The search box's name in `option_field`; not a setting.
 pub(super) const SEARCH: &str = "_search";
 pub(super) const COMBO_ITEMS: usize = 3100;
@@ -201,6 +209,12 @@ const MOUSE: &[OptionRow] = &[
         None,
         Range(0.2, 20.0, 0.05),
     ),
+    row(
+        "zoom_sensitivity_ratio",
+        i18n::Key::OptionsRowZoomSensitivity,
+        None,
+        Range(0.1, 3.0, 0.05),
+    ),
 ];
 const AUDIO: &[OptionRow] = &[
     row(
@@ -221,13 +235,43 @@ const AUDIO: &[OptionRow] = &[
         Some(i18n::Key::OptionsTipHisound),
         Choice(&["1", "0"]),
     ),
+    row(
+        "snd_weapons",
+        i18n::Key::OptionsRowSndWeapons,
+        Some(i18n::Key::OptionsTipSndWeapons),
+        Range(0.0, 2.0, 0.01),
+    ),
+    row(
+        "snd_footsteps",
+        i18n::Key::OptionsRowSndFootsteps,
+        Some(i18n::Key::OptionsTipSndFootsteps),
+        Range(0.0, 2.0, 0.01),
+    ),
+    row(
+        "snd_radio",
+        i18n::Key::OptionsRowSndRadio,
+        Some(i18n::Key::OptionsTipSndRadio),
+        Range(0.0, 2.0, 0.01),
+    ),
+    row(
+        "snd_server",
+        i18n::Key::OptionsRowSndServer,
+        Some(i18n::Key::OptionsTipSndServer),
+        Range(0.0, 2.0, 0.01),
+    ),
+    row(
+        "snd_other",
+        i18n::Key::OptionsRowSndOther,
+        Some(i18n::Key::OptionsTipSndOther),
+        Range(0.0, 2.0, 0.01),
+    ),
 ];
 const VIDEO: &[OptionRow] = &[
     row_off(
         "vid_renderer",
         i18n::Key::OptionsRowVidRenderer,
         Some(i18n::Key::OptionsTipVidRenderer),
-        Choice(&["wgpu"]),
+        Choice(crate::renderer::BACKEND_CHOICES),
     ),
     row(
         "vid_resolution",
@@ -263,6 +307,12 @@ const VIDEO: &[OptionRow] = &[
         "cl_allowdownload",
         i18n::Key::OptionsRowClAllowdownload,
         Some(i18n::Key::OptionsTipClAllowdownload),
+        Toggle,
+    ),
+    row(
+        "gl_msaa",
+        i18n::Key::OptionsRowGlMsaa,
+        Some(i18n::Key::OptionsTipGlMsaa),
         Toggle,
     ),
 ];
@@ -304,6 +354,9 @@ pub(super) const OTHER_CAT_WINDOWS: usize = 4;
 pub(super) const STARTUP_DIALOGS: &[&str] = &["none", "servers", "console", "options"];
 pub(super) const STARTUP_DIALOG_LABELS: &[&str] =
     &["None (Main Menu)", "Find Servers", "Console", "Options"];
+
+pub(super) const BROWSER_MODES: &[&str] = &["auto", "always", "off"];
+pub(super) const BROWSER_MODE_LABELS: &[&str] = &["On demand", "Always running", "Turned off"];
 
 pub(super) fn startup_dialog_label(value: &str) -> &'static str {
     STARTUP_DIALOGS
@@ -371,25 +424,25 @@ const OTHER: &[OptionRow] = &[
 
 /// Multiplayer Advanced rows. `enabled` marks runtime support.
 pub(super) const ADVANCED_ROWS: &[OptionRow] = &[
-    row_off(
+    row(
         "cl_corpsestay",
         i18n::Key::OptionsRowClCorpsestay,
         None,
         Range(0.0, 600.0, 1.0),
     ),
-    row_off(
+    row(
         "mp_decals",
         i18n::Key::OptionsRowMpDecals,
         None,
         Range(0.0, 4096.0, 1.0),
     ),
-    row_off(
+    row(
         "max_shells",
         i18n::Key::OptionsRowMaxShells,
         None,
         Range(0.0, 500.0, 1.0),
     ),
-    row_off(
+    row(
         "max_smokepuffs",
         i18n::Key::OptionsRowMaxSmokepuffs,
         None,
@@ -425,20 +478,20 @@ pub(super) const ADVANCED_ROWS: &[OptionRow] = &[
         None,
         Toggle,
     ),
-    row_off(
-        "cl_centername",
+    row(
+        "hud_centerid",
         i18n::Key::OptionsRowClCentername,
         None,
         Toggle,
     ),
-    row_off("cl_autohelp", i18n::Key::OptionsRowClAutohelp, None, Toggle),
-    row_off(
+    row("cl_autohelp", i18n::Key::OptionsRowClAutohelp, None, Toggle),
+    row(
         "cl_endgamescreenshot",
         i18n::Key::OptionsRowClEndgamescreenshot,
         None,
         Toggle,
     ),
-    row_off(
+    row(
         "cl_observercrosshair",
         i18n::Key::OptionsRowClObservercrosshair,
         None,
@@ -525,6 +578,7 @@ pub(super) fn frame(
     let labels = MAIN_PAGES.map(|page| match page {
         PAGE_KEYBOARD => catalog.t(i18n::Key::OptionsChoiceControls),
         PAGE_GAME => catalog.t(i18n::Key::OptionsChoiceGame),
+        PAGE_NETWORK => catalog.t(i18n::Key::NetworkTab),
         _ => translated_choice(catalog, PAGES[page]),
     });
     let active_page = if page == PAGE_MOUSE {
@@ -1128,6 +1182,7 @@ pub(super) fn paint_combo_menu(
 
 mod advanced;
 pub(super) mod game;
+pub(super) mod network;
 pub(super) use advanced::Advanced;
 
 pub(super) fn tab_widths(labels: &[&str], width: f32, nominal: &[f32]) -> Vec<f32> {
@@ -1148,6 +1203,9 @@ pub(super) fn tab_widths(labels: &[&str], width: f32, nominal: &[f32]) -> Vec<f3
 
 pub(super) fn translated_choice<'a>(catalog: &'a i18n::Catalog, label: &'a str) -> &'a str {
     match label {
+        "On demand" => catalog.t(i18n::Key::OptionsChoiceOnDemand),
+        "Always running" => catalog.t(i18n::Key::OptionsChoiceAlwaysRunning),
+        "Turned off" => catalog.t(i18n::Key::OptionsChoiceTurnedOff),
         "Multiplayer" => catalog.t(i18n::Key::OptionsChoiceMultiplayer),
         "Keyboard" => catalog.t(i18n::Key::OptionsChoiceKeyboard),
         "Mouse" => catalog.t(i18n::Key::OptionsChoiceMouse),

@@ -54,11 +54,9 @@ pub struct LivePresence<'a> {
     pub server_name: &'a str,
     pub address: &'a str,
     pub map_name: &'a str,
-    pub team_score: (i16, i16),
     pub players: usize,
     pub max_players: usize,
     pub local_team: Option<&'a str>,
-    pub local_kd: Option<(i16, i16)>,
 }
 
 /// User-configurable visibility options for Discord Rich Presence.
@@ -694,11 +692,9 @@ mod tests {
                 server_name: "Classic Public #1",
                 address: "127.0.0.1:27015",
                 map_name: "maps/de_dust2.bsp",
-                team_score: (5, 7),
                 players: 14,
                 max_players: 32,
                 local_team: Some("CT"),
-                local_kd: Some((14, 6)),
             },
             Some(1_700_000_000),
             PresenceOptions::default(),
@@ -720,11 +716,9 @@ mod tests {
                 server_name: "Private Scrim Server",
                 address: "10.0.0.5:27015",
                 map_name: "maps/de_nuke.bsp",
-                team_score: (8, 4),
                 players: 10,
                 max_players: 10,
                 local_team: Some("TERRORIST"),
-                local_kd: Some((9, 3)),
             },
             None,
             PresenceOptions {
@@ -750,11 +744,9 @@ mod tests {
             server_name: "",
             address: "10.0.0.5:27015",
             map_name: "de_dust2",
-            team_score: (0, 0),
             players: 0,
             max_players: 32,
             local_team: Some("TERRORIST"),
-            local_kd: None,
         };
         let t = PresenceSnapshot::live(&info, None, PresenceOptions::default(), catalog);
         assert_eq!(t.small_image.as_deref(), Some("team_t"));
@@ -816,11 +808,9 @@ mod tests {
             server_name: "Public test",
             address: "8.8.8.8:27015",
             map_name: "de_dust2",
-            team_score: (0, 0),
             players: 15,
             max_players: 16,
             local_team: None,
-            local_kd: None,
         };
         let mut opts = PresenceOptions::default();
         let snapshot =

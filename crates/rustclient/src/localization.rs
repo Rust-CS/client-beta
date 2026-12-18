@@ -79,6 +79,27 @@ pub fn load_game_tokens(files: &GameFiles, catalog: &Catalog) -> Localization {
         "RustClient_MotdFallback",
         catalog.t(i18n::Key::HudWelcomePressOkToContinue),
     );
+    language.insert(
+        "RustClient_MotdLoadFailed",
+        catalog.t(i18n::Key::HudMotdLoadFailed),
+    );
+    for (name, key) in [
+        ("RustClient_MotdBack", i18n::Key::HudMotdBack),
+        ("RustClient_MotdForward", i18n::Key::HudMotdForward),
+        ("RustClient_MotdReload", i18n::Key::HudMotdReload),
+        ("RustClient_MotdStop", i18n::Key::HudMotdStop),
+        ("RustClient_MotdCopyUrl", i18n::Key::HudMotdCopyUrl),
+    ] {
+        language.insert(name, catalog.t(key));
+    }
+    language.insert(
+        "RustClient_MotdBrowserOff",
+        catalog.t(i18n::Key::HudMotdBrowserOff),
+    );
+    language.insert(
+        "RustClient_MotdNoBrowser",
+        catalog.t(i18n::Key::HudMotdNoBrowser),
+    );
     language
 }
 

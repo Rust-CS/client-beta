@@ -15,7 +15,8 @@ struct Instance {
     light_color: vec4<f32>,
     // x ambient, y shade, z lambert.
     light: vec4<f32>,
-    // x: the first bone of this instance in `bones`.
+    // x: the first bone of this instance in `bones`. y: how far a glow
+    // shell stands off the model, as float bits, 0 for none.
     bone_base: vec4<u32>,
 }
 
@@ -34,6 +35,8 @@ const MASK_THRESHOLD: f32 = 0.5;
 
 @group(1) @binding(0) var skin: texture_2d<f32>;
 @group(1) @binding(1) var skin_sampler: sampler;
+// The skin's size in the texels its coordinates count.
+@group(1) @binding(2) var<uniform> skin_size: vec4<f32>;
 
 @group(2) @binding(0) var<uniform> instance: Instance;
 
@@ -125,12 +128,15 @@ fn vs_main(
     @location(3) bone_of: vec2<u32>,
     @location(4) flags: u32,
 ) -> VertexOut {
-    let world = bone_transform(bone_of.x, vec4<f32>(position, 1.0));
+    var world = bone_transform(bone_of.x, vec4<f32>(position, 1.0));
     let world_normal = bone_transform(bone_of.y, vec4<f32>(normal, 0.0));
+
+    let shell = bitcast<f32>(instance.bone_base.y);
+    world += world_normal * shell;
 
     var out: VertexOut;
     out.position = frame.view_projection * vec4<f32>(world, 1.0);
-    if (flags & CHROME) != 0u {
+    if (flags & CHROME) != 0u || shell != 0.0 {
         out.texel = chrome_texel(bone_of.y, normal);
     } else {
         out.texel = texel;
@@ -140,7 +146,7 @@ fn vs_main(
 }
 
 fn sample_skin(texel: vec2<f32>) -> vec4<f32> {
-    return textureSample(skin, skin_sampler, texel / vec2<f32>(textureDimensions(skin, 0)));
+    return textureSample(skin, skin_sampler, texel / skin_size.xy);
 }
 
 @fragment

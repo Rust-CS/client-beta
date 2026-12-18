@@ -1,18 +1,52 @@
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::game_files::GameFiles;
 
-/// Default concurrent FastDL HTTP/HTTPS requests (matches NextClient `http_max_active_requests`).
-const MAX_CONCURRENT: usize = 5;
-/// Retries per file on transient network/server errors (matches NextClient `http_max_requests_retries`).
+/// Concurrent FastDL HTTP/HTTPS requests.
+const MAX_CONCURRENT: usize = 10;
+/// Retries per file on transient network/server errors.
 const MAX_RETRIES: u8 = 3;
-const CHUNK_SIZE: usize = 16 * 1024;
+const CHUNK_SIZE: usize = 64 * 1024;
+const MAX_PREALLOC_BYTES: usize = 64 * 1024 * 1024;
+/// Stop probing `.bz2` after this many consecutive `.bz2` 404s with plain 200s and zero `.bz2` hits.
+const BZ2_SKIP_THRESHOLD: u8 = 3;
 const USER_AGENT: &str = "Valve/Steam HTTP Client 1.0 (10)";
+
+#[derive(Default)]
+struct Bz2Probe {
+    hits: AtomicU8,
+    misses: AtomicU8,
+}
+
+impl Bz2Probe {
+    fn should_try_bz2(&self) -> bool {
+        self.hits.load(Ordering::Relaxed) > 0
+            || self.misses.load(Ordering::Relaxed) < BZ2_SKIP_THRESHOLD
+    }
+
+    fn record_bz2_hit(&self) {
+        let _ = self
+            .hits
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_add(1))
+            });
+    }
+
+    fn record_plain_after_bz2_miss(&self) {
+        if self.hits.load(Ordering::Relaxed) == 0 {
+            let _ = self
+                .misses
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_add(1))
+                });
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct FastDlItem {
@@ -28,7 +62,6 @@ pub enum FastDlOutcome {
 
 #[derive(Clone, Debug)]
 pub struct FastDlSnapshot {
-    pub total_files: usize,
     pub remaining_files: usize,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -70,7 +103,7 @@ pub struct FastDlManager {
     tx: mpsc::Sender<WorkerResult>,
     rx: mpsc::Receiver<WorkerResult>,
     cancel: Arc<AtomicBool>,
-    total_files: usize,
+    bz2_probe: Arc<Bz2Probe>,
     total_bytes: u64,
     completed_bytes: u64,
     speed_bps: f64,
@@ -89,11 +122,12 @@ impl FastDlManager {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(30))
+            .max_idle_connections(32)
+            .max_idle_connections_per_host(16)
             .redirects(5)
             .user_agent(USER_AGENT)
             .build();
         let (tx, rx) = mpsc::channel();
-        let total_files = items.len();
         let total_bytes = items.iter().map(|item| item.expected_size).sum();
         let pending = items.into_iter().map(|item| (item, 0)).collect();
         let mut manager = Self {
@@ -104,7 +138,7 @@ impl FastDlManager {
             tx,
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
-            total_files,
+            bz2_probe: Arc::new(Bz2Probe::default()),
             total_bytes,
             completed_bytes: 0,
             speed_bps: 0.0,
@@ -189,7 +223,6 @@ impl FastDlManager {
             }
         });
         FastDlSnapshot {
-            total_files: self.total_files,
             remaining_files,
             downloaded_bytes,
             total_bytes,
@@ -241,6 +274,7 @@ impl FastDlManager {
             let agent = self.agent.clone();
             let tx = self.tx.clone();
             let cancel = Arc::clone(&self.cancel);
+            let bz2_probe = Arc::clone(&self.bz2_probe);
 
             thread::spawn(move || {
                 let outcome = fetch_resource(
@@ -250,6 +284,7 @@ impl FastDlManager {
                     &downloaded,
                     &content_length,
                     &cancel,
+                    &bz2_probe,
                 );
                 let _ = tx.send(WorkerResult {
                     item,
@@ -363,6 +398,26 @@ pub fn format_eta(catalog: &i18n::Catalog, seconds: u64) -> String {
     }
 }
 
+fn resource_candidates(name: &str) -> Vec<String> {
+    let relative = GameFiles::local_resource_path(name)
+        .unwrap_or_else(|| name.replace('\\', "/").trim_start_matches('/').to_string());
+    let mut candidates = vec![relative.clone()];
+    let lower = relative.to_ascii_lowercase();
+    if lower != relative {
+        candidates.push(lower);
+    }
+    let original = name.replace('\\', "/");
+    let trimmed = original.trim_start_matches('/').to_string();
+    if !trimmed.is_empty() && !trimmed.contains("..") && !candidates.iter().any(|c| c == &trimmed) {
+        candidates.push(trimmed.clone());
+        let trimmed_lower = trimmed.to_ascii_lowercase();
+        if !candidates.iter().any(|c| c == &trimmed_lower) {
+            candidates.push(trimmed_lower);
+        }
+    }
+    candidates
+}
+
 fn fetch_resource(
     agent: &ureq::Agent,
     base: &str,
@@ -370,22 +425,20 @@ fn fetch_resource(
     downloaded: &AtomicU64,
     content_length: &AtomicU64,
     cancel: &AtomicBool,
+    bz2_probe: &Bz2Probe,
 ) -> WorkerOutcome {
-    let relative = GameFiles::local_resource_path(name)
-        .unwrap_or_else(|| name.replace('\\', "/").trim_start_matches('/').to_string());
-    let mut candidates = vec![relative.clone()];
-    let original = name.replace('\\', "/");
-    if !original.eq_ignore_ascii_case(&relative) && !original.contains("..") {
-        candidates.push(original.trim_start_matches('/').to_string());
-    }
+    let candidates = resource_candidates(name);
 
     let mut last_error: Option<String> = None;
     let mut saw_missing = false;
+    let try_bz2 = bz2_probe.should_try_bz2();
+    let modes: &[bool] = if try_bz2 { &[true, false] } else { &[false] };
 
     for path in &candidates {
         let encoded = fastdl_encode_path(path);
-        // Try .bz2 first (standard FastDL bandwidth optimization), then plain.
-        for compressed in [true, false] {
+        let mut bz2_missed_here = false;
+        // Try .bz2 first when host supports it, then plain.
+        for &compressed in modes {
             if cancel.load(Ordering::Relaxed) {
                 return WorkerOutcome::RetryableError("cancelled".into());
             }
@@ -400,14 +453,16 @@ fn fetch_resource(
                     let is_html = response
                         .header("Content-Type")
                         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
-                    if let Some(len) = response
+                    let prealloc = response
                         .header("Content-Length")
                         .and_then(|v| v.parse::<u64>().ok())
-                        && len > 0
-                    {
-                        content_length.store(len, Ordering::Relaxed);
-                    }
-                    let mut raw = Vec::new();
+                        .filter(|&len| len > 0)
+                        .map(|len| {
+                            content_length.store(len, Ordering::Relaxed);
+                            (len as usize).min(MAX_PREALLOC_BYTES)
+                        })
+                        .unwrap_or(0);
+                    let mut raw = Vec::with_capacity(prealloc);
                     let mut reader = response.into_reader();
                     let mut buf = [0u8; CHUNK_SIZE];
                     loop {
@@ -432,6 +487,9 @@ fn fetch_resource(
                     }
                     if is_html || looks_like_html_error(name, &raw) {
                         saw_missing = true;
+                        if compressed {
+                            bz2_missed_here = true;
+                        }
                         continue;
                     }
                     if compressed {
@@ -440,23 +498,36 @@ fn fetch_resource(
                             .read_to_end(&mut decoded)
                         {
                             Ok(_) if !decoded.is_empty() => {
+                                bz2_probe.record_bz2_hit();
                                 return WorkerOutcome::Downloaded(decoded);
                             }
-                            Ok(_) => saw_missing = true,
+                            Ok(_) => {
+                                saw_missing = true;
+                                bz2_missed_here = true;
+                            }
                             Err(err) => last_error = Some(format!("bz2 decode: {err}")),
                         }
                     } else {
+                        if bz2_missed_here {
+                            bz2_probe.record_plain_after_bz2_miss();
+                        }
                         return WorkerOutcome::Downloaded(raw);
                     }
                 }
                 Ok(response) if response.status() == 404 => {
                     saw_missing = true;
+                    if compressed {
+                        bz2_missed_here = true;
+                    }
                 }
                 Ok(response) => {
                     last_error = Some(format!("HTTP {}", response.status()));
                 }
                 Err(ureq::Error::Status(404, _)) => {
                     saw_missing = true;
+                    if compressed {
+                        bz2_missed_here = true;
+                    }
                 }
                 Err(ureq::Error::Status(code, _)) => {
                     last_error = Some(format!("HTTP {code}"));
@@ -552,5 +623,35 @@ mod tests {
         assert_eq!(format_eta(ru.active(), 21), "Осталась 21 секунда");
         assert_eq!(format_eta(ru.active(), 2), "Осталось 2 секунды");
         assert_eq!(format_eta(ru.active(), 120), "Осталось 2 минуты");
+    }
+
+    #[test]
+    fn bz2_probe_skips_after_threshold_unless_hit() {
+        let probe = Bz2Probe::default();
+        assert!(probe.should_try_bz2());
+        probe.record_plain_after_bz2_miss();
+        probe.record_plain_after_bz2_miss();
+        assert!(probe.should_try_bz2());
+        probe.record_plain_after_bz2_miss();
+        assert!(!probe.should_try_bz2());
+
+        let with_hit = Bz2Probe::default();
+        with_hit.record_bz2_hit();
+        for _ in 0..5 {
+            with_hit.record_plain_after_bz2_miss();
+        }
+        assert!(with_hit.should_try_bz2());
+    }
+
+    #[test]
+    fn mixed_case_resources_try_both_lowercase_and_original_case() {
+        assert_eq!(
+            resource_candidates("maps/Jb_mini.bsp"),
+            vec!["maps/jb_mini.bsp", "maps/Jb_mini.bsp"]
+        );
+        assert_eq!(
+            resource_candidates("maps/de_dust2.bsp"),
+            vec!["maps/de_dust2.bsp"]
+        );
     }
 }

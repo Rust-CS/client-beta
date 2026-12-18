@@ -3,14 +3,17 @@
 
 use glam::Vec3;
 use protocol::temp_entity::{TempEntity, kind};
+use std::collections::HashMap;
 use studio::Sequence;
 use studio::pose::AnimationState;
 
+use crate::brush_entities::BrushEntities;
 use crate::decals::Decals;
 use crate::dlights::Dlights;
 use crate::game_files::GameFiles;
 use crate::impacts::{Impacts, Material, Materials, WALL_PUFFS};
 use crate::particles::{ParticleVertex, Particles};
+use crate::rain::Rain;
 use crate::render_fx::FxRandom;
 use crate::render_fx::{Render, RenderMode};
 use crate::sound::{ATTENUATION_NORMAL, Sound, channel};
@@ -19,8 +22,9 @@ use crate::sprites::SpriteScene;
 use crate::studio_models::Attachments;
 use crate::studio_models::StudioScene;
 use crate::temp_entities::{Palette, read_palette};
-use crate::temp_models::{BOUNCE_SHELL, BOUNCE_SHOTSHELL, TempModels};
+use crate::temp_models::{BOUNCE_SHELL, BOUNCE_SHOTSHELL, Shatter, TempModels};
 use crate::weapon_events::{EventArgs, PlayerBox, ShellModel};
+use crate::weather::Cover;
 use crate::world_trace::WorldTrace;
 
 /// `TE_EXPLFLAG_NODLIGHTS`.
@@ -34,13 +38,25 @@ pub struct Effects {
     materials: Materials,
     /// The loaded wall puff sprites.
     wall_puffs: Vec<usize>,
+    /// The grenade's clouds, their sprite and that of its later puffs.
+    grenade_smoke: crate::smoke::Smoke,
+    new_round: bool,
+    cloud: Option<usize>,
+    smoke_puffs: Vec<usize>,
+    /// The loaded `sprites/richo1.spr`.
+    pub ricochet: Option<usize>,
     /// The loaded shell models, in `ShellModel::ALL` order.
     shells: [Option<usize>; 3],
     /// The loaded `sprites/muzzleflash1..3.spr`.
     muzzle_flashes: [Option<usize>; 3],
     /// When studio events were last looked for.
     events_at: Option<f32>,
+    /// The start of each entity's animation whose events were played from.
+    seen_starts: HashMap<usize, u32>,
+    /// What the weather does not fall through.
+    cover: Cover,
     particles: Particles,
+    rain: Rain,
     palette: Palette,
     /// Where the view was last drawn from.
     eye: Vec3,
@@ -242,8 +258,12 @@ impl Effects {
         );
         Effects {
             muzzle_flashes,
+            ricochet: sprites.load(files, "sprites/richo1.spr"),
             events_at: None,
+            seen_starts: HashMap::new(),
+            cover: Cover::default(),
             particles: Particles::default(),
+            rain: Rain::load(files, sprites),
             palette,
             eye: Vec3::ZERO,
             sound: None,
@@ -253,6 +273,12 @@ impl Effects {
             impacts: Impacts::default(),
             materials,
             wall_puffs,
+            grenade_smoke: Default::default(),
+            new_round: false,
+            cloud: sprites.load(files, "sprites/gas_puff_01.spr"),
+            smoke_puffs: (1..=4)
+                .filter_map(|index| sprites.load(files, &format!("sprites/black_smoke{index}.spr")))
+                .collect(),
             shells,
             random: FxRandom::default(),
             smoke: Vec::new(),
@@ -260,6 +286,32 @@ impl Effects {
             view_silenced_until: 0.0,
             left_step: false,
         }
+    }
+
+    /// The grenade going off, or with `bparam2` one of the puffs it lets
+    /// out each second after: which way in `fparam`, how fast in `iparam1`.
+    fn smoke_grenade(&mut self, args: &EventArgs, time: f32, sprites: &SpriteScene) {
+        if args.bool_params[1] {
+            let speed = (args.int_params[0] / 100) as f32;
+            let [x, y] = args.float_params;
+            let velocity = Vec3::new(x, y, 0.0) * speed;
+            self.impacts
+                .grenade_smoke(args.origin, velocity, &self.smoke_puffs, sprites);
+        } else {
+            self.grenade_smoke
+                .explode(args.origin, time, &mut self.random);
+            self.note_smoke(args.origin, 4.0, time);
+        }
+    }
+
+    /// Whether a round has started since last asked.
+    pub fn take_new_round(&mut self) -> bool {
+        std::mem::take(&mut self.new_round)
+    }
+
+    /// The game's `gfx/palette.lmp`, for the color numbers in messages.
+    pub fn palette(&self) -> &Palette {
+        &self.palette
     }
 
     /// Register a CS-style opaque smoke volume from `TE_SMOKE` / grenade FX.
@@ -316,6 +368,18 @@ impl Effects {
         time: f32,
         sprites: &SpriteScene,
     ) -> bool {
+        // What the server plays for everyone as a round starts.
+        if script.ends_with("decal_reset.sc") {
+            self.decals.new_round();
+            self.grenade_smoke.clear();
+            self.smoke.clear();
+            self.new_round = true;
+            return false;
+        }
+        if script.ends_with("createsmoke.sc") {
+            self.smoke_grenade(args, time, sprites);
+            return false;
+        }
         let Some(mut shot) =
             crate::weapon_events::fire(script, args, local, world, players, &mut self.random)
         else {
@@ -444,6 +508,21 @@ impl Effects {
             kind::TAR_EXPLOSION => self.particles.tar_explosion(origin, &self.palette, time),
             kind::TELEPORT => self.particles.teleport_splash(origin, &self.palette, time),
             kind::LAVA_SPLASH => self.particles.lava_splash(origin, &self.palette, time),
+            kind::LINE | kind::BOX => {
+                let color = [te.color[0], te.color[1], te.color[2]];
+                if te.kind == kind::LINE {
+                    self.particles.line(origin, end, 2.0, color, time + te.life);
+                } else {
+                    self.particles.outline(origin, end, color, time + te.life);
+                }
+            }
+            kind::SHOW_LINE => self
+                .particles
+                .line(origin, end, 5.0, self.palette[75], time + 30.0),
+            kind::LARGE_FUNNEL => {
+                self.particles
+                    .funnel(origin, te.flags != 0, self.palette[244], time)
+            }
             kind::EXPLOSION_2 => {
                 self.particles
                     .explosion2(origin, te.color[0], te.count, &self.palette, time);
@@ -494,6 +573,54 @@ impl Effects {
             .spawn(model, origin, velocity, yaw, life, bounce, time);
     }
 
+    /// `TE_EXPLODEMODEL` with the server's model loaded as `model`.
+    pub fn explode_model(
+        &mut self,
+        te: &TempEntity,
+        model: usize,
+        studio: &StudioScene,
+        time: f32,
+    ) {
+        let bodies = studio.models[model]
+            .body_parts
+            .first()
+            .map_or(1, |part| part.models.len());
+        self.temp_models.sphere(
+            model,
+            Vec3::from_array(te.origin),
+            te.speed,
+            te.life,
+            te.count.max(0) as usize,
+            bodies,
+            time,
+        );
+    }
+
+    /// `TE_PROJECTILE` with a studio model.
+    pub fn projectile(&mut self, te: &TempEntity, model: usize, time: f32) {
+        self.temp_models.projectile(
+            model,
+            Vec3::from_array(te.origin),
+            Vec3::from_array(te.end),
+            te.life,
+            time,
+        );
+    }
+
+    /// The sound of `TE_ARMOR_RICOCHET`.
+    pub fn ricochet_sound(&mut self, origin: Vec3) {
+        let name = format!("weapons/ric{}.wav", self.random.long(1, 5));
+        self.play(
+            &name,
+            0,
+            channel::AUTO,
+            Some(origin),
+            1.0,
+            ATTENUATION_NORMAL,
+            100,
+        );
+    }
+
     /// Spawns lights from `TE_DYNAMIC_LIGHT`, `TE_ENTITY_LIGHT` and
     /// explosion flashes.
     pub fn temp_lights(&mut self, te: &TempEntity, time: f32) {
@@ -534,9 +661,50 @@ impl Effects {
         }
     }
 
+    /// `mp_decals`, `max_shells` and `max_smokepuffs`.
+    pub fn set_limits(&mut self, decals: usize, shells: usize, puffs: usize) {
+        self.decals.set_mark_limit(decals);
+        self.temp_models.set_shell_limit(shells);
+        self.impacts.set_puff_limit(puffs);
+    }
+
+    pub fn set_weather_cover(&mut self, entities: &BrushEntities) {
+        self.cover.update(entities);
+    }
+
+    pub fn set_weather_amount(&mut self, amount: f32) {
+        self.particles.weather_amount = amount;
+    }
+
     /// CS `ReceiveW` rain/snow around the camera.
-    pub fn weather(&mut self, eye: Vec3, kind: u8, time: f32) {
-        self.particles.weather(eye, kind, time);
+    pub fn weather(&mut self, eye: Vec3, kind: u8, time: f32, world: &WorldTrace) {
+        let cover = &self.cover;
+        let fall = |origin: Vec3, velocity: Vec3| cover.fall(world, origin, velocity);
+        self.particles.weather(eye, kind, time, fall);
+        if kind == 1 {
+            let amount = self.particles.weather_amount;
+            self.rain.spawn(eye, time, amount, world, fall);
+        }
+    }
+
+    /// `TE_BREAKMODEL` with the server's model loaded as `model`.
+    pub fn shatter(&mut self, te: &TempEntity, model: usize, studio: &StudioScene, time: f32) {
+        /// `BREAK_GLASS`.
+        const GLASS: i32 = 1;
+        let pieces = studio.models[model]
+            .body_parts
+            .first()
+            .map_or(1, |part| part.models.len());
+        let shatter = Shatter {
+            center: Vec3::from_array(te.origin),
+            size: Vec3::from_array(te.end),
+            velocity: Vec3::from_array(te.angles),
+            random: te.random,
+            count: usize::try_from(te.count).unwrap_or(0),
+            life: te.life,
+            glass: te.flags & GLASS != 0,
+        };
+        self.temp_models.shatter(&shatter, model, pieces, time);
     }
 
     /// Moves everything on to `time` and puts it into the scenes' lists of
@@ -550,7 +718,14 @@ impl Effects {
         sprites: &mut SpriteScene,
     ) {
         self.impacts.place(time, sprites);
-        self.particles.step(time, gravity);
+        if let Some(cloud) = self.cloud {
+            self.grenade_smoke.place(time, cloud, world, sprites);
+        }
+        self.rain.step(time);
+        self.rain.place(time, sprites);
+        let cover = &self.cover;
+        self.particles
+            .step(time, gravity, |point| cover.open(world, point));
         let mut bounces = Vec::new();
         self.temp_models.step(time, gravity, world, &mut bounces);
         for bounce in bounces {
@@ -707,7 +882,14 @@ impl Effects {
             if sequence.events.is_empty() || time < entity.state.anim_time {
                 continue;
             }
-            let frames = EventFrames::new(sequence, &entity.state, last, time, elapsed);
+            let started = match (entity.number, entity.starts) {
+                (Some(number), Some(starts)) => self
+                    .seen_starts
+                    .insert(number, starts)
+                    .is_some_and(|seen| seen != starts),
+                _ => entity.state.anim_time > last,
+            };
+            let frames = EventFrames::new(sequence, &entity.state, started, time, elapsed);
             for event in &sequence.events {
                 if event.event < CLIENT_EVENTS || !frames.passed(event.frame as f32) {
                     continue;
@@ -806,7 +988,7 @@ impl EventFrames {
     fn new(
         sequence: &Sequence,
         state: &AnimationState,
-        last: f32,
+        started: bool,
         time: f32,
         elapsed: f32,
     ) -> Self {
@@ -814,7 +996,7 @@ impl EventFrames {
         let rate = state.frame_rate * sequence.fps;
         let end = state.frame * final_frame / 256.0 + (time - state.anim_time).max(0.0) * rate;
         let period = (sequence.is_looping() && final_frame > 0.0).then_some(final_frame);
-        let start = if state.anim_time > last && period.is_none() {
+        let start = if started && period.is_none() {
             -f32::EPSILON
         } else {
             end - rate * elapsed

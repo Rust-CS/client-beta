@@ -5,6 +5,7 @@
   <p>
     <a href="https://github.com/Rust-CS/client-beta/actions/workflows/build.yml"><img src="https://github.com/Rust-CS/client-beta/actions/workflows/build.yml/badge.svg?branch=main" alt="Build Linux and Windows"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+    <a href="https://crowdin.com/project/rust-cs"><img src="https://badges.crowdin.net/rust-cs/localized.svg" alt="Crowdin"></a>
   </p>
 </div>
 
@@ -98,3 +99,8 @@ GoldSrc formats and behavior, not as source code to copy.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The server browser shows countries with
+[IP Geolocation by DB-IP](https://db-ip.com) (CC BY 4.0) and flags from
+[flag-icons](https://github.com/lipis/flag-icons) (MIT); see
+[their notes](crates/rustclient/assets/geo/README.md).

@@ -182,6 +182,14 @@ impl WorldTrace {
         self.hull_contents(self.heads[0][0], point)
     }
 
+    /// What brush model `model` at `origin` holds at `point`: `EMPTY`
+    /// outside it, its liquid inside a water entity.
+    pub fn model_point_contents(&self, model: usize, origin: Vec3, point: Vec3) -> i32 {
+        self.heads.get(model).map_or(bsp::contents::EMPTY, |heads| {
+            self.hull_contents(heads[Hull::Point as usize], point - origin)
+        })
+    }
+
     pub fn model_contains(&self, model: usize, hull: Hull, origin: Vec3, point: Vec3) -> bool {
         self.heads.get(model).is_some_and(|heads| {
             self.hull_contents(heads[hull as usize], point - origin) == bsp::contents::SOLID

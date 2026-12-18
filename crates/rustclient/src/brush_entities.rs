@@ -47,6 +47,8 @@ pub struct BrushEntity {
     pub frame: f32,
     /// Left out of the frame: a server did not send it this packet.
     pub hidden: bool,
+    /// Sent with `EF_NODRAW`: in the way but not seen.
+    pub nodraw: bool,
     /// Players collide with it.
     pub solid: bool,
 }
@@ -167,6 +169,7 @@ impl BrushEntities {
                     wave_height: 0.0,
                     frame: 0.0,
                     hidden: true,
+                    nodraw: false,
                     solid: false,
                 }
             })
@@ -186,7 +189,7 @@ impl BrushEntities {
         let mut translucent: Vec<Visible> = Vec::new();
 
         for index in 0..self.list.len() {
-            if self.list[index].hidden {
+            if self.list[index].hidden || self.list[index].nodraw {
                 continue;
             }
             let blend = self.fx_blend(index, seconds, eye, forward);
@@ -433,6 +436,7 @@ fn spawn_one(
             atof(key("frame"))
         },
         hidden: matches!(class_name, "func_ladder" | "func_friction"),
+        nodraw: false,
         // Illusions only show, and water is a volume to swim in.
         solid: !matches!(
             class_name,

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+body{margin:0;padding:24px;background:#111;color:#ffb000;font:20px sans-serif}
+input,button{font:inherit;color:inherit;background:#222;border:1px solid #ffb000;padding:8px 14px;margin:4px 0}
+button:hover{background:#4a3500;cursor:pointer}
+</style>
+<h2 id="i"></h2>
+<p id="g"></p>
+<form id="f"><input id="t" placeholder="Сообщение" autofocus> <button>Сказать в чат</button></form>
+<button onclick="rustclient.command('jointeam 1')">За террористов</button>
+<button onclick="rustclient.command('jointeam 2')">За спецназ</button>
+<button onclick="rustclient.close()">Закрыть</button>
+<script>
+const r = window.rustclient;
+i.textContent = r ? r.info.server + ' · ' + r.info.map : 'Нужен RustClient';
+f.onsubmit = e => { e.preventDefault(); if (t.value) r.command('say ' + t.value); t.value = ''; };
+// Обновляется, пока страница открыта.
+const show = () => {
+  const s = r && r.game;
+  if (!s) return;
+  g.textContent = (s.alive ? `HP ${s.health} · броня ${s.armor}` : 'вы не в игре')
+    + ` · $${s.money} · T ${s.score.t} : ${s.score.ct} CT · игроков ${s.players.length}`;
+};
+addEventListener('rustclient:game', show);
+show();
+</script>

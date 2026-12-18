@@ -131,14 +131,31 @@ impl Atlas {
     }
 }
 
-/// A system font with CJK coverage, asked from fontconfig.
+/// A system font with CJK coverage.
 fn spare_path() -> Option<PathBuf> {
-    let output = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", ":lang=zh-cn"])
-        .output()
-        .ok()?;
-    let path = PathBuf::from(String::from_utf8(output.stdout).ok()?);
-    path.is_file().then_some(path)
+    #[cfg(windows)]
+    {
+        let windir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let fonts = windir.join("Fonts");
+        for file in ["simhei.ttf", "malgun.ttf", "arialuni.ttf"] {
+            let path = fonts.join(file);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", ":lang=zh-cn"])
+            .output()
+            .ok()?;
+        let path = PathBuf::from(String::from_utf8(output.stdout).ok()?);
+        path.is_file().then_some(path)
+    }
 }
 
 pub struct GuiRenderer {

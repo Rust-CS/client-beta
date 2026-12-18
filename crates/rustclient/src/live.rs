@@ -1,5 +1,6 @@
 //! A live session, from the connectionless challenge to regular player commands.
 
+use crate::server_commands::ServerCommand;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::ErrorKind;
@@ -23,9 +24,109 @@ use crate::live_hud::LiveHud;
 use crate::settings::Client as SettingsClient;
 
 const CONNECTIONLESS: [u8; 4] = [255; 4];
-const USERINFO: &str = r"\model\gsg9\topcolor\0\bottomcolor\0\cl_updaterate\60\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\0\_ah\0";
+/// Whether the server's reason says that Steam's own connection to the
+/// player broke, which passes by itself: a game server is told so when the
+/// Steam client loses its servers for a moment.
+fn dropped_for_steam(reason: &str) -> bool {
+    [
+        "Unable to connect to Steam",
+        "Steam connection lost",
+        "No Steam logon",
+    ]
+    .iter()
+    .any(|text| reason.contains(text))
+}
+
+/// The userinfo keys that follow the settings while connected, each with
+/// the setting it takes its value from.
+const USERINFO_KEYS: [(&str, &str); 8] = [
+    ("name", "name"),
+    ("rate", "rate"),
+    ("cl_updaterate", "cl_updaterate"),
+    ("_pw", "_pw"),
+    ("_cl_autowepswitch", "cl_autowepswitch"),
+    ("_ah", "cl_autohelp"),
+    ("cl_lw", "cl_lw"),
+    ("cl_lc", "cl_lc"),
+];
+/// The words of a buy list without its comments, as long as one command
+/// takes.
+fn buy_list(text: &str) -> String {
+    let words = text
+        .lines()
+        .flat_map(|line| {
+            line.split("//")
+                .next()
+                .unwrap_or_default()
+                .split_whitespace()
+        })
+        .map(|word| word.trim_matches('"'))
+        .filter(|word| !word.is_empty() && !word.eq_ignore_ascii_case("ExtraCash"));
+    let mut list = String::new();
+    for word in words {
+        if list.len() + word.len() >= 230 {
+            break;
+        }
+        if !list.is_empty() {
+            list.push(' ');
+        }
+        list.push_str(word);
+    }
+    list
+}
+
+/// This machine or the local network.
+fn local_network(address: SocketAddr) -> bool {
+    match address.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local()
+        }
+    }
+}
+
+/// The fixed userinfo keys with the player's `setinfo` ones over them, kept
+/// within the engine's 256 bytes.
+/// Records that `id` is now in hand.
+fn note_weapon(weapon: &mut Option<u8>, last: &mut Option<u8>, id: u8) {
+    if *weapon != Some(id) {
+        *last = std::mem::replace(weapon, Some(id));
+    }
+}
+
+fn userinfo_fields(custom: &BTreeMap<String, String>, room: usize) -> String {
+    let fields: Vec<_> = USERINFO.split('\\').skip(1).collect();
+    let mut pairs: BTreeMap<&str, &str> = fields
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[key, value]| (key, value))
+        .collect();
+    let mut text = String::new();
+    for (key, value) in custom {
+        if let Some(fixed) = pairs.get_mut(key.as_str()) {
+            *fixed = value;
+        }
+    }
+    for (key, value) in &pairs {
+        text.push_str(&format!("\\{key}\\{value}"));
+    }
+    for (key, value) in custom {
+        let field = format!("\\{key}\\{value}");
+        if !pairs.contains_key(key.as_str()) && text.len() + field.len() <= room {
+            text.push_str(&field);
+        }
+    }
+    text
+}
+
+const USERINFO: &str =
+    r"\model\gsg9\topcolor\0\bottomcolor\0\cl_lw\0\cl_lc\0\cl_dlmax\512\_vgui_menus\1\_ah\0";
 const TIMEOUT: Duration = Duration::from_secs(15);
-const COMMAND_INTERVAL: Duration = Duration::from_millis(16);
+/// Sent packets remembered for timing the server's acknowledgements.
+const SENT_TIMES: usize = 1024;
+/// How fast the interpolation delay changes, seconds per second.
+const INTERP_SLEW: f32 = 0.04;
 const FL_SPECTATOR: i32 = 1 << 26;
 
 /// The game DLL initially reports an intro camera with positive health.
@@ -98,6 +199,10 @@ pub struct Loading {
     pub secondary: Option<SecondaryProgress>,
     /// When present, switches the dialog to `LoadingDialogError.res` (`Disconnected`).
     pub error: Option<String>,
+    /// When true (and no secondary/error), switches the dialog to `LoadingDialogVAC.res`.
+    pub vac_secure: bool,
+    /// The level is being loaded: the screen behind the dialog is black.
+    pub blank: bool,
 }
 
 impl Loading {
@@ -107,27 +212,72 @@ impl Loading {
             fraction: 0.0,
             secondary: None,
             error: Some(message.into()),
+            vac_secure: false,
+            blank: false,
         }
     }
 }
 
-struct WeaponSlot {
-    name: String,
-    slot: u8,
-    position: u8,
-    ammo_type: Option<u8>,
+/// Lit segments of the retail overall bar, which has 21 of them. The values
+/// are the ones the original client shows at each stage.
+fn segments(lit: u8) -> f32 {
+    f32::from(lit) / 21.0
+}
+
+#[derive(Debug, Clone)]
+pub struct WeaponSlot {
+    pub name: String,
+    /// Column of the selection menu, from 0, and row in it.
+    pub slot: u8,
+    pub position: u8,
+    pub ammo_type: Option<u8>,
+    /// The most reserve ammo carried.
+    pub max_ammo: Option<u8>,
+    /// `ITEM_FLAG_*`.
+    pub flags: u8,
+}
+
+/// The weapon id and slot a `WeaponList` user message describes.
+pub fn parse_weapon_list(data: &[u8]) -> Option<(u8, WeaponSlot)> {
+    let end = data.iter().position(|&byte| byte == 0)?;
+    let [ammo1, max1, _, _, slot, position, id, flags] = data[end + 1..] else {
+        return None;
+    };
+    let name = &data[..end];
+    let valid = id < 32
+        // A plugin's own weapon is named by the path of its HUD file, such
+        // as `i18/smoke/weapon_smoke`.
+        && !name.is_empty()
+        && !name.starts_with(b"/")
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-/".contains(byte));
+    valid.then(|| {
+        let weapon = WeaponSlot {
+            name: String::from_utf8_lossy(name).into_owned(),
+            slot,
+            position,
+            ammo_type: (ammo1 != 0xFF).then_some(ammo1),
+            max_ammo: (max1 != 0xFF).then_some(max1),
+            flags,
+        };
+        (id, weapon)
+    })
 }
 
 pub struct Live {
     settings: SettingsClient,
-    userinfo: [String; 3],
+    userinfo: [String; 8],
     address: SocketAddr,
     socket: UdpSocket,
     channel: Channel,
     stage: Stage,
     handshake: Vec<u8>,
+    /// Protocol sent in `connect`: 48, switched to 248 if the server demands it.
+    protocol: i32,
     /// Set once a Steam ticket was attached to the connect packet.
     steam_ticket: bool,
+    vac_secure: bool,
     received_at: Instant,
     sent_at: Option<Instant>,
     pub files: GameFiles,
@@ -146,10 +296,18 @@ pub struct Live {
     join: Join,
     backup: Vec<Fields>,
     weapons: BTreeMap<u8, WeaponSlot>,
-    /// Previous weapon id for `lastinv` / Q.
+    /// The weapon in hand and the one before it, for `lastinv` / Q, as
+    /// `CurWeapon` tells: without `cl_lw` the client data names neither.
+    weapon: Option<u8>,
     last_weapon: Option<u8>,
     /// `svc_setview` entity, when the server overrides the camera target.
     pub view_entity: Option<u16>,
+    /// The server asked for this client's resource list.
+    resources_requested: bool,
+    /// When the map ended, until the screenshot of it is taken.
+    pub intermission: Option<Instant>,
+    /// Set on an HLTV proxy.
+    pub hltv: Option<crate::spectator::Hltv>,
     pub hud: LiveHud,
     pub angle: Option<Vec3>,
     pub data_serial: u64,
@@ -157,6 +315,12 @@ pub struct Live {
     pub snapshots: Vec<(u32, Fields)>,
     pub commands: std::collections::VecDeque<(u32, Input, u8)>,
     check_buy: bool,
+    /// Buttons and the impulse seen since the last command, so that a press
+    /// shorter than the time between commands still reaches the server.
+    latched_buttons: u16,
+    /// Sideways speed the mouse asked for since the last command.
+    mouse_side: f32,
+    latched_impulse: u8,
     purchase_sent: bool,
     purchase_retried: bool,
     money: u32,
@@ -165,12 +329,19 @@ pub struct Live {
     pub weapon_anim: (u8, u8, f32),
     /// Set when the server sends a mid-session `ServerInfo` (map change).
     needs_reconnect: bool,
+    /// The server dropped us because Steam lost sight of this account.
+    pub steam_dropped: bool,
+    /// Set when the server refused the password: whether one was sent.
+    bad_password: Option<bool>,
+    sent_password: bool,
+    /// Where an accepted server `connect` leads.
+    redirect: Option<SocketAddr>,
     /// Local spray WAD ready for `upload "!MD5…"`.
     spray: Option<crate::spray::SprayPackage>,
     /// Peer customizations waiting for a `!MD5…` file transfer: (player, md5).
     pending_custom: Vec<(u8, [u8; 16])>,
     /// Received peer spray WADs keyed by player slot (0-based).
-    pub peer_sprays: BTreeMap<u8, Vec<u8>>,
+    pub peer_sprays: BTreeMap<u8, Arc<[u8]>>,
     pub voice: crate::voice::VoiceChat,
     /// Latest `svc_roomtype` for the audio DSP.
     pub room_type: i16,
@@ -197,6 +368,14 @@ pub struct Live {
     /// Frames where outgoing backlog was seen (choke feel).
     net_choke_hits: u32,
     net_choke_samples: u32,
+    /// (sequence, time) of packets the server has not acknowledged yet.
+    sent_times: std::collections::VecDeque<(u32, Instant)>,
+    /// When the next command is due, at `cl_cmdrate`.
+    next_command: Option<Instant>,
+    /// The part of a millisecond the last command's duration left over.
+    msec_carry: f32,
+    /// When the interpolation delay was last moved.
+    interp_at: Option<Instant>,
 }
 
 impl Live {
@@ -213,6 +392,7 @@ impl Live {
         let socket = UdpSocket::bind(bind)?;
         socket.connect(address)?;
         socket.set_nonblocking(true)?;
+        settings.borrow_mut().net.new_session();
         let mut hud = LiveHud::new(&files);
         hud.sync_language(&files, &settings.borrow().i18n);
         let hostname = Arc::new(Mutex::new(None));
@@ -234,7 +414,9 @@ impl Live {
             channel: Channel::default(),
             stage: Stage::Challenge,
             handshake: b"getchallenge steam\n".to_vec(),
+            protocol: protocol::client::PROTOCOL_VERSION,
             steam_ticket: false,
+            vac_secure: false,
             received_at: Instant::now(),
             sent_at: None,
             hud,
@@ -251,14 +433,21 @@ impl Live {
             join: Join::Briefing,
             backup: Vec::new(),
             weapons: BTreeMap::new(),
+            weapon: None,
             last_weapon: None,
             view_entity: None,
+            hltv: None,
+            intermission: None,
+            resources_requested: false,
             angle: None,
             data_serial: 0,
             shots: 0,
             snapshots: Vec::new(),
             commands: std::collections::VecDeque::new(),
             check_buy: false,
+            latched_buttons: 0,
+            mouse_side: 0.0,
+            latched_impulse: 0,
             purchase_sent: false,
             purchase_retried: false,
             money: 0,
@@ -266,6 +455,10 @@ impl Live {
             bought_ak: false,
             weapon_anim: (0, 0, 0.0),
             needs_reconnect: false,
+            steam_dropped: false,
+            bad_password: None,
+            sent_password: false,
+            redirect: None,
             spray: None,
             pending_custom: Vec::new(),
             peer_sprays: BTreeMap::new(),
@@ -285,6 +478,10 @@ impl Live {
             net_updaterate: 0.0,
             net_choke_hits: 0,
             net_choke_samples: 0,
+            sent_times: Default::default(),
+            next_command: None,
+            msec_carry: 0.0,
+            interp_at: None,
         })
     }
 
@@ -310,10 +507,13 @@ impl Live {
 
     /// Push live net_graph numbers into the HUD for this frame.
     pub fn sync_net_graph(&mut self, mode: u8, fps: f32) {
+        self.hud.net_graph_mode = mode;
+        if mode == 0 {
+            return;
+        }
         let loss = self.net_loss_pct();
         let choke = self.net_choke_pct();
         let last_in = self.net_samples.back().map(|(b, _)| *b).unwrap_or(0);
-        self.hud.net_graph_mode = mode;
         self.hud.net_graph = self.net_samples.iter().copied().collect();
         self.hud.net_latency_ms = self.last_latency_ms;
         self.hud.net_fps = fps;
@@ -322,6 +522,7 @@ impl Live {
         self.hud.net_in_kbs = self.net_in_kbs;
         self.hud.net_out_kbs = self.net_out_kbs;
         self.hud.net_updaterate = self.net_updaterate;
+        self.hud.net_cmdrate = self.settings.borrow().net_value("cl_cmdrate");
         self.hud.net_loss = loss;
         self.hud.net_choke = choke;
     }
@@ -354,8 +555,30 @@ impl Live {
         self.hostname.lock().ok()?.clone()
     }
 
+    /// Buttons seen since the last command, which the next one will carry.
+    pub fn latched_buttons(&self) -> u16 {
+        self.latched_buttons
+    }
+
+    /// How long the command not yet sent has been running, in ms.
+    pub fn unsent_msec(&self) -> u8 {
+        self.sent_at.map_or(0, |at| {
+            (at.elapsed().as_secs_f32() * 1000.0).min(100.0) as u8
+        })
+    }
+
+    /// The server to join when [`Self::needs_reconnect`] is set.
+    pub fn reconnect_target(&self) -> SocketAddr {
+        self.redirect.unwrap_or(self.address)
+    }
+
     pub fn needs_reconnect(&self) -> bool {
         self.needs_reconnect
+    }
+
+    /// Whether the server refused the password, and if one had been sent.
+    pub fn bad_password(&self) -> Option<bool> {
+        self.bad_password
     }
 
     pub fn connected(&self) -> bool {
@@ -366,53 +589,51 @@ impl Live {
         use i18n::{Key, tr};
         let settings = self.settings.borrow();
         let catalog = settings.i18n.active();
-        match self.stage {
+        let mut loading = match self.stage {
             Stage::Challenge => Loading {
                 label: catalog.t(Key::LoadingConnecting).into(),
-                fraction: 0.05,
+                fraction: segments(2),
                 ..Loading::default()
             },
             Stage::Connect => Loading {
                 label: catalog.t(Key::LoadingNegotiating).into(),
-                fraction: 0.15,
+                fraction: segments(3),
                 ..Loading::default()
             },
             Stage::ServerInfo => Loading {
                 label: catalog.t(Key::LoadingServerInfo).into(),
-                fraction: 0.25,
+                fraction: segments(3),
                 ..Loading::default()
             },
             Stage::Resources => Loading {
                 label: catalog.t(Key::LoadingCheckingResources).into(),
-                fraction: 0.35,
+                fraction: segments(3),
                 ..Loading::default()
             },
             Stage::Downloading => {
                 if let Some(fastdl) = &self.fastdl {
                     let snap = fastdl.snapshot();
-                    let total = snap.total_files.max(1);
-                    let done = snap.total_files.saturating_sub(snap.remaining_files);
-                    let fraction = done as f32 / total as f32;
                     let secondary = snap.active_file.as_ref().map(|active| SecondaryProgress {
                         label: active.name.clone(),
                         seconds_remaining: active.seconds_remaining,
                         fraction: active.fraction,
                     });
+                    // Stays in dual mode between files.
+                    let secondary = Some(secondary.unwrap_or_default());
                     Loading {
                         label: crate::fastdl::format_status_line(catalog, &snap),
-                        fraction,
+                        fraction: segments(3),
                         secondary,
-                        error: None,
+                        ..Loading::default()
                     }
                 } else {
                     let remaining = self.download_queue.len();
                     let total = self.download_total.max(1);
                     let done = self.download_total.saturating_sub(remaining);
-                    let fraction = done as f32 / total as f32;
                     let secondary = self.download_queue.front().map(|name| SecondaryProgress {
-                        label: tr!(catalog, Key::LoadingDownloadingFile, name = name),
+                        label: name.clone(),
                         seconds_remaining: None,
-                        fraction: 0.0,
+                        fraction: self.channel.file_progress(),
                     });
                     Loading {
                         label: tr!(
@@ -422,23 +643,30 @@ impl Live {
                             done = done,
                             total = total
                         ),
-                        fraction,
+                        fraction: segments(3),
                         secondary,
-                        error: None,
+                        ..Loading::default()
                     }
                 }
             }
             Stage::Spawn => Loading {
-                label: catalog.t(Key::LoadingWaitingSignon).into(),
-                fraction: 0.85,
+                label: catalog.t(Key::LoadingValidating).into(),
+                fraction: segments(7),
                 ..Loading::default()
             },
             Stage::Joined => Loading {
                 label: catalog.t(Key::LoadingLoadingMap).into(),
-                fraction: 0.95,
+                fraction: segments(12),
                 ..Loading::default()
             },
+        };
+        // After the downloads the retail client loads the level over a black
+        // screen, and only then shows the VAC notice.
+        if matches!(self.stage, Stage::Spawn | Stage::Joined) {
+            loading.blank = true;
+            loading.vac_secure = self.vac_secure;
         }
+        loading
     }
 
     pub fn map(&self) -> Option<&Path> {
@@ -453,14 +681,30 @@ impl Live {
         self.command("ak47")
     }
 
+    /// `autobuy` and `rebuy`: the server buys down the list in the game's
+    /// `autobuy.txt` or `rebuy.txt`.
+    pub fn auto_buy(&mut self, rebuy: bool) -> Result<(), Box<dyn Error>> {
+        let (file, command) = if rebuy {
+            ("rebuy.txt", "cl_setrebuy")
+        } else {
+            ("autobuy.txt", "cl_setautobuy")
+        };
+        let Some(path) = self.files.find(file) else {
+            return Err(format!("{file} not found").into());
+        };
+        let list = buy_list(&std::fs::read_to_string(path)?);
+        self.command(&format!("{command} \"{list}\""))
+    }
+
     pub fn command(&mut self, text: &str) -> Result<(), Box<dyn Error>> {
         if text.contains('\0') || text.len() > 1024 {
             return Err("invalid server command".into());
         }
-        if text.eq_ignore_ascii_case("nightvision") {
-            self.hud.toggle_nightvision();
+        if let Some(hltv) = &mut self.hltv
+            && hltv.command(text)
+        {
+            return Ok(());
         }
-
         let mut message = vec![3];
         message.extend_from_slice(text.as_bytes());
         message.push(0);
@@ -468,80 +712,15 @@ impl Live {
         Ok(())
     }
 
-    /// Resolve the HUD slot to an owned weapon's server command.
-    pub fn select_slot(&mut self, slot: u8, player: &DemoPlayer) -> Result<(), Box<dyn Error>> {
-        let owned = player
-            .client()
-            .client_data()
-            .map_or(0, |data| data.i32("weapons") as u32);
-        let current = player
-            .client()
-            .client_data()
-            .map_or(0, |data| data.i32("m_iId") as u8);
-        let order = |(&id, weapon): (&u8, &WeaponSlot)| (weapon.position, id);
-        let active = self
-            .weapons
-            .get(&current)
-            .filter(|weapon| weapon.slot == slot)
-            .map(|weapon| (weapon.position, current));
-        let available = || {
-            self.weapons
-                .iter()
-                .filter(|&(id, weapon)| weapon.slot == slot && owned & (1 << id) != 0)
-        };
-        let weapon = available()
-            .filter(|&entry| active.is_none_or(|active| order(entry) > active))
-            .min_by_key(|&entry| order(entry))
-            .or_else(|| available().min_by_key(|&entry| order(entry)));
-        if let Some((&id, weapon)) = weapon {
-            if id != current {
-                self.last_weapon = Some(current);
-            }
-            self.command(&weapon.name.clone())
-        } else {
-            self.command(&format!("slot{}", slot + 1))
+    /// Carries out what a key did to the weapon selection menu.
+    pub fn weapon_menu(&mut self, press: crate::weapon_menu::Press) -> Result<(), Box<dyn Error>> {
+        if let Some(sound) = press.sound {
+            self.hud.queue_sound(sound);
         }
-    }
-
-    /// Cycle owned weapons (`invnext` / `invprev`).
-    pub fn cycle_weapon(&mut self, player: &DemoPlayer, next: bool) -> Result<(), Box<dyn Error>> {
-        let owned = player
-            .client()
-            .client_data()
-            .map_or(0, |data| data.i32("weapons") as u32);
-        let current = player
-            .client()
-            .client_data()
-            .map_or(0, |data| data.i32("m_iId") as u8);
-        let mut order: Vec<(u8, u8, u8)> = self
-            .weapons
-            .iter()
-            .filter(|&(id, _)| owned & (1 << id) != 0)
-            .map(|(&id, weapon)| (weapon.slot, weapon.position, id))
-            .collect();
-        order.sort_unstable();
-        if order.is_empty() {
-            return Ok(());
+        match press.command {
+            Some(command) => self.command(&command),
+            None => Ok(()),
         }
-        let index = order
-            .iter()
-            .position(|&(_, _, id)| id == current)
-            .unwrap_or(0);
-        let pick = if next {
-            (index + 1) % order.len()
-        } else {
-            index.checked_sub(1).unwrap_or(order.len() - 1)
-        };
-        let id = order[pick].2;
-        if id == current {
-            return Ok(());
-        }
-        let Some(weapon) = self.weapons.get(&id) else {
-            return Ok(());
-        };
-        let name = weapon.name.clone();
-        self.last_weapon = Some(current);
-        self.command(&name)
     }
 
     /// Switch back to the previous weapon (`lastinv` / Q).
@@ -550,10 +729,7 @@ impl Live {
             .client()
             .client_data()
             .map_or(0, |data| data.i32("weapons") as u32);
-        let current = player
-            .client()
-            .client_data()
-            .map_or(0, |data| data.i32("m_iId") as u8);
+        let current = self.weapon.unwrap_or(0);
         let Some(previous) = self.last_weapon.filter(|&id| id != current) else {
             return Ok(());
         };
@@ -564,46 +740,23 @@ impl Live {
             return Ok(());
         };
         let name = weapon.name.clone();
-        self.last_weapon = Some(current);
         self.command(&name)
     }
 
     fn weapon_list(&mut self, data: &[u8]) {
-        let Some(end) = data.iter().position(|&byte| byte == 0) else {
-            return;
-        };
-        let [ammo1, _, _, _, slot, position, id, _] = data[end + 1..] else {
-            return;
-        };
-        let name = &data[..end];
-        if id < 32
-            && name.starts_with(b"weapon_")
-            && name
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
-            let ammo_type = (ammo1 != 0xFF).then_some(ammo1);
-            let weapon_name = String::from_utf8_lossy(name).into_owned();
-            self.hud.register_weapon(id, &weapon_name, ammo_type);
-            self.hud.set_weapon_meta(id, &weapon_name, ammo_type);
-            self.weapons.insert(
-                id,
-                WeaponSlot {
-                    name: weapon_name,
-                    slot,
-                    position,
-                    ammo_type,
-                },
-            );
+        if let Some((id, weapon)) = parse_weapon_list(data) {
+            self.hud.register_weapon(id, &weapon);
+            self.hud.set_weapon_meta(id, &weapon.name, weapon.ammo_type);
+            self.weapons.insert(id, weapon);
         }
     }
 
-    /// `menuselect N` for the active GoldSrc text menu.
+    /// `menuselect N` for the active GoldSrc text menu, by the key pressed.
     pub fn menuselect(&mut self, digit: u8) -> Result<(), Box<dyn Error>> {
         if !self.hud.menu_accepts(digit) {
             return Ok(());
         }
-        self.command(&format!("menuselect {digit}"))?;
+        self.command(&menuselect_command(digit))?;
         // The menu goes away with the choice; the server sends the next one.
         self.hud.clear_menu();
         if digit != 0 && self.join == Join::Briefing {
@@ -614,6 +767,11 @@ impl Live {
         Ok(())
     }
 
+    /// Adds what the mouse moved under `+strafe` to the next command.
+    pub fn strafe_by_mouse(&mut self, side: f32) {
+        self.mouse_side += side;
+    }
+
     /// Drain incoming packets, then send a command or an acknowledgement
     /// when the command-rate interval expires.
     pub fn poll(
@@ -622,12 +780,24 @@ impl Live {
         seconds: f32,
         mut input: Input,
     ) -> Result<(), Box<dyn Error>> {
+        self.latched_buttons |= input.buttons;
+        if input.impulse != 0 {
+            self.latched_impulse = input.impulse;
+        }
         self.hud
             .sync_language(&self.files, &self.settings.borrow().i18n);
         if self.stage == Stage::Joined {
-            let values = self.userinfo_values();
-            for (index, (key, value)) in ["name", "rate", "_pw"].into_iter().zip(values).enumerate()
             {
+                let totals = self.channel.incoming_stats();
+                let mut settings = self.settings.borrow_mut();
+                let now = Instant::now();
+                settings.net.frame(now, totals);
+                if settings.get("net_auto") == "1" {
+                    settings.net.auto(now, totals);
+                }
+            }
+            let values = self.userinfo_values();
+            for (index, ((key, _), value)) in USERINFO_KEYS.into_iter().zip(values).enumerate() {
                 if self.userinfo[index] != value {
                     self.command(&format!("setinfo \"{key}\" \"{value}\""))?;
                     self.userinfo[index] = value;
@@ -635,7 +805,22 @@ impl Live {
             }
         }
         let now = Instant::now();
-        let mut packet = [0u8; 8192];
+        {
+            let settings = self.settings.borrow();
+            // The engine never interpolates less than one update.
+            let wanted = settings
+                .net_value("ex_interp")
+                .max(1.0 / settings.net_value("cl_updaterate").max(1.0));
+            // Eased, so that the players on screen do not jump.
+            let step = now
+                .duration_since(self.interp_at.unwrap_or(now))
+                .as_secs_f32()
+                * INTERP_SLEW;
+            player.interp += (wanted - player.interp).clamp(-step, step);
+            self.interp_at = Some(now);
+        }
+        // Protocol 248 servers send datagrams up to 16 KiB including the netchan header.
+        let mut packet = [0u8; 17 * 1024];
         for _ in 0..128 {
             match self.socket.recv(&mut packet) {
                 Ok(length) => {
@@ -649,11 +834,12 @@ impl Live {
                     {
                         self.received_at = now;
                         let serial = self.data_serial;
-                        let latency = now
-                            .saturating_duration_since(self.sent_at.unwrap_or(now))
-                            .as_millis()
-                            .min(999) as u16;
-                        self.last_latency_ms = latency;
+                        let round_trip = self.round_trip(received.acknowledged, now);
+                        if let Some(round_trip) = round_trip {
+                            self.last_latency_ms = round_trip.as_millis().min(999) as u16;
+                        }
+                        let latency = self.last_latency_ms;
+                        let chokes = player.client().choke_count;
                         let inbound = (received.message.len()
                             + received.assembled.as_ref().map_or(0, Vec::len))
                             as u16;
@@ -679,6 +865,14 @@ impl Live {
                         self.message(player, &received.message, received.sequence, seconds)?;
                         if let Some(message) = received.assembled {
                             self.message(player, &message, received.sequence, seconds)?;
+                        }
+                        if self.stage == Stage::Joined {
+                            self.settings.borrow_mut().net.packet(
+                                now,
+                                length,
+                                round_trip,
+                                player.client().choke_count != chokes,
+                            );
                         }
                         if received.file_fragment && self.stage == Stage::Downloading {
                             self.download_progress = now;
@@ -744,14 +938,36 @@ impl Live {
             }
             return Ok(());
         }
-        if elapsed < COMMAND_INTERVAL {
+        let interval = {
+            let settings = self.settings.borrow();
+            let rate = if settings.net.probing() {
+                crate::net_analyzer::PROBE_CMDRATE as f32
+            } else {
+                settings.net_value("cl_cmdrate")
+            };
+            Duration::from_secs_f32(1.0 / rate.clamp(10.0, 1000.0))
+        };
+        // A millisecond early is on time: frames do not land on the beat.
+        if self.sent_at.is_some()
+            && self
+                .next_command
+                .is_some_and(|due| now + Duration::from_millis(1) < due)
+        {
             return Ok(());
         }
-        let msec = if self.sent_at.is_none() {
-            COMMAND_INTERVAL.as_millis() as u8
+        self.next_command = Some((self.next_command.unwrap_or(now) + interval).max(now));
+        let total = if self.sent_at.is_none() {
+            interval.as_secs_f32() * 1000.0
         } else {
-            elapsed.as_millis().clamp(1, 100) as u8
+            elapsed.as_secs_f32() * 1000.0 + self.msec_carry
         };
+        let msec = total.clamp(1.0, 100.0) as u8;
+        self.msec_carry = (total - f32::from(msec)).clamp(0.0, 1.0);
+        input.buttons |= std::mem::take(&mut self.latched_buttons);
+        let speed = self.settings.borrow().number("cl_sidespeed").abs();
+        let mouse_side = std::mem::take(&mut self.mouse_side);
+        input.side = (input.side + mouse_side).clamp(-speed, speed);
+        input.impulse = std::mem::take(&mut self.latched_impulse);
         let mut movement = Vec::new();
         if self.stage == Stage::Joined {
             if self.join == Join::Briefing && self.data_serial > 0 {
@@ -784,6 +1000,11 @@ impl Live {
             self.net_choke_hits /= 2;
             self.net_choke_samples /= 2;
         }
+        if self.sent_times.len() == SENT_TIMES {
+            self.sent_times.pop_front();
+        }
+        self.sent_times
+            .push_back((self.channel.outgoing_sequence(), now));
         let packet = self.channel.encode(&movement);
         self.last_out_bytes = packet.len().min(u16::MAX as usize) as u16;
         self.tick_net_rates(0, self.last_out_bytes);
@@ -797,20 +1018,40 @@ impl Live {
         match (reply.first(), self.stage) {
             (Some(b'A'), Stage::Challenge) => {
                 let challenge = crate::steam::Challenge::parse(&text).ok_or("missing challenge")?;
+                self.vac_secure = challenge.secure;
                 println!(
                     "Challenge received (auth {}, secure {})",
                     challenge.auth, challenge.secure
                 );
                 self.userinfo = self.userinfo_values();
-                let [name, rate, pw] = &self.userinfo;
+                let [name, rate, updaterate, pw, autoswitch, autohelp, lw, lc] = &self.userinfo;
                 let pw_field = if pw.is_empty() {
                     String::new()
                 } else {
                     format!("\\_pw\\{pw}")
                 };
+                let password = self
+                    .settings
+                    .borrow()
+                    .server_password(self.address)
+                    .to_owned();
+                self.sent_password = !password.is_empty();
+                let password_field = if password.is_empty() {
+                    String::new()
+                } else {
+                    format!("\\password\\{password}")
+                };
+                let mut custom = self.settings.borrow().userinfo().clone();
+                custom.insert("_cl_autowepswitch".into(), autoswitch.clone());
+                custom.insert("_ah".into(), autohelp.clone());
+                custom.insert("cl_lw".into(), lw.clone());
+                custom.insert("cl_lc".into(), lc.clone());
+                let fields = userinfo_fields(&custom, 160);
+                // The engine reads the number as a signed one; HLTV does not
+                // take it back otherwise.
                 self.handshake = format!(
-                    "connect 48 {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}{pw_field}{USERINFO}\"\n",
-                    challenge.number
+                    "connect {} {} \"\\prot\\3\\unique\\-1\\raw\\steam\\cdkey\\00000000000000000000000000000000\" \"\\name\\{name}\\rate\\{rate}\\cl_updaterate\\{updaterate}{pw_field}{password_field}{fields}\"\n",
+                    self.protocol, challenge.number as i32
                 )
                 .into_bytes();
                 let ticket = if challenge.server_steam_id == 0 && !challenge.secure {
@@ -825,12 +1066,25 @@ impl Live {
                     ) {
                         Ok(ticket) => {
                             self.steam_ticket = true;
+                            // Kick the Steam auth state machine immediately.
+                            crate::steam::run_callbacks();
                             println!("Steam ticket ready ({} bytes)", ticket.len());
                             ticket
                         }
+                        // An id with no universe names no real server, as
+                        // a LAN one behind Reunion answers: without Steam,
+                        // join it as on a classic LAN. Never over the internet.
+                        Err(error)
+                            if !challenge.secure
+                                && challenge.server_steam_id >> 56 == 0
+                                && local_network(self.address) =>
+                        {
+                            println!("Joining without Steam: {error}");
+                            vec![0; 16]
+                        }
                         Err(error) => {
                             return Err(format!(
-                                "Steam auth failed: {error}. Start the Steam client, stay logged in, and ensure a 64-bit Steam API library (libsteam_api.so or steam_api64.dll) is findable (or set RUSTCLIENT_STEAM_API)."
+                                "Steam auth failed: {error}. Start the Steam client and stay logged in. This server needs a Steam ticket and a 64-bit Steam API library: copy steam_api64.dll (Windows) or libsteam_api.so (Linux) from any installed Steam game next to the RustClient executable, or set RUSTCLIENT_STEAM_API to its path."
                             )
                             .into());
                         }
@@ -846,10 +1100,26 @@ impl Live {
                 self.sent_at = None;
                 self.command("new")?;
             }
-            (Some(b'9' | b'l'), Stage::Challenge | Stage::Connect) => {
+            (Some(b'8' | b'9' | b'l'), Stage::Challenge | Stage::Connect) => {
                 if self.steam_ticket {
                     crate::steam::terminate_connection(self.address);
                     self.steam_ticket = false;
+                }
+                // `8` is S2C_BADPASSWORD; some servers only say so in words.
+                if reply.first() == Some(&b'8') || text.contains("BADPASSWORD") {
+                    self.bad_password = Some(self.sent_password);
+                    return Err("Connection rejected: bad server password".into());
+                }
+                // A server with more than 32 slots refuses protocol 48 and names 248: retry once.
+                if self.protocol == protocol::client::PROTOCOL_VERSION
+                    && text.contains(&protocol::client::EXTENDED_PROTOCOL_VERSION.to_string())
+                {
+                    println!("Server requires protocol 248, retrying");
+                    self.protocol = protocol::client::EXTENDED_PROTOCOL_VERSION;
+                    self.handshake = b"getchallenge steam\n".to_vec();
+                    self.stage = Stage::Challenge;
+                    self.sent_at = None;
+                    return Ok(());
                 }
                 return Err(format!(
                     "Connection rejected: {}",
@@ -908,8 +1178,12 @@ impl Live {
                     self.needs_reconnect = true;
                     return Err("mapchange".into());
                 }
+                Event::Intermission => {
+                    self.intermission.get_or_insert_with(Instant::now);
+                }
                 Event::ResourceRequest(count) if self.stage == Stage::Resources => {
-                    self.spawn_count = Some(count)
+                    self.spawn_count = Some(count);
+                    self.resources_requested = true;
                 }
                 Event::ResourceLocation(url) => {
                     if let Some(normalized) = crate::fastdl::normalize_fastdl_url(&url) {
@@ -954,9 +1228,17 @@ impl Live {
                             self.begin_upload(&name)?;
                         }
                     }
-                    let commands = self.settings.borrow_mut().server_text(&text);
-                    for command in commands {
-                        self.command(&command)?;
+                    let actions = self.settings.borrow_mut().server_text(&text, self.address);
+                    for action in actions {
+                        match action {
+                            ServerCommand::Forward(command) => self.command(&command)?,
+                            ServerCommand::Connect(target) => {
+                                self.redirect = Some(target);
+                                self.needs_reconnect = true;
+                                return Err("server redirect".into());
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Event::RoomType(room) => self.room_type = room,
@@ -998,6 +1280,7 @@ impl Live {
                 }
                 Event::CvarQuery { request, name } => self.cvar(request, &name)?,
                 Event::Disconnect(reason) => {
+                    self.steam_dropped = dropped_for_steam(&reason);
                     return Err(format!("LAN disconnected: {reason}").into());
                 }
                 Event::Print(text) => {
@@ -1014,6 +1297,14 @@ impl Live {
                         self.hud.timed_text(text);
                     }
                 }
+                Event::DirectorMessage(message) => self.hud.director_text(message),
+                Event::DirectorTarget(target) => {
+                    if let Some(hltv) = &mut self.hltv
+                        && self.hud.spec_auto_director
+                    {
+                        hltv.target = target;
+                    }
+                }
                 Event::SetAngle(angles) => self.angle = Some(Vec3::from_array(angles)),
                 Event::SetView(entity) => self.view_entity = Some(entity),
                 Event::UserMessage { name, data } if name == "WeaponList" => {
@@ -1022,19 +1313,15 @@ impl Live {
                 Event::UserMessage { name, data } => {
                     // Automated LAN buy-check still auto-picks team/class.
                     let mut auto_menu = false;
-                    if self.check_buy && name == "ShowMenu" {
-                        match data.get(4..) {
-                            Some(b"#Team_Select\0" | b"#Team_Select_Spect\0")
-                                if self.join == Join::Briefing =>
-                            {
+                    if self.check_buy && name == "VGUIMenu" {
+                        match data.first() {
+                            Some(2) if self.join == Join::Briefing => {
                                 self.command("jointeam 1")?;
                                 self.join = Join::TeamRequested;
                                 auto_menu = true;
                                 println!("LAN requested Terrorist");
                             }
-                            Some(b"#CT_Select\0" | b"#Terrorist_Select\0")
-                                if self.join != Join::ClassRequested =>
-                            {
+                            Some(26 | 27) if self.join != Join::ClassRequested => {
                                 self.command("joinclass 1")?;
                                 self.join = Join::ClassRequested;
                                 auto_menu = true;
@@ -1054,6 +1341,7 @@ impl Live {
                         && let [1, id, ..] = data.as_slice()
                         && let Some(weapon) = self.weapons.get(id)
                     {
+                        note_weapon(&mut self.weapon, &mut self.last_weapon, *id);
                         self.hud
                             .set_weapon_meta(*id, &weapon.name, weapon.ammo_type);
                     }
@@ -1063,12 +1351,8 @@ impl Live {
                         && let Some(weapon) = self.weapons.get(&id)
                     {
                         let name = weapon.name.clone();
-                        let current = player
-                            .client()
-                            .client_data()
-                            .map_or(0, |data| data.i32("m_iId") as u8);
+                        let current = self.weapon.unwrap_or(0);
                         if id != current {
-                            self.last_weapon = Some(current);
                             let _ = self.command(&name);
                         }
                     }
@@ -1304,8 +1588,13 @@ impl Live {
         };
         self.spray = crate::spray::package(&self.files, &logo, &color);
         let resources = crate::spray::resource_list(&self.files, &logo, &color);
-        self.channel.queue(&resources)?;
-        if !player.client().consistency.is_empty() {
+        // A game server asks for these. An HLTV proxy does not, knows neither
+        // message and would drop the `spawn` that follows in the same packet.
+        let asked = self.resources_requested;
+        if asked {
+            self.channel.queue(&resources)?;
+        }
+        if asked && !player.client().consistency.is_empty() {
             let response = consistency_response(player.client(), &self.files, count)?;
             self.channel.queue(&response)?;
             println!(
@@ -1355,20 +1644,43 @@ impl Live {
             println!("LAN rejected spray download with MD5 mismatch");
             return;
         }
-        if let Some(index) = self
-            .pending_custom
-            .iter()
-            .position(|(_, hash)| *hash == md5)
-        {
-            let (player, _) = self.pending_custom.remove(index);
-            self.peer_sprays.insert(player, bytes);
+        // Players with the same logo wait for the same file.
+        let wad: Arc<[u8]> = bytes.into();
+        for (player, _) in self.pending_custom.extract_if(.., |(_, hash)| *hash == md5) {
+            self.peer_sprays.insert(player, wad.clone());
             println!("LAN received peer spray for player {player}");
         }
     }
 
-    fn userinfo_values(&self) -> [String; 3] {
+    /// The userinfo the server should have: the settings, or what the
+    /// connection analyzer asks for while it runs.
+    fn userinfo_values(&self) -> [String; 8] {
         let settings = self.settings.borrow();
-        ["name", "rate", "_pw"].map(|key| settings.get(key).to_owned())
+        let mut values = USERINFO_KEYS.map(|(_, setting)| settings.get(setting).to_owned());
+        values[1] = (settings.net_value("rate") as u32).to_string();
+        values[2] = (settings.net_value("cl_updaterate") as u32).to_string();
+        if settings.net.probing() {
+            use crate::net_analyzer::{PROBE_RATE, PROBE_UPDATERATE};
+            let rate = settings.number("rate") as u32;
+            values[1] = rate.max(PROBE_RATE).to_string();
+            values[2] = PROBE_UPDATERATE.to_string();
+        }
+        values
+    }
+
+    /// The time since the packet `acknowledged` left, the first time the
+    /// server acknowledges it.
+    fn round_trip(&mut self, acknowledged: u32, now: Instant) -> Option<Duration> {
+        while let Some(&(sequence, sent)) = self.sent_times.front() {
+            if sequence > acknowledged {
+                break;
+            }
+            self.sent_times.pop_front();
+            if sequence == acknowledged {
+                return Some(now.saturating_duration_since(sent));
+            }
+        }
+        None
     }
 
     /// Sends captured Opus PLC (or legacy Speex) voice frames in `clc_voicedata`
@@ -1389,7 +1701,8 @@ impl Live {
             return;
         }
         crate::voice::set_input_device(&input_dev);
-        let steam_id = crate::steam::current_steam_id();
+        // Without Steam's decoder we are a Speex client to the server.
+        let steam_id = crate::steam::current_steam_id().filter(|_| crate::steam::voice_ready());
         let Some(payload) = self.voice.take_transmit_packet(steam_id, tx_gain) else {
             return;
         };
@@ -1412,7 +1725,19 @@ impl Live {
         let fields = USERINFO.split('\\').skip(1).collect::<Vec<_>>();
         let name = name.to_ascii_lowercase();
         let settings = self.settings.borrow();
-        let value = if name == "_pw" {
+        // The version decides the voice codec on ReVoice servers: one that
+        // answers as the stock client gets Steam voice, which takes Steam to
+        // decode; any other is taken for a Speex client and sends Speex.
+        let value = if name == "sv_version"
+            && crate::steam::voice_ready()
+            && crate::voice::opus_available()
+        {
+            "1.1.2.7/Stdio,48,10211"
+        } else if name == "_pw"
+            || name == "password"
+            || name.starts_with("rcon")
+            || name.starts_with("ui_")
+        {
             ""
         } else if !settings.get(&name).is_empty() {
             settings.get(&name)
@@ -1439,6 +1764,9 @@ impl Live {
         let table = player.client().table("usercmd_t")?;
         let mut current = Fields::default();
         current.set("msec", Value::Integer(i64::from(msec)));
+        // What the server's lag compensation rewinds by.
+        let lerp = (player.interp.min(0.1) * 1000.0).round() as i64;
+        current.set("lerp_msec", Value::Integer(lerp));
         current.set("buttons", Value::Integer(i64::from(input.buttons)));
         current.set("forwardmove", Value::Float(input.forward));
         current.set("sidemove", Value::Float(input.side));
@@ -1588,7 +1916,15 @@ fn consistency_response(
 impl Drop for Live {
     fn drop(&mut self) {
         if !matches!(self.stage, Stage::Challenge | Stage::Connect) {
-            let _ = self.socket.send(&self.channel.encode(b"\x03drop\0"));
+            // Without this the server keeps the player until `sv_timeout`, and
+            // turns the account away if it joins again meanwhile. `drop` is
+            // the game's command for throwing a weapon away. The packet is
+            // unreliable, so it goes three times, as the stock client's does.
+            for _ in 0..3 {
+                let _ = self
+                    .socket
+                    .send(&self.channel.encode(b"\x03dropclient\n\0"));
+            }
         }
         if self.steam_ticket {
             crate::steam::terminate_connection(self.address);
@@ -1597,8 +1933,31 @@ impl Drop for Live {
     }
 }
 
+/// The key 0 is the tenth item: the server drops `menuselect 0`, and what
+/// opened the menu would never hear that it was closed.
+fn menuselect_command(digit: u8) -> String {
+    format!("menuselect {}", if digit == 0 { 10 } else { digit })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_zero_key_chooses_the_tenth_item() {
+        assert_eq!(super::menuselect_command(0), "menuselect 10");
+        assert_eq!(super::menuselect_command(1), "menuselect 1");
+    }
+
+    #[test]
+    fn the_last_weapon_is_the_one_held_before_this_one() {
+        let (mut weapon, mut last) = (None, None);
+        for id in [29, 17, 17] {
+            super::note_weapon(&mut weapon, &mut last, id);
+        }
+        assert_eq!((weapon, last), (Some(17), Some(29)));
+        super::note_weapon(&mut weapon, &mut last, 29);
+        assert_eq!((weapon, last), (Some(29), Some(17)));
+    }
+
     use super::*;
     use protocol::bits::BitReader;
     use protocol::delta::kind;
@@ -1614,6 +1973,74 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_buy_list_is_one_command_of_words() {
+        let text = "// first\nm4a1 // rifle\n\"ak47\"\nExtraCash\nprimammo\n";
+        assert_eq!(buy_list(text), "m4a1 ak47 primammo");
+    }
+
+    #[test]
+    fn setinfo_keys_join_the_connection_userinfo() {
+        let custom = BTreeMap::from([
+            ("model".to_owned(), "vip".to_owned()),
+            ("_cfg".to_owned(), "1".to_owned()),
+        ]);
+        let fields = userinfo_fields(&custom, 160);
+        assert!(fields.contains("\\model\\vip") && fields.ends_with("\\_cfg\\1"));
+        assert_eq!(fields.matches("\\model\\").count(), 1);
+    }
+
+    #[test]
+    fn sends_the_password_and_reports_its_refusal() -> Result<(), Box<dyn Error>> {
+        let server = UdpSocket::bind("127.0.0.1:0")?;
+        server.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let settings = SettingsClient::default();
+        settings
+            .borrow_mut()
+            .set_server_password(server.local_addr()?, "two words");
+        let mut live = Live::connect(
+            server.local_addr()?,
+            GameFiles::for_game_dir(Path::new("/nonexistent/rustclient-password/cstrike")),
+            settings,
+        )?;
+        let mut player = DemoPlayer::live();
+        let mut buf = [0; 2048];
+        let recv = |buf: &mut [u8]| -> std::io::Result<(usize, SocketAddr)> {
+            loop {
+                let (size, from) = server.recv_from(buf)?;
+                if !buf[..size].starts_with(b"\xff\xff\xff\xffTSource Engine Query") {
+                    return Ok((size, from));
+                }
+            }
+        };
+        live.poll(&mut player, 0.0, Input::default())?;
+        server.connect(recv(&mut buf)?.1)?;
+        server.send(b"\xff\xff\xff\xffA00000000 123 3 0 0\n")?;
+        live.poll(&mut player, 0.0, Input::default())?;
+        let size = recv(&mut buf)?.0;
+        assert!(String::from_utf8_lossy(&buf[..size]).contains("\\password\\two words\\"));
+        server.send(b"\xff\xff\xff\xff8BADPASSWORD\0")?;
+        assert!(live.poll(&mut player, 0.0, Input::default()).is_err());
+        assert_eq!(live.bad_password(), Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn only_local_addresses_count_as_the_local_network() {
+        for (address, local) in [
+            ("127.0.0.1:27015", true),
+            ("192.168.1.5:27015", true),
+            ("10.0.0.2:27015", true),
+            ("172.20.0.3:27015", true),
+            ("[::1]:27015", true),
+            ("[::ffff:8.8.8.8]:27015", false),
+            ("8.8.8.8:27015", false),
+            ("172.32.0.1:27015", false),
+        ] {
+            assert_eq!(local_network(address.parse().unwrap()), local, "{address}");
         }
     }
 
@@ -1755,6 +2182,16 @@ mod tests {
         assert_eq!(fields.f32("forwardmove"), 400.0);
         assert_eq!(fields.i32("buttons"), i32::from(button::ATTACK));
         assert_eq!(fields.vec3("viewangles"), [315.0, 90.0, 0.0]);
+
+        // Leaving tells the server, or it would wait for the timeout.
+        drop(live);
+        let size = recv(&mut buf)?.0;
+        let leaving = server_channel.receive(&mut buf[..size])?.unwrap().message;
+        assert!(
+            leaving
+                .windows(13)
+                .any(|window| window == b"\x03dropclient\n\0")
+        );
         Ok(())
     }
 
@@ -1764,6 +2201,13 @@ mod tests {
     ) -> Result<Vec<u8>, protocol::ProtocolError> {
         channel.queue(message)?;
         Ok(channel.encode(&[]))
+    }
+
+    #[test]
+    fn only_a_broken_steam_connection_is_worth_coming_back_after() {
+        assert!(dropped_for_steam("Unable to connect to Steam\n"));
+        assert!(!dropped_for_steam("You have been banned from this server"));
+        assert!(!dropped_for_steam("Kicked by Console"));
     }
 
     #[test]

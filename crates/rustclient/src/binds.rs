@@ -170,11 +170,23 @@ pub fn resolve<'a>(
         .map(|(_, bind)| bind)
 }
 
+/// The commands of a bind: parted at `;`, except inside quotes.
+pub fn commands(action: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    action
+        .split(move |ch| {
+            quoted ^= ch == '"';
+            ch == ';' && !quoted
+        })
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+}
+
 /// The keys physically down and the held actions they started.
 #[derive(Default)]
 pub struct Keys {
     down: BTreeSet<String>,
-    /// Trigger key to its chord and command.
+    /// Trigger key to its chord and the bind's commands.
     held: HashMap<String, (String, String)>,
 }
 
@@ -192,7 +204,7 @@ impl Keys {
         self.held.insert(key.to_ascii_lowercase(), (chord, command));
     }
 
-    /// Releasing any key of a chord ends it. Returns the ended commands.
+    /// Releasing any key of a chord ends it. Returns the ended binds.
     pub fn release(&mut self, key: &str) -> Vec<String> {
         let key = key.to_ascii_lowercase();
         self.down.remove(&key);
@@ -212,12 +224,15 @@ impl Keys {
     }
 
     pub fn held(&self, command: &str) -> bool {
-        self.held.values().any(|(_, held)| held == command)
+        self.held
+            .values()
+            .any(|(_, held)| commands(held).any(|held| held == command))
     }
 
-    pub fn clear(&mut self) {
+    /// Lets go of everything. Returns the ended binds.
+    pub fn clear(&mut self) -> Vec<String> {
         self.down.clear();
-        self.held.clear();
+        self.held.drain().map(|(_, (_, command))| command).collect()
     }
 }
 
@@ -272,6 +287,22 @@ mod tests {
         press(&mut keys, &binds, "keye");
         assert_eq!(keys.release("controlright").len(), 2);
         assert!(!keys.held("+use"));
+    }
+
+    #[test]
+    fn a_bind_of_several_commands_holds_and_ends_all_of_them() {
+        assert_eq!(
+            commands(r#"+a; +b ;say "x;y";"#).collect::<Vec<_>>(),
+            ["+a", "+b", r#"say "x;y""#]
+        );
+        let binds = binds(&[("c", "+jump;+duck")]);
+        let mut keys = Keys::default();
+        press(&mut keys, &binds, "keyc");
+        assert!(keys.held("+jump") && keys.held("+duck"));
+        assert_eq!(keys.release("keyc"), ["+jump;+duck"]);
+        press(&mut keys, &binds, "keyc");
+        assert_eq!(keys.clear(), ["+jump;+duck"]);
+        assert!(!keys.held("+duck"));
     }
 
     #[test]

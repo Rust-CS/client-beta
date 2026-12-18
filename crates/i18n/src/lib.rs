@@ -401,14 +401,15 @@ impl I18n {
             let code = normalize_locale_code(stem);
             let existing = self.locales.get(&code);
             let base = existing.map(|locale| &locale.raw.meta);
-            let overlay = match parse::parse_locale(&text, schema_is_plural, base, Some(code.as_str())) {
-                Ok(r) => r,
-                Err(err) => {
-                    self.warnings
-                        .push(format!("i18n: {}: {err}", path.display()));
-                    continue;
-                }
-            };
+            let overlay =
+                match parse::parse_locale(&text, schema_is_plural, base, Some(code.as_str())) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        self.warnings
+                            .push(format!("i18n: {}: {err}", path.display()));
+                        continue;
+                    }
+                };
             if overlay.meta.code != code {
                 self.warnings.push(format!(
                     "i18n: {}: [meta].code `{}` does not match filename",
@@ -1034,10 +1035,7 @@ ok = "Окей!"
             resolve(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "de:ru:en")]),
             "ru"
         );
-        assert_eq!(
-            resolve(&[("LC_ALL", "C"), ("LANGUAGE", "ru:en")]),
-            "en"
-        );
+        assert_eq!(resolve(&[("LC_ALL", "C"), ("LANGUAGE", "ru:en")]), "en");
     }
 
     #[test]

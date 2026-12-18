@@ -10,7 +10,7 @@ use gui::{
     widgets::{Paint, Role, Widgets},
 };
 
-use super::rect;
+use super::{password::PasswordPrompt, rect};
 use crate::server_browser::{Player, Watch};
 
 pub(super) const SCROLL_IDS: [usize; 3] = [94, 98, 99];
@@ -49,6 +49,8 @@ pub(super) struct GameInfo {
     pub auto_join: bool,
     /// A slot opened while Auto-Retry was waiting.
     pub slot_free: bool,
+    /// The password question on top of this window.
+    pub password: Option<PasswordPrompt>,
     asked: Instant,
 }
 
@@ -65,6 +67,7 @@ impl GameInfo {
             retry: false,
             auto_join: false,
             slot_free: false,
+            password: None,
             asked: Instant::now(),
         })
     }
@@ -85,6 +88,14 @@ impl GameInfo {
             .info
             .as_ref()
             .is_some_and(|(info, _)| info.players >= info.capacity)
+    }
+
+    /// The server says it wants a password.
+    pub fn protected(&self) -> bool {
+        self.watch
+            .info
+            .as_ref()
+            .is_some_and(|(info, _)| info.password)
     }
 
     pub fn toggle_retry(&mut self) {
@@ -252,9 +263,9 @@ impl GameInfo {
             }
         }
         for (id, x, w, label) in [
-            (JOIN, 174.0, 102.0, catalog.t(i18n::Key::ServersJoinGame)),
-            (REFRESH, 282.0, 88.0, catalog.t(i18n::Key::ServersRefresh)),
-            (CLOSE, 376.0, 80.0, catalog.t(i18n::Key::CommonClose)),
+            (JOIN, 172.0, 122.0, catalog.t(i18n::Key::ServersJoinGame)),
+            (REFRESH, 298.0, 90.0, catalog.t(i18n::Key::ServersRefresh)),
+            (CLOSE, 392.0, 76.0, catalog.t(i18n::Key::CommonClose)),
         ] {
             let button = rect(r.x + x, y, w, 24.0);
             ui.button_enabled(id, button, label, false, "", true, id == JOIN);

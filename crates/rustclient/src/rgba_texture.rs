@@ -61,6 +61,15 @@ pub fn upload(
     gpu.create_view(&Default::default())
 }
 
+/// Runs the colors of RGBA texels through the texture gamma table.
+pub fn apply_gamma(pixels: &mut [u8], texture_gamma: &[u8; 256]) {
+    for texel in pixels.as_chunks_mut::<4>().0 {
+        for channel in &mut texel[..3] {
+            *channel = texture_gamma[usize::from(*channel)];
+        }
+    }
+}
+
 /// Halves a level with a box filter; odd edges reuse their last texel.
 fn next_level(pixels: &[u8], [width, height]: [u32; 2]) -> (Vec<u8>, [u32; 2]) {
     let size = [(width / 2).max(1), (height / 2).max(1)];

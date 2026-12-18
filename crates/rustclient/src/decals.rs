@@ -4,26 +4,46 @@
 //! stay in local space as `FDECAL_LOCAL_SPACE` does.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
-use bsp::{Bsp, LIGHTMAP_SCALE, LightmapExtents, Outlines, TexInfo, Wad};
+use bsp::{Bsp, LIGHTMAP_SCALE, LightmapExtents, MipTexture, Outlines, TexInfo, Wad};
 use glam::{Mat4, Vec3};
 use sprite::{Frame, Image, Orientation, Sprite, TextureFormat};
 
-use crate::brush_entities::{BrushEntities, BrushEntity};
+use crate::brush_entities::BrushEntities;
+use crate::frustum::Frustum;
 use crate::game_files::GameFiles;
+use crate::lightmaps::{FaceLight, LightmapAtlas};
+use crate::mesh::normalize;
+use crate::pvs::Pvs;
 use crate::render_fx::{RenderMode, SortKey};
-use crate::sprites::{SpriteDraw, SpriteScene};
+use crate::sprites::{QUAD_UVS, SpriteDraw, SpriteScene};
 use crate::world_trace::{Hull, WorldTrace};
 
 const BULLET_NAMES: [&str; 5] = ["{shot1", "{shot2", "{shot3", "{shot4", "{shot5"];
 const MAX_MARKS: usize = 1024;
 /// Xash `cl_logomaxdim` default: sprays larger than this are scaled down.
 const SPRAY_MAX_DIM: f32 = 192.0;
+/// Logos larger than this come from no game client: the file may hold no
+/// more than about 24 000 texels.
+const PEER_SPRAY_MAX_DIM: u32 = 2048;
 const DEFAULT_SPRAY: &str = "lambda";
 const DEFAULT_SPRAY_COLOR: &str = "Orange";
 /// Xash `DECAL_DISTANCE`: only faces this close to the point receive a stamp.
 const DECAL_DISTANCE: f32 = 4.0;
 const MAX_CLIP_VERTS: usize = 64;
+/// How far marks float off their surface.
+const SURFACE_OFFSET: f32 = 0.06;
+/// How far marks are also drawn toward the eye, as a share of the distance.
+/// The depth buffer's steps grow with the square of the distance, so a fixed
+/// offset alone sinks into the wall far away.
+const EYE_PULL: f32 = 1.0 / 1024.0;
+
+/// Where a mark's corner is drawn: off its surface, then along the line of
+/// sight, which leaves it on the same pixel.
+fn lifted(corner: Vec3, offset: Vec3, eye: Vec3) -> Vec3 {
+    (corner + offset).lerp(eye, EYE_PULL)
+}
 
 const LEFT_EDGE: i32 = 0;
 const RIGHT_EDGE: i32 = 1;
@@ -38,9 +58,18 @@ struct Mark {
     entity: Option<(usize, usize)>,
     /// Player sprays keep a readable upright orientation.
     spray: bool,
-    /// Clipped face polygons in the same space as `center` (local or world).
-    /// Empty means fall back to an unclipped quad.
-    polys: Vec<Vec<ClipVert>>,
+    /// Clipped pieces of faces in the same space as `center` (local or
+    /// world). Empty means fall back to an unclipped quad.
+    quads: Vec<MarkQuad>,
+}
+
+/// A quad of a mark; a triangle repeats its last corner.
+struct MarkQuad {
+    /// The BSP face it lies on.
+    face: u32,
+    corners: [Vec3; 4],
+    uvs: [[f32; 2]; 4],
+    light_uvs: [[f32; 2]; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +80,8 @@ struct ClipVert {
 
 /// One BSP face ready for `R_DecalSurface`-style projection.
 struct DecalFace {
+    /// Its number in the map.
+    face: u32,
     model: usize,
     corners: Vec<Vec3>,
     normal: Vec3,
@@ -58,35 +89,40 @@ struct DecalFace {
     tex_t: [f32; 4],
     texture_mins: [f32; 2],
     extents: [f32; 2],
+    light: FaceLight,
     /// Sky / liquid / special — never receive decals.
     skip: bool,
 }
 
+struct PeerSpray {
+    /// The file it was read from.
+    wad: Arc<[u8]>,
+    /// `None` when there never was a picture in it.
+    model: Option<usize>,
+}
+
+#[derive(Default)]
 pub struct Decals {
     models: HashMap<String, usize>,
     /// World-space stamp size per sprite model index (`bounds` of the sprite).
     sizes: HashMap<usize, [f32; 2]>,
     marks: VecDeque<Mark>,
+    /// `mp_decals`, under the most kept at all.
+    mark_limit: Option<usize>,
     /// Sprite index of the remapped local spray, when one loaded.
     spray_model: Option<usize>,
     spray_key: String,
-    /// Peer sprays by 0-based player slot (`svc_customization` / `TE_PLAYERDECAL`).
-    peer_models: HashMap<u8, usize>,
+    /// Peer sprays by the 0-based player slot of `svc_customization`.
+    peers: HashMap<u8, PeerSpray>,
     /// Faces of every brush model, for Xash-style projection.
     faces: Vec<DecalFace>,
+    /// The size of the lightmap atlas that their `light` points into.
+    light_size: [f32; 2],
 }
 
 impl Decals {
     pub fn load(files: &GameFiles, sprites: &mut SpriteScene) -> Self {
-        let mut decals = Self {
-            models: HashMap::new(),
-            sizes: HashMap::new(),
-            marks: VecDeque::new(),
-            spray_model: None,
-            spray_key: String::new(),
-            peer_models: HashMap::new(),
-            faces: Vec::new(),
-        };
+        let mut decals = Self::default();
         let Some(bytes) = files.find("decals.wad").and_then(|p| std::fs::read(p).ok()) else {
             return decals;
         };
@@ -97,37 +133,15 @@ impl Decals {
             let Some(Ok(texture)) = wad.texture(name) else {
                 continue;
             };
-            let Some(pixels) = texture.pixels else {
+            let Some(sprite) = decal_sprite(texture) else {
                 continue;
-            };
-            let Ok(palette): Result<[[u8; 3]; 256], _> = pixels.palette.try_into() else {
-                continue;
-            };
-            let [indices, ..] = pixels.levels;
-            let [width, height] = [texture.width, texture.height];
-            // GoldSrc decals use the final palette color and index as opacity.
-            // A blue final entry identifies an ordinary masked color decal.
-            let format = if matches!(palette, [.., [0, 0, 255]]) {
-                TextureFormat::AlphaTest
-            } else {
-                TextureFormat::IndexAlpha
             };
             let index = sprites.models.len();
             decals.models.insert(name.to_ascii_lowercase(), index);
-            decals.sizes.insert(index, [width as f32, height as f32]);
-            sprites.models.push(Sprite {
-                orientation: Orientation::Oriented,
-                format,
-                bounds: [width as i32, height as i32],
-                palette,
-                frames: vec![Frame::Single(0)],
-                images: vec![Image {
-                    origin: [-(width as i32) / 2, height as i32 / 2],
-                    width,
-                    height,
-                    pixels: indices,
-                }],
-            });
+            decals
+                .sizes
+                .insert(index, sprite.bounds.map(|side| side as f32));
+            sprites.models.push(sprite);
         }
         decals.ensure_spray(files, sprites, DEFAULT_SPRAY, DEFAULT_SPRAY_COLOR);
         decals
@@ -153,6 +167,7 @@ impl Decals {
                     &tex,
                 );
                 self.faces.push(DecalFace {
+                    face: span.face,
                     model,
                     corners,
                     normal: Vec3::from_array(span.normal),
@@ -167,11 +182,28 @@ impl Decals {
                         (extents.size[0].saturating_sub(1) as f32) * LIGHTMAP_SCALE as f32,
                         (extents.size[1].saturating_sub(1) as f32) * LIGHTMAP_SCALE as f32,
                     ],
+                    light: FaceLight::FullBright,
                     skip: tex.flags & TexInfo::SPECIAL != 0,
                 });
             }
         }
         Ok(())
+    }
+
+    /// Lights the marks as the faces of `outlines` are in `lightmaps`.
+    pub fn bind_light(&mut self, outlines: &Outlines, lightmaps: &LightmapAtlas) {
+        let lights: HashMap<u32, FaceLight> = outlines
+            .faces
+            .iter()
+            .zip(&lightmaps.faces)
+            .map(|(span, &light)| (span.face, light))
+            .collect();
+        self.light_size = [lightmaps.width as f32, lightmaps.height as f32];
+        for face in &mut self.faces {
+            if let Some(&light) = lights.get(&face.face) {
+                face.light = light;
+            }
+        }
     }
 
     /// Loads or refreshes the local spray logo used for `TE_PLAYERDECAL`.
@@ -207,7 +239,7 @@ impl Decals {
         };
         let size = [sprite.bounds[0] as f32, sprite.bounds[1] as f32];
         if let Some(model) = self.spray_model {
-            sprites.models[model] = sprite;
+            sprites.replace(model, sprite);
             self.sizes.insert(model, size);
         } else {
             let index = sprites.models.len();
@@ -218,8 +250,24 @@ impl Decals {
         self.spray_key = key;
     }
 
+    /// Wipes the walls for a new round; sprays stay.
+    pub fn new_round(&mut self) {
+        self.marks.retain(|mark| mark.spray);
+    }
+
+    pub fn set_mark_limit(&mut self, limit: usize) {
+        let limit = limit.min(MAX_MARKS);
+        self.mark_limit = Some(limit);
+        let excess = self.marks.len().saturating_sub(limit);
+        self.marks.drain(..excess);
+    }
+
     fn push(&mut self, mark: Mark) {
-        if self.marks.len() == MAX_MARKS {
+        let limit = self.mark_limit.unwrap_or(MAX_MARKS);
+        if limit == 0 {
+            return;
+        }
+        while self.marks.len() >= limit {
             self.marks.pop_front();
         }
         self.marks.push_back(mark);
@@ -227,14 +275,14 @@ impl Decals {
 
     pub fn bullet(&mut self, index: usize, point: Vec3, normal: Vec3) {
         if let Some(&model) = self.models.get(BULLET_NAMES[index % BULLET_NAMES.len()]) {
-            let polys = self.project(model, point, 0, false);
+            let quads = self.project(model, point, 0, false);
             self.push(Mark {
                 model,
                 center: point,
                 normal,
                 entity: None,
                 spray: false,
-                polys,
+                quads,
             });
         }
     }
@@ -255,21 +303,34 @@ impl Decals {
         }
     }
 
-    /// Install a peer's customization WAD as their spray sprite.
-    pub fn set_peer_spray(&mut self, player: u8, wad: &[u8], sprites: &mut SpriteScene) {
-        let Some(sprite) = spray_from_wad(wad) else {
+    /// Makes a peer's customization WAD their spray, unless it already is.
+    pub fn set_peer_spray(&mut self, player: u8, wad: &Arc<[u8]>, sprites: &mut SpriteScene) {
+        let known = self.peers.get(&player);
+        if known.is_some_and(|peer| Arc::ptr_eq(&peer.wad, wad)) {
             return;
-        };
-        if let Some(&model) = self.peer_models.get(&player) {
-            sprites.models[model] = sprite;
-        } else {
-            let index = sprites.models.len();
-            sprites.models.push(sprite);
-            self.peer_models.insert(player, index);
         }
+        let mut model = known.and_then(|peer| peer.model);
+        if let Some(sprite) = spray_from_wad(wad) {
+            let size = sprite.bounds.map(|side| side as f32);
+            let index = match model {
+                Some(index) => {
+                    sprites.replace(index, sprite);
+                    index
+                }
+                None => {
+                    sprites.models.push(sprite);
+                    sprites.models.len() - 1
+                }
+            };
+            self.sizes.insert(index, size);
+            model = Some(index);
+        }
+        let wad = wad.clone();
+        self.peers.insert(player, PeerSpray { wad, model });
     }
 
-    /// `TE_PLAYERDECAL`: a spray at `origin` on brush `number` for `player`.
+    /// `TE_PLAYERDECAL`: a spray at `origin` on brush `number` for the
+    /// player with the entity number `player`, which counts from one.
     pub fn player(
         &mut self,
         origin: Vec3,
@@ -278,8 +339,10 @@ impl Decals {
         world: &WorldTrace,
         brushes: &BrushEntities,
     ) {
-        let model = self.peer_models.get(&player).copied().or(self.spray_model);
-        let Some(model) = model else {
+        let peer = player
+            .checked_sub(1)
+            .and_then(|slot| self.peers.get(&slot)?.model);
+        let Some(model) = peer.or(self.spray_model) else {
             return;
         };
         if let Some(mark) = self.place_mark(model, origin, number, world, brushes, true) {
@@ -287,33 +350,60 @@ impl Decals {
         }
     }
 
-    pub fn draws<'a>(
-        &'a self,
+    /// Adds the quads of the marks in sight to `out`.
+    pub fn draws(
+        &self,
         eye: Vec3,
-        sprites: &'a SpriteScene,
-        brushes: &'a BrushEntities,
-    ) -> impl Iterator<Item = SpriteDraw> + 'a {
-        self.marks.iter().flat_map(move |mark| {
-            let Some((center, normal)) = world_pose(mark, brushes) else {
-                return Vec::new().into_iter();
+        frustum: &Frustum,
+        pvs: &Pvs,
+        sprites: &SpriteScene,
+        brushes: &BrushEntities,
+        out: &mut Vec<SpriteDraw>,
+    ) {
+        for mark in &self.marks {
+            let mut lit = true;
+            let transform = match mark.entity {
+                None => None,
+                Some((number, model)) => {
+                    let Some(brush) = brushes
+                        .list
+                        .iter()
+                        .find(|b| b.number == number && b.model == model && !b.hidden)
+                    else {
+                        continue;
+                    };
+                    // As the surface under it, see `entity_uniform`.
+                    lit = matches!(
+                        brush.render.mode,
+                        RenderMode::Normal | RenderMode::TransAlpha
+                    );
+                    Some(brush.transform())
+                }
             };
+            let (center, normal) = mark.pose(transform);
             if (eye - center).dot(normal) <= 0.0 {
-                return Vec::new().into_iter();
+                continue;
             }
+
             let mode = RenderMode::TransAlpha;
             let sort = Some(SortKey::new(eye.distance_squared(center), mode));
-            let transform = match mark.entity {
-                None => Mat4::IDENTITY,
-                Some((number, model)) => brushes
-                    .list
-                    .iter()
-                    .find(|b| b.number == number && b.model == model && !b.hidden)
-                    .map(BrushEntity::transform)
-                    .unwrap_or(Mat4::IDENTITY),
+            let mut add = |corners: [Vec3; 4], uvs, light_uvs: Option<_>| {
+                if !frustum.hides(&corners) {
+                    out.push(SpriteDraw {
+                        model: mark.model,
+                        image: 0,
+                        corners,
+                        uvs,
+                        colors: [[1.0; 4]; 4],
+                        light_uvs: light_uvs.filter(|_| lit),
+                        repeat: false,
+                        mode,
+                        sort,
+                    });
+                }
             };
-
-            let mut draws = Vec::new();
-            if mark.polys.is_empty() {
+            let offset = normal * SURFACE_OFFSET;
+            if mark.quads.is_empty() {
                 // Fallback when the map faces were not bound yet.
                 let [width, height] = sprites.models[mark.model].bounds;
                 let (mut width, mut height) = (width as f32, height as f32);
@@ -325,31 +415,40 @@ impl Decals {
                         height *= scale;
                     }
                 }
-                let offset = center + normal * 0.06;
                 let (right, up) = surface_axes(normal, mark.spray);
                 let (r, u) = (right * width * 0.5, up * height * 0.5);
-                draws.push(SpriteDraw {
-                    model: mark.model,
-                    image: 0,
-                    corners: [
-                        offset - r - u,
-                        offset - r + u,
-                        offset + r + u,
-                        offset + r - u,
-                    ],
-                    uvs: [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
-                    colors: [[1.0; 4]; 4],
-                    repeat: false,
-                    mode,
-                    sort,
-                });
-            } else {
-                for poly in &mark.polys {
-                    draws.extend(poly_draws(mark.model, poly, transform, normal, mode, sort));
+                add(
+                    [
+                        center - r - u,
+                        center - r + u,
+                        center + r + u,
+                        center + r - u,
+                    ]
+                    .map(|corner| lifted(corner, offset, eye)),
+                    QUAD_UVS,
+                    None,
+                );
+                continue;
+            }
+            for quad in &mark.quads {
+                let light_uvs = Some(quad.light_uvs);
+                match transform {
+                    // Walls the view leaf cannot see hide their marks.
+                    None if !pvs.face_visible(quad.face as usize) => {}
+                    None => add(
+                        quad.corners.map(|corner| lifted(corner, offset, eye)),
+                        quad.uvs,
+                        light_uvs,
+                    ),
+                    Some(transform) => add(
+                        quad.corners
+                            .map(|corner| lifted(transform.transform_point3(corner), offset, eye)),
+                        quad.uvs,
+                        light_uvs,
+                    ),
                 }
             }
-            draws.into_iter()
-        })
+        }
     }
 
     fn place_mark(
@@ -398,14 +497,14 @@ impl Decals {
 
         let center = hit.end;
         let normal = hit.normal.normalize_or_zero();
-        let polys = self.project(model, center, brush_model, spray);
+        let quads = self.project(model, center, brush_model, spray);
         Some(Mark {
             model,
             center,
             normal,
             entity,
             spray,
-            polys,
+            quads,
         })
     }
 
@@ -416,7 +515,7 @@ impl Decals {
         position: Vec3,
         brush_model: usize,
         spray: bool,
-    ) -> Vec<Vec<ClipVert>> {
+    ) -> Vec<MarkQuad> {
         let Some(&size) = self.sizes.get(&sprite_model) else {
             return Vec::new();
         };
@@ -429,7 +528,7 @@ impl Decals {
                 height *= shrink;
             }
         }
-        let mut polys = Vec::new();
+        let mut quads = Vec::new();
         for face in &self.faces {
             if face.model != brush_model || face.skip || face.corners.is_empty() {
                 continue;
@@ -439,59 +538,42 @@ impl Decals {
                 continue;
             }
             if let Some(poly) = project_face(face, position, width, height, spray) {
-                polys.push(poly);
+                push_quads(&mut quads, face, self.light_size, &poly);
             }
         }
-        polys
+        quads
     }
 }
 
-fn poly_draws(
-    model: usize,
+/// Splits a clipped polygon on `face` into quads: itself when it is one,
+/// otherwise a fan of triangles.
+fn push_quads(
+    quads: &mut Vec<MarkQuad>,
+    face: &DecalFace,
+    light_size: [f32; 2],
     poly: &[ClipVert],
-    transform: Mat4,
-    normal: Vec3,
-    mode: RenderMode,
-    sort: Option<SortKey>,
-) -> Vec<SpriteDraw> {
-    if poly.len() < 3 {
-        return Vec::new();
-    }
-    let offset = |p: Vec3| transform.transform_point3(p) + normal * 0.06;
-    let mut draws = Vec::new();
-    if poly.len() == 4 {
-        draws.push(SpriteDraw {
-            model,
-            image: 0,
-            corners: [
-                offset(poly[0].pos),
-                offset(poly[1].pos),
-                offset(poly[2].pos),
-                offset(poly[3].pos),
-            ],
-            uvs: [poly[0].uv, poly[1].uv, poly[2].uv, poly[3].uv],
-            colors: [[1.0; 4]; 4],
-            repeat: false,
-            mode,
-            sort,
+) {
+    let light_uv = |vert: ClipVert| {
+        let texel = [face.tex_s, face.tex_t].map(|axis| vert.pos.extend(1.0).dot(axis.into()));
+        normalize(face.light.texel(texel), light_size)
+    };
+    let mut push = |verts: [ClipVert; 4]| {
+        quads.push(MarkQuad {
+            face: face.face,
+            corners: verts.map(|vert| vert.pos),
+            uvs: verts.map(|vert| vert.uv),
+            light_uvs: verts.map(light_uv),
         });
-        return draws;
+    };
+    match *poly {
+        [a, b, c, d] => push([a, b, c, d]),
+        [a, ref rest @ ..] => {
+            for pair in rest.windows(2) {
+                push([a, pair[0], pair[1], pair[1]]);
+            }
+        }
+        [] => {}
     }
-    // Triangle fan → degenerate quads (sprite path only draws quads).
-    for i in 1..poly.len() - 1 {
-        let (a, b, c) = (poly[0], poly[i], poly[i + 1]);
-        draws.push(SpriteDraw {
-            model,
-            image: 0,
-            corners: [offset(a.pos), offset(b.pos), offset(c.pos), offset(c.pos)],
-            uvs: [a.uv, b.uv, c.uv, c.uv],
-            colors: [[1.0; 4]; 4],
-            repeat: false,
-            mode,
-            sort,
-        });
-    }
-    draws
 }
 
 /// Xash `R_DecalSurface` AABB reject + `R_DecalVertsClip`.
@@ -644,19 +726,16 @@ fn sh_clip(verts: &[[f32; 5]]) -> Option<Vec<[f32; 5]>> {
     (!d.is_empty()).then_some(d)
 }
 
-fn world_pose(mark: &Mark, brushes: &BrushEntities) -> Option<(Vec3, Vec3)> {
-    match mark.entity {
-        None => Some((mark.center, mark.normal)),
-        Some((number, model)) => {
-            let brush = brushes
-                .list
-                .iter()
-                .find(|b| b.number == number && b.model == model && !b.hidden)?;
-            let transform = brush.transform();
-            Some((
-                transform.transform_point3(mark.center),
-                transform.transform_vector3(mark.normal).normalize_or_zero(),
-            ))
+impl Mark {
+    /// Its center and normal in the world, `transform` being that of the
+    /// brush entity it is on.
+    fn pose(&self, transform: Option<Mat4>) -> (Vec3, Vec3) {
+        match transform {
+            None => (self.center, self.normal),
+            Some(transform) => (
+                transform.transform_point3(self.center),
+                transform.transform_vector3(self.normal).normalize_or_zero(),
+            ),
         }
     }
 }
@@ -687,18 +766,30 @@ fn spray_tint(color: &str) -> [u8; 3] {
     }
 }
 
-/// Decode a packed `tempdecal.wad` customization into an IndexAlpha sprite.
+/// The logo in a `tempdecal.wad`, which any player on the server can send.
 fn spray_from_wad(bytes: &[u8]) -> Option<Sprite> {
-    let wad = Wad::parse(bytes).ok()?;
-    let name = wad.texture_names().next()?;
-    let texture = wad.texture(name)?.ok()?;
+    let texture = Wad::parse(bytes).ok()?.logo()?.ok()?;
+    if texture.width.max(texture.height) > PEER_SPRAY_MAX_DIM {
+        return None;
+    }
+    decal_sprite(texture)
+}
+
+/// GoldSrc decals use the final palette color and the index as opacity. A
+/// blue final entry identifies an ordinary masked color decal.
+pub fn decal_sprite(texture: MipTexture) -> Option<Sprite> {
     let pixels = texture.pixels?;
     let palette: [[u8; 3]; 256] = pixels.palette.try_into().ok()?;
     let [indices, ..] = pixels.levels;
     let [width, height] = [texture.width, texture.height];
+    let format = if palette[255] == [0, 0, 255] {
+        TextureFormat::AlphaTest
+    } else {
+        TextureFormat::IndexAlpha
+    };
     Some(Sprite {
         orientation: Orientation::Oriented,
-        format: TextureFormat::IndexAlpha,
+        format,
         bounds: [width as i32, height as i32],
         palette,
         frames: vec![Frame::Single(0)],
@@ -766,6 +857,33 @@ fn spray_sprite(bytes: &[u8], color: &str) -> Option<Sprite> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brush_entities::BrushEntity;
+
+    #[test]
+    fn a_far_mark_stays_in_front_of_its_wall() {
+        let camera = crate::camera::Camera {
+            origin: Vec3::ZERO,
+            pitch: 0.0,
+            yaw: 0.0,
+            roll: 0.0,
+        };
+        let view = camera.view_projection(16.0 / 9.0, 90.0);
+        for distance in [64.0, 512.0, 2048.0, 8192.0] {
+            // A wall facing the eye, and one seen almost edge on.
+            for normal in [-Vec3::X, Vec3::new(-0.05, 0.0, 1.0).normalize()] {
+                let point = Vec3::new(distance, distance * 0.3, -distance * 0.04);
+                let wall = view.project_point3(point);
+                let mark =
+                    view.project_point3(lifted(point, normal * SURFACE_OFFSET, camera.origin));
+                // At least four of the depth buffer's steps just below 1.0.
+                assert!(
+                    wall.z - mark.z > 2.0 * f32::EPSILON,
+                    "{distance}: {wall} {mark}"
+                );
+                assert!(wall.truncate().distance(mark.truncate()) < 2e-3);
+            }
+        }
+    }
 
     #[test]
     fn surface_axes_are_orthonormal() {
@@ -774,6 +892,86 @@ mod tests {
         assert!((up.length() - 1.0).abs() < 1e-5);
         assert!(right.dot(up).abs() < 1e-5);
         assert!((right.cross(up) - Vec3::Z).length() < 1e-5);
+    }
+
+    #[test]
+    fn a_peer_logo_is_read_once_and_replaced_in_place() {
+        let wad = |width: usize, last: [u8; 3]| -> Arc<[u8]> {
+            let mut palette = [[9; 3]; 256];
+            palette[255] = last;
+            crate::spray::write_wad(width, 16, &vec![7; width * 16], &palette).into()
+        };
+        let mut decals = Decals::default();
+        let mut sprites = SpriteScene::empty();
+
+        let first = wad(16, [200, 0, 0]);
+        for _ in 0..3 {
+            decals.set_peer_spray(4, &first, &mut sprites);
+        }
+        assert_eq!(sprites.models.len(), 1);
+        assert_eq!(sprites.models[0].format, TextureFormat::IndexAlpha);
+        assert!(sprites.take_replaced().is_empty());
+
+        decals.set_peer_spray(4, &wad(32, [0, 0, 255]), &mut sprites);
+        assert_eq!(sprites.models.len(), 1);
+        assert_eq!(sprites.models[0].format, TextureFormat::AlphaTest);
+        assert_eq!(decals.sizes[&0], [32.0, 16.0]);
+        assert_eq!(sprites.take_replaced(), [0]);
+
+        // A broken file keeps the last good logo.
+        let broken: Arc<[u8]> = vec![0; 8].into();
+        decals.set_peer_spray(4, &broken, &mut sprites);
+        assert_eq!(decals.peers[&4].model, Some(0));
+        assert!(sprites.take_replaced().is_empty());
+    }
+
+    #[test]
+    fn a_clipped_polygon_splits_into_a_fan() {
+        let vert = |x: f32| ClipVert {
+            pos: Vec3::X * x,
+            uv: [x, 0.0],
+        };
+        let face = DecalFace {
+            face: 7,
+            model: 0,
+            corners: Vec::new(),
+            normal: Vec3::Z,
+            tex_s: [1.0, 0.0, 0.0, 0.0],
+            tex_t: [0.0, 1.0, 0.0, 0.0],
+            texture_mins: [0.0; 2],
+            extents: [16.0; 2],
+            light: FaceLight::Lightmap {
+                origin: [10, 20],
+                extents: LightmapExtents {
+                    texture_mins: [0, 0],
+                    size: [2, 2],
+                },
+                styles: [0, 255, 255, 255],
+            },
+            skip: false,
+        };
+        let corners = |count: usize| {
+            let poly: Vec<ClipVert> = (0..count).map(|index| vert(index as f32)).collect();
+            let mut quads = Vec::new();
+            push_quads(&mut quads, &face, [100.0; 2], &poly);
+            for quad in &quads {
+                assert_eq!(quad.face, 7);
+                // A lightmap sample every 16 units, read at its center.
+                for (corner, [u, v]) in quad.corners.iter().zip(quad.light_uvs) {
+                    assert!((u * 100.0 - (10.5 + corner.x / 16.0)).abs() < 1e-4);
+                    assert!((v * 100.0 - 20.5).abs() < 1e-4);
+                }
+            }
+            quads
+                .iter()
+                .map(|quad| quad.corners.map(|corner| corner.x as u32))
+                .collect::<Vec<_>>()
+        };
+
+        assert!(corners(2).is_empty());
+        assert_eq!(corners(3), [[0, 1, 2, 2]]);
+        assert_eq!(corners(4), [[0, 1, 2, 3]]);
+        assert_eq!(corners(5), [[0, 1, 2, 2], [0, 2, 3, 3], [0, 3, 4, 4]]);
     }
 
     #[test]
@@ -803,17 +1001,16 @@ mod tests {
     }
 
     #[test]
-    fn world_pose_follows_yawed_brush() {
+    fn pose_follows_yawed_brush() {
         let mark = Mark {
             model: 0,
             center: Vec3::X,
             normal: Vec3::Z,
             entity: Some((1, 0)),
             spray: false,
-            polys: Vec::new(),
+            quads: Vec::new(),
         };
-        let mut entities = BrushEntities::spawn(&[], &[]);
-        entities.list.push(BrushEntity {
+        let brush = BrushEntity {
             number: 1,
             model: 0,
             classname: "func_door".into(),
@@ -829,9 +1026,10 @@ mod tests {
             frame: 0.0,
             wave_height: 0.0,
             hidden: false,
+            nodraw: false,
             solid: true,
-        });
-        let (center, normal) = world_pose(&mark, &entities).unwrap();
+        };
+        let (center, normal) = mark.pose(Some(brush.transform()));
         assert!((center - Vec3::new(10.0, 1.0, 0.0)).length() < 1e-4);
         assert!((normal - Vec3::Z).length() < 1e-4);
     }

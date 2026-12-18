@@ -39,6 +39,11 @@ pub struct EntityState {
     pub weapon_model: i32,
     pub gait_sequence: i32,
     pub use_hull: i32,
+    /// `pev->gravity` of a player; 0 when the server sends none.
+    pub gravity: f32,
+    /// The entity's box around its origin.
+    pub mins: [f32; 3],
+    pub maxs: [f32; 3],
 }
 
 /// `name[index]` as its name and index; other names with no index.
@@ -93,6 +98,9 @@ impl DeltaTarget for EntityState {
             "weaponmodel" => self.weapon_model = int,
             "gaitsequence" => self.gait_sequence = int,
             "usehull" => self.use_hull = int,
+            "gravity" => self.gravity = float,
+            "mins" => set_in(&mut self.mins, index, float),
+            "maxs" => set_in(&mut self.maxs, index, float),
             _ => {}
         }
     }

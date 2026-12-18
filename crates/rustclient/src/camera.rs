@@ -8,6 +8,7 @@ const PITCH_LIMIT: f32 = 89.0;
 /// A free-flying camera in GoldSrc world space: X forward at yaw 0, Y left,
 /// Z up. Angles are in degrees, and a positive pitch looks down, as in the
 /// engine.
+#[derive(Clone, Copy)]
 pub struct Camera {
     pub origin: Vec3,
     pub pitch: f32,

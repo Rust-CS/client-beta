@@ -1,26 +1,54 @@
 //! Text notifications, chat, scoreboard and the classic CS 1.6 play HUD.
 
+use crate::render_fx::FxRandom;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use protocol::client::Client;
 use protocol::temp_entity::TextMessage;
 
+use crate::camera::Camera;
 use crate::demo_player::info_value;
 use crate::game_files::GameFiles;
-use crate::hud::{HudRect, chat_font_height, chat_text, chat_text_width, number, text, text_width};
+use crate::hud::{
+    HudRect, chat_font_height, chat_text, chat_text_width, glow_text, message_font_height, number,
+    text, text_width,
+};
 use crate::hud_sprites::HudSprites;
 use crate::kill_feed::{
     self, CustomIcon, DeathNotice, MAX_NOTICES, NOTICE_SECONDS, parse_death, rarity,
 };
+use crate::live::WeaponSlot;
 use crate::overview::Overview;
+use crate::weapon_menu::{WeaponMenu, sprite_key};
+use glam::Vec3;
 
+/// How often the Geiger counter may click; the stock HUD tries each frame.
+const GEIGER_TICK: Duration = Duration::from_millis(10);
+/// For a range above the first number: the chance in 128 of each of two
+/// throws, the loudness and how many samples are picked from.
+const GEIGER: [(u16, i32, f32, u8); 12] = [
+    (800, 0, 0.0, 2),
+    (600, 2, 0.4, 2),
+    (500, 4, 0.5, 2),
+    (400, 8, 0.6, 3),
+    (300, 8, 0.7, 3),
+    (200, 28, 0.78, 3),
+    (150, 40, 0.8, 3),
+    (100, 60, 0.85, 3),
+    (75, 80, 0.9, 3),
+    (50, 90, 0.95, 2),
+    (25, 95, 1.0, 2),
+    (0, 95, 1.0, 2),
+];
 const HIDE_WEAPONS: u8 = 1 << 0;
 const HIDE_ALL: u8 = 1 << 2;
 const HIDE_HEALTH: u8 = 1 << 3;
 const HIDE_TIMER: u8 = 1 << 4;
 const HIDE_MONEY: u8 = 1 << 5;
 const HIDE_CROSSHAIR: u8 = 1 << 6;
+/// Scout, SG 550, AWP and G3SG1: no crosshair without the scope either.
+const SNIPER_RIFLES: [u8; 4] = [3, 13, 18, 24];
 
 const ITEM_NIGHTVISION: u8 = 1 << 0;
 const ITEM_DEFUSER: u8 = 1 << 1;
@@ -28,6 +56,10 @@ const ITEM_DEFUSER: u8 = 1 << 1;
 /// The play HUD is drawn pixel for pixel, as the 640 sprites are on any
 /// screen at least that wide.
 const SPRITE_SCALE: f32 = 1.0;
+/// How far under the middle of the screen the plant/defuse bar starts, in
+/// pixels at any resolution.
+const BAR_BELOW_CENTER: f32 = 64.0;
+const BAR_FRAME_ALPHA: f32 = 0.32;
 /// `text` scale for messages and menus over the play HUD (14 px).
 const TEXT_SCALE: f32 = 1.3;
 /// `hud_drawhistory_time`.
@@ -54,6 +86,14 @@ const CHAT_COLOR_TEAM_SPEC: [f32; 4] = [204.0 / 255.0, 204.0 / 255.0, 204.0 / 25
 const CHAT_MARGIN_X: f32 = 10.0;
 /// `MAX_LINES` in CS 1.6 `CHudSayText`.
 const CHAT_MAX_LINES: usize = 5;
+/// `MAX_STATUSBAR_LINES` and `MAX_STATUSBAR_VALUES`.
+const STATUS_LINES: usize = 2;
+const STATUS_VALUES: usize = 8;
+
+/// Where the status bar's first line starts: `YRES(36)` and 4 above the bottom.
+fn status_bar_top(height: f32) -> f32 {
+    height - height * (36.0 / 480.0) - 4.0 - chat_font_height(height)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct ChatSegment {
@@ -65,6 +105,130 @@ struct Notice {
     text: String,
     segments: Vec<ChatSegment>,
     expires: Instant,
+}
+
+/// Draws a GoldSrc `client_textmessage` the way the stock `CHudMessage` does, with the
+/// engine font and additive blending: effect 0 fades in, holds and fades out; effect 1
+/// is the same with an occasional whole-message flicker in the second color; effect 2
+/// writes the text out one character per `fade_in` seconds, each character cooling from
+/// the second color to the first over `effect_time`.
+fn draw_text_message(
+    rects: &mut Vec<HudRect>,
+    message: &TextMessage,
+    text: &str,
+    size: [f32; 2],
+    px: f32,
+    t: f32,
+    flicker: bool,
+) {
+    let base = message.color.map(|n| f32::from(n) / 255.0);
+    let high = message.highlight.map(|n| f32::from(n) / 255.0);
+    let lines: Vec<&str> = text.lines().collect();
+    let widths: Vec<f32> = lines.iter().map(|l| chat_text_width(l, px)).collect();
+    let total_width = widths.iter().copied().fold(0.0, f32::max);
+    let total_height = lines.len() as f32 * px;
+    let [mx, my] = message.position;
+
+    let y0 = if my == -1.0 {
+        (size[1] - total_height) * 0.5
+    } else if my < 0.0 {
+        (1.0 + my) * size[1] - total_height
+    } else {
+        my * size[1]
+    }
+    .min(size[1] - total_height)
+    .max(0.0);
+
+    let chars = text.chars().count() as f32;
+    let (fade_time, blend_all) = match message.effect {
+        2 => {
+            let fade_time = message.fade_in * chars + message.hold;
+            let blend = if t > fade_time && message.fade_out > 0.0 {
+                (t - fade_time) / message.fade_out
+            } else {
+                0.0
+            };
+            (fade_time, blend)
+        }
+        _ => {
+            let fade_time = message.fade_in + message.hold;
+            let blend = if t < message.fade_in {
+                (message.fade_in - t) / message.fade_in
+            } else if t > fade_time {
+                if message.fade_out > 0.0 {
+                    (t - fade_time) / message.fade_out
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
+            (fade_time, blend)
+        }
+    };
+    let scale = |color: [f32; 4], blend: f32| {
+        let k = 1.0 - blend.clamp(0.0, 1.0);
+        [color[0] * k, color[1] * k, color[2] * k, 1.0]
+    };
+
+    let mut char_time = 0.0f32;
+    for (row, line) in lines.iter().enumerate() {
+        let width = widths[row];
+        let x = if mx == -1.0 {
+            (size[0] - width) * 0.5
+        } else if mx < 0.0 {
+            (1.0 + mx) * size[0] - total_width
+        } else {
+            mx * size[0]
+        };
+        let mut pen = x.min(size[0] - width).max(0.0);
+        let y = (y0 + row as f32 * px).round();
+        for ch in line.chars() {
+            let mut buf = [0u8; 4];
+            let glyph = ch.encode_utf8(&mut buf);
+            let advance = chat_text_width(glyph, px);
+            let color = match message.effect {
+                2 => {
+                    char_time += message.fade_in;
+                    if char_time > t {
+                        None
+                    } else if t > fade_time {
+                        Some(scale(base, blend_all))
+                    } else {
+                        let delta = t - char_time;
+                        if delta > message.effect_time {
+                            Some(base)
+                        } else {
+                            // Second color cooling into the first.
+                            let k = if message.effect_time > 0.0 {
+                                (delta / message.effect_time).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            Some([
+                                high[0] * (1.0 - k) + base[0] * k,
+                                high[1] * (1.0 - k) + base[1] * k,
+                                high[2] * (1.0 - k) + base[2] * k,
+                                1.0,
+                            ])
+                        }
+                    }
+                }
+                _ => Some(scale(base, blend_all)),
+            };
+            let start = rects.len();
+            if let Some(color) = color {
+                glow_text(rects, glyph, [pen, y], px, color);
+            }
+            if message.effect == 1 && flicker {
+                glow_text(rects, glyph, [pen, y], px, [high[0], high[1], high[2], 1.0]);
+            }
+            for rect in &mut rects[start..] {
+                rect.additive = true;
+            }
+            pen += advance;
+        }
+    }
 }
 
 fn parse_chat_segments(raw: &str, team_color: [f32; 4]) -> (String, Vec<ChatSegment>) {
@@ -138,6 +302,40 @@ struct Score {
     money: Option<i32>,
 }
 
+/// Where the map views show the watched player's world: left, top, width
+/// and height, in whole pixels.
+pub fn spectator_inset_rect(size: [f32; 2]) -> [f32; 4] {
+    let height = (size[1] * 0.32).round();
+    [
+        (size[1] * 0.02).round(),
+        (size[1] * 0.16).round(),
+        (height * 4.0 / 3.0).round().min(size[0] * 0.5),
+        height,
+    ]
+}
+
+/// A mark on the spectator's map.
+pub struct OverviewBlip {
+    pub position: [f32; 2],
+    /// 0 terrorist, 1 counter-terrorist, 2 the bomb, 3 a hostage.
+    pub kind: u8,
+    pub is_target: bool,
+    /// Written under a player with `spec_drawnames`.
+    pub name: Option<String>,
+}
+
+impl OverviewBlip {
+    /// The bomb or a hostage.
+    pub fn object(position: [f32; 2], kind: u8) -> Self {
+        Self {
+            position,
+            kind,
+            is_target: false,
+            name: None,
+        }
+    }
+}
+
 /// Classic GoldSrc center/left text menu from `ShowMenu`.
 #[derive(Clone)]
 pub struct ServerMenu {
@@ -183,12 +381,6 @@ struct ScreenFade {
     modulate: bool,
 }
 
-struct DamageMark {
-    /// Direction of the hit relative to view yaw, radians in [-pi, pi].
-    yaw: f32,
-    expires: Instant,
-}
-
 struct ScreenShake {
     started: Instant,
     duration: Duration,
@@ -220,11 +412,17 @@ pub struct LiveHud {
     sentences: HashMap<String, String>,
     feed: VecDeque<Notice>,
     center: Option<Notice>,
-    channels: BTreeMap<u8, (TextMessage, Notice)>,
+    channels: BTreeMap<u8, (TextMessage, Notice, Instant)>,
+    /// Next DHUD slot; director messages carry no channel, so they rotate over several.
+    dhud_next: u8,
     scores: BTreeMap<u8, Score>,
     pub chat: Option<String>,
     /// When true, Enter sends `say_team` instead of `say`.
     pub chat_team: bool,
+    /// The command the typed line is for, when it is not chat.
+    pub chat_to: Option<String>,
+    /// The server named that command, so the line stays out of the console.
+    pub chat_from_server: bool,
     pub scoreboard: bool,
     avatars: AvatarAtlas,
     money: i32,
@@ -244,25 +442,30 @@ pub struct LiveHud {
     /// Bare weapon stem for ammo icon lookup (`ak47` → `ammo_ak47`).
     weapon_key: String,
     /// `WeaponList` by id: bare name and ammo type.
-    arsenal: BTreeMap<u8, (String, Option<u8>)>,
+    pub weapon_menu: WeaponMenu,
+    /// A weapon was named whose sprites are not in the atlas yet.
+    sprites_stale: bool,
     history: Vec<Pickup>,
     round_deadline: Option<Instant>,
     show_timer: bool,
     menu: Option<ServerMenu>,
-    menu_chunks: String,
+    menu_chunks: Vec<u8>,
     pub status: PlayerStatus,
     buy_zone: bool,
     icons: BTreeMap<String, [u8; 3]>,
     team_score: (i16, i16),
     fade: Option<ScreenFade>,
-    damage: Vec<DamageMark>,
+    /// How hard each arc of the damage indicator still shows: ahead, right,
+    /// behind, left, as of `pain_at`.
+    pain: [f32; 4],
+    pain_at: Instant,
     pending_damage: Option<[f32; 3]>,
-    /// Brief full-frame red flash after a Damage usermsg.
-    damage_pulse_until: Option<Instant>,
     radar: Vec<RadarBlip>,
     /// `hud_radar` cvar — Options → Multiplayer.
     pub radar_enabled: bool,
     hud_scale: std::cell::Cell<f32>,
+    /// `hud_centerid` 1 writes the aimed-at name under the crosshair.
+    name_centered: std::cell::Cell<bool>,
     /// `cl_radartype` 1 → solid/opaque radar sprite.
     pub radar_solid: bool,
     /// Plant/defuse progress: (deadline, total duration).
@@ -270,6 +473,9 @@ pub struct LiveHud {
     /// Bot / objective caption progress (0–100) from `BotProgress`.
     bot_progress: Option<(u8, String)>,
     nightvision: bool,
+    /// The game menu the server last asked for, until the shell opens it;
+    /// 0 closes the buy menu.
+    vgui_menu: Option<(u8, u16)>,
     flash_battery: u8,
     spec_health: i32,
     /// Strip map title for SpectatorGUI (`Map: de_inferno`).
@@ -279,16 +485,22 @@ pub struct LiveHud {
     locations: BTreeMap<u8, String>,
     scenario: Option<String>,
     server_name: String,
-    motd_chunks: String,
+    /// Raw bytes: a chunk boundary may fall inside a UTF-8 character.
+    motd_chunks: Vec<u8>,
     /// Completed MOTD ready for the VGUI page: (title, body).
     pub pending_motd: Option<(String, String)>,
     /// Radio / round sounds as `(sound/<path>.wav, pitch, volume)`.
     pub pending_sounds: VecDeque<(String, i32, f32)>,
+    train: u8,
+    /// Distance to the nearest radiation, as `Geiger` says; 0 for none.
+    geiger_range: u16,
+    geiger_at: Instant,
+    geiger_random: FxRandom,
     /// Lines echoed to the client console (`HUD_PRINTCONSOLE`, `HUD_PRINTNOTIFY`, `SayText`).
     pub pending_console: VecDeque<String>,
-    status_text: String,
-    status_values: [i16; 8],
-    status_until: Option<Instant>,
+    /// The status bar as the server filled it: templates and their values.
+    status_lines: [String; STATUS_LINES],
+    status_values: [i16; STATUS_VALUES],
     /// World origin of dropped/planted C4 for the radar.
     bomb_origin: Option<[f32; 3]>,
     bomb_planted: bool,
@@ -329,21 +541,56 @@ pub struct LiveHud {
     pub net_in_kbs: f32,
     pub net_out_kbs: f32,
     pub net_updaterate: f32,
+    pub net_cmdrate: f32,
     pub net_loss: f32,
     pub net_choke: f32,
     /// Client-side spectator options panel (duck / `spec_menu`).
     pub spec_menu_open: bool,
+    /// Currently expanded dropdown in the bottom spectator bar.
+    pub spec_popup: SpecPopup,
+    /// Physical cursor position while the spectator bar is open.
+    pub spec_cursor: [f32; 2],
     /// Picture-in-picture overview inset (`spec_mode` PIP / Options).
     pub spec_pip: bool,
+    /// `spec_autodirector`: the server picks targets and the chase views
+    /// frame them.
+    pub spec_auto_director: bool,
+    /// The camera of a map view, which the overview is drawn through.
+    map_view: Option<Camera>,
     /// Loaded `overviews/<map>` layer for map / inset modes.
     overview: Option<Overview>,
+    /// The map it was looked for, found or not.
+    overview_map: Option<String>,
     /// Bumps when the overview BMP is replaced (GPU upload gate).
     overview_gen: u64,
     /// World positions for overview blips: (x, y, kind, is_target).
     /// kind: 0 = T, 1 = CT, 2 = bomb, 3 = hostage.
-    overview_blips: Vec<(f32, f32, u8, bool)>,
+    overview_blips: Vec<OverviewBlip>,
     /// Watched player facing cone: world (x, y, yaw_degrees).
     overview_focus: Option<(f32, f32, f32)>,
+}
+
+/// Active dropdown popup inside the bottom spectator bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpecPopup {
+    #[default]
+    None,
+    Options,
+    Players,
+    Modes,
+}
+
+/// Action emitted by clicking inside the interactive spectator menu bar/popups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpecAction {
+    Close,
+    TogglePip,
+    ToggleScores,
+    ToggleDirector,
+    PrevPlayer,
+    NextPlayer,
+    SelectPlayer(String),
+    SelectMode(i32),
 }
 
 /// A body left behind after a player dies (ClCorpse usermsg).
@@ -354,8 +601,87 @@ pub struct ClientCorpse {
     pub angles: [f32; 3],
     pub sequence: u8,
     pub body: u8,
-    pub expires: Instant,
     pub anim_started: Instant,
+}
+
+/// The longest `ShowMenu` text kept, in bytes. Stock keeps 511.
+const MENU_MAX_BYTES: usize = 1024;
+const MENU_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+/// The colour a menu's `\\x` switches to: stock's `w`, `y`, `r` and `d`, and our
+/// own `g`, `b`, `c`, `o` and `p`.
+fn menu_color(code: char) -> Option<[f32; 4]> {
+    let [r, g, b] = match code {
+        'w' => return Some(MENU_WHITE),
+        'y' => [255, 190, 60],
+        'r' => [255, 32, 8],
+        'd' => [106, 106, 106],
+        'g' => [100, 255, 100],
+        'b' => [110, 160, 255],
+        'c' => [100, 230, 255],
+        'o' => [255, 160, 0],
+        'p' => [200, 130, 255],
+        _ => return None,
+    };
+    Some(rgb_color([r, g, b]))
+}
+
+fn rgb_color(rgb: [u8; 3]) -> [f32; 4] {
+    let [r, g, b] = rgb.map(|value| f32::from(value) / 255.0);
+    [r, g, b, 1.0]
+}
+
+/// The colour of `\\#RRGGBB`, taking the six digits only if all are there.
+fn menu_hex_color(chars: &mut std::str::Chars<'_>) -> Option<[f32; 4]> {
+    let digits = chars.as_str().get(..6)?;
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    chars.nth(5);
+    let [_, r, g, b] = value.to_be_bytes();
+    Some(rgb_color([r, g, b]))
+}
+
+/// The stock plant/defuse bar: half the screen wide, a thin frame with nothing
+/// behind it, and a solid strip inside. Sizes are pixels at HUD scale 1. It
+/// takes the HUD colour but not its opacity: stock does not dim the bar.
+fn progress_bar(
+    screen_width: f32,
+    y: f32,
+    scale: f32,
+    fraction: f32,
+    color: [f32; 4],
+    rects: &mut Vec<HudRect>,
+) {
+    let x = (screen_width * 0.25).floor();
+    let width = (screen_width * 0.5).floor();
+    let line = scale.round().max(1.0);
+    let height = (10.0 * scale).round();
+    let inset = (2.0 * scale).round();
+    let mut glow = |min: [f32; 2], max: [f32; 2], alpha: f32| {
+        rects.push(HudRect {
+            additive: true,
+            ..HudRect::solid(min, max, [color[0], color[1], color[2], alpha])
+        });
+    };
+    let (right, bottom) = (x + width, y + height);
+    glow([x, y], [right, y + line], BAR_FRAME_ALPHA);
+    glow([x, bottom - line], [right, bottom], BAR_FRAME_ALPHA);
+    glow([x, y + line], [x + line, bottom - line], BAR_FRAME_ALPHA);
+    glow(
+        [right - line, y + line],
+        [right, bottom - line],
+        BAR_FRAME_ALPHA,
+    );
+    let filled = (fraction.clamp(0.0, 1.0) * (width - inset * 2.0)).floor();
+    if filled > 0.0 {
+        glow(
+            [x + inset, y + inset],
+            [x + inset + filled, bottom - inset],
+            1.0,
+        );
+    }
 }
 
 impl LiveHud {
@@ -431,9 +757,12 @@ impl LiveHud {
             feed: VecDeque::new(),
             center: None,
             channels: BTreeMap::new(),
+            dhud_next: 0,
             scores: BTreeMap::new(),
             chat: None,
             chat_team: false,
+            chat_to: None,
+            chat_from_server: false,
             scoreboard: false,
             avatars: AvatarAtlas::default(),
             money: 0,
@@ -449,27 +778,30 @@ impl LiveHud {
             weapon_id: 0,
             weapon_name: String::new(),
             weapon_key: String::new(),
-            arsenal: BTreeMap::new(),
+            weapon_menu: WeaponMenu::default(),
+            sprites_stale: false,
             history: Vec::new(),
             round_deadline: None,
             show_timer: true,
             menu: None,
-            menu_chunks: String::new(),
+            menu_chunks: Vec::new(),
             status: PlayerStatus::default(),
             buy_zone: false,
             icons: BTreeMap::new(),
             team_score: (0, 0),
             fade: None,
-            damage: Vec::new(),
+            pain: [0.0; 4],
+            pain_at: Instant::now(),
             pending_damage: None,
-            damage_pulse_until: None,
             radar: Vec::new(),
             radar_enabled: true,
             hud_scale: std::cell::Cell::new(1.0),
+            name_centered: Default::default(),
             radar_solid: false,
             bar: None,
             bot_progress: None,
             nightvision: false,
+            vgui_menu: None,
             flash_battery: 99,
             spec_health: 0,
             map_label: String::new(),
@@ -478,13 +810,16 @@ impl LiveHud {
             locations: BTreeMap::new(),
             scenario: None,
             server_name: String::new(),
-            motd_chunks: String::new(),
+            motd_chunks: Vec::new(),
             pending_motd: None,
             pending_sounds: VecDeque::new(),
+            train: 0,
+            geiger_range: 0,
+            geiger_at: Instant::now(),
+            geiger_random: FxRandom::default(),
             pending_console: VecDeque::new(),
-            status_text: String::new(),
-            status_values: [0; 8],
-            status_until: None,
+            status_lines: Default::default(),
+            status_values: [0; STATUS_VALUES],
             bomb_origin: None,
             bomb_planted: false,
             force_crosshair: false,
@@ -510,13 +845,19 @@ impl LiveHud {
             net_in_kbs: 0.0,
             net_out_kbs: 0.0,
             net_updaterate: 0.0,
+            net_cmdrate: 0.0,
             net_loss: 0.0,
             net_choke: 0.0,
             net_latency_ms: 0,
             spec_menu_open: false,
+            spec_popup: SpecPopup::None,
+            spec_cursor: [0.0, 0.0],
             // CS inset overview is on by default while observing.
             spec_pip: true,
+            spec_auto_director: true,
+            map_view: None,
             overview: None,
+            overview_map: None,
             overview_gen: 0,
             overview_blips: Vec::new(),
             overview_focus: None,
@@ -539,6 +880,10 @@ impl LiveHud {
         hud
     }
 
+    pub fn set_center_names(&self, center: bool) {
+        self.name_centered.set(center);
+    }
+
     pub fn set_hud_scale(&self, scale: f32) {
         self.hud_scale.set(scale.clamp(0.75, 1.5));
     }
@@ -552,20 +897,24 @@ impl LiveHud {
         rects
     }
 
-    pub fn sprite_atlas(&self) -> Option<(&[u8], [u32; 2])> {
-        self.sprites
-            .as_ref()
-            .map(|sprites| (sprites.atlas.as_slice(), sprites.atlas_size))
+    pub fn sprite_atlas(&self) -> Option<(&[u8], [u32; 2], u64)> {
+        self.sprites.as_ref().map(|sprites| {
+            (
+                sprites.atlas.as_slice(),
+                sprites.atlas_size,
+                sprites.revision,
+            )
+        })
     }
 
-    pub fn prune_corpses(&mut self) {
-        let now = Instant::now();
-        self.corpses.retain(|c| c.expires > now);
+    /// Drops the bodies that have lain for `cl_corpsestay` seconds.
+    pub fn prune_corpses(&mut self, stay: f32) {
+        self.corpses
+            .retain(|corpse| corpse.anim_started.elapsed().as_secs_f32() < stay);
     }
 
     pub fn corpses(&self) -> impl Iterator<Item = &ClientCorpse> {
-        let now = Instant::now();
-        self.corpses.iter().filter(move |c| c.expires > now)
+        self.corpses.iter()
     }
 
     /// Decaying GoldSrc view shake: (origin offset xyz, pitch/yaw/roll add).
@@ -590,8 +939,14 @@ impl LiveHud {
         ([x, y, z], [pitch, yaw, roll])
     }
 
-    pub fn toggle_nightvision(&mut self) {
-        self.nightvision = !self.nightvision;
+    /// The menu asked for and the slots it allows.
+    pub fn take_vgui_menu(&mut self) -> Option<(u8, u16)> {
+        self.vgui_menu.take()
+    }
+
+    /// Whether the player stands where the buy menu opens.
+    pub fn can_buy(&self) -> bool {
+        self.buy_zone && self.status.playable && self.status.health > 0
     }
 
     pub fn nightvision(&self) -> bool {
@@ -656,12 +1011,16 @@ impl LiveHud {
         }
     }
 
-    pub fn print_chat(&mut self, message: &str, sender_id: u8) {
-        let team_color = match self.team_of(sender_id) {
+    fn team_color(&self, player_id: u8) -> [f32; 4] {
+        match self.team_of(player_id) {
             Some("TERRORIST") => CHAT_COLOR_TEAM_T,
             Some("CT") => CHAT_COLOR_TEAM_CT,
             _ => CHAT_COLOR_TEAM_SPEC,
-        };
+        }
+    }
+
+    pub fn print_chat(&mut self, message: &str, sender_id: u8) {
+        let team_color = self.team_color(sender_id);
         let message = self.title(message.trim_end_matches(['\r', '\n']));
         let (text, segments) = parse_chat_segments(&message, team_color);
         if text.is_empty() {
@@ -679,15 +1038,30 @@ impl LiveHud {
         }
     }
 
+    /// Shows a DHUD message on one of `DHUD_CHANNELS` rotating slots, so several can coexist.
+    pub fn director_text(&mut self, mut message: TextMessage) {
+        const DHUD_CHANNELS: u8 = 8;
+        message.channel = protocol::client::DIRECTOR_TEXT_CHANNEL + self.dhud_next % DHUD_CHANNELS;
+        self.dhud_next = self.dhud_next.wrapping_add(1) % DHUD_CHANNELS;
+        self.timed_text(message);
+    }
+
     pub fn timed_text(&mut self, message: TextMessage) {
+        // Effect 2 spends `fade_in` seconds per character writing the text out.
+        let fade_in = if message.effect == 2 {
+            message.text.chars().count() as f32 * message.fade_in
+        } else {
+            message.fade_in
+        };
         let expires = Instant::now()
-            + Duration::from_secs_f32((message.fade_in + message.hold + message.fade_out).max(0.1));
+            + Duration::from_secs_f32((fade_in + message.hold + message.fade_out).max(0.1));
         let notice = Notice {
             text: message.text.clone(),
             segments: Vec::new(),
             expires,
         };
-        self.channels.insert(message.channel, (message, notice));
+        self.channels
+            .insert(message.channel, (message, notice, Instant::now()));
     }
 
     pub fn set_status(&mut self, status: PlayerStatus) {
@@ -719,19 +1093,10 @@ impl LiveHud {
 
     /// Load / refresh overview assets for `map_path` (once per map).
     pub fn load_overview(&mut self, files: &GameFiles, map_path: &str) {
-        let label = {
-            let stem = map_path
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(map_path)
-                .trim_end_matches(".bsp")
-                .trim_end_matches(".BSP");
-            format!("Map: {stem}")
-        };
-        if self.map_label == label && self.overview.is_some() {
+        if self.overview_map.as_deref() == Some(map_path) {
             return;
         }
-        self.map_label = label;
+        self.overview_map = Some(map_path.to_owned());
         self.overview = Overview::load(files, map_path);
         self.overview_gen = self.overview_gen.wrapping_add(1);
     }
@@ -764,7 +1129,25 @@ impl LiveHud {
         }
     }
 
-    pub fn set_overview_blips(&mut self, blips: Vec<(f32, f32, u8, bool)>) {
+    /// The overview's origin and zoom, for the map cameras.
+    pub fn overview_view(&self) -> Option<(Vec3, f32)> {
+        self.overview
+            .as_ref()
+            .map(|ov| (Vec3::from_array(ov.origin), ov.zoom))
+    }
+
+    pub fn set_map_view(&mut self, view: Option<Camera>) {
+        self.map_view = view;
+    }
+
+    /// Free chase means looking around oneself, without the director.
+    pub fn choose_spectator_mode(&mut self, mode: i32) {
+        if mode == 2 {
+            self.spec_auto_director = false;
+        }
+    }
+
+    pub fn set_overview_blips(&mut self, blips: Vec<OverviewBlip>) {
         self.overview_blips = blips;
     }
 
@@ -772,26 +1155,22 @@ impl LiveHud {
         self.overview_focus = focus;
     }
 
-    /// Convert any pending world-space damage hits into view-relative marks.
+    /// Turns a hit's place in the world into the arcs it lights.
     pub fn resolve_damage(&mut self, view_origin: [f32; 3], view_yaw: f32) {
         let Some(origin) = self.pending_damage.take() else {
             return;
         };
-        let dx = origin[0] - view_origin[0];
-        let dy = origin[1] - view_origin[1];
-        if dx * dx + dy * dy < 1.0 {
-            return;
-        }
-        let world = dy.atan2(dx);
-        let yaw = (world - view_yaw.to_radians()).rem_euclid(std::f32::consts::TAU)
-            - std::f32::consts::PI;
-        self.damage.push(DamageMark {
-            yaw,
-            expires: Instant::now() + Duration::from_millis(800),
-        });
-        if self.damage.len() > 8 {
-            self.damage.remove(0);
-        }
+        let now = Instant::now();
+        let faded = self.pain_left(now);
+        self.pain = hit_arcs(origin, view_origin, view_yaw)
+            .map(|arcs| std::array::from_fn(|side| arcs[side].max(faded[side])))
+            .unwrap_or(faded);
+        self.pain_at = now;
+    }
+
+    fn pain_left(&self, now: Instant) -> [f32; 4] {
+        let gone = now.duration_since(self.pain_at).as_secs_f32() * PAIN_FADE;
+        self.pain.map(|strength| (strength - gone).max(0.0))
     }
 
     pub fn team_of(&self, player_id: u8) -> Option<&str> {
@@ -801,22 +1180,55 @@ impl LiveHud {
             .filter(|team| !team.is_empty())
     }
 
+    /// What an HTML page reads as `rustclient.game`.
+    pub fn page_state(&self, client: &Client) -> serde_json::Value {
+        let own = client
+            .server
+            .as_ref()
+            .map_or(0, |server| server.player_number + 1);
+        let players: Vec<_> = self
+            .scores
+            .iter()
+            .filter_map(|(&id, score)| {
+                Some(serde_json::json!({
+                    "name": player_name(client, id)?,
+                    "team": score.team,
+                    "frags": score.frags,
+                    "deaths": score.deaths,
+                    "dead": score.attrib & SCORE_DEAD != 0,
+                    "self": id == own,
+                }))
+            })
+            .collect();
+        let playable = self.status.playable;
+        let reserve = self
+            .ammo_type
+            .and_then(|kind| self.ammo_types.get(usize::from(kind)).copied());
+        serde_json::json!({
+            "name": player_name(client, own),
+            "team": self.team_of(own),
+            "alive": playable,
+            "health": playable.then_some(self.status.health),
+            "armor": playable.then_some(self.armor),
+            "money": self.money,
+            "weapon": (playable && !self.weapon_key.is_empty()).then_some(&self.weapon_key),
+            "clip": (playable && self.clip >= 0).then_some(self.clip),
+            "ammo": playable.then_some(reserve).flatten(),
+            "score": { "t": self.team_score.0, "ct": self.team_score.1 },
+            "roundSeconds": self.round_deadline.map(|deadline| {
+                deadline.saturating_duration_since(Instant::now()).as_secs()
+            }),
+            "bombPlanted": self.bomb_planted,
+            "players": players,
+        })
+    }
+
     pub fn server_name(&self) -> &str {
         &self.server_name
     }
 
-    pub fn team_score(&self) -> (i16, i16) {
-        self.team_score
-    }
-
     pub fn player_count(&self) -> usize {
         self.scores.len()
-    }
-
-    pub fn player_kd(&self, player_id: u8) -> Option<(i16, i16)> {
-        self.scores
-            .get(&player_id)
-            .map(|score| (score.frags, score.deaths))
     }
 
     pub fn carries_bomb(&self, player_id: u8) -> bool {
@@ -868,13 +1280,26 @@ impl LiveHud {
             return false;
         }
         self.hide & (HIDE_CROSSHAIR | HIDE_ALL) != 0
-            || !self.status.playable
+            // Observers aim through another's eyes and in free flight.
+            || (!self.status.playable
+                && !matches!(
+                    self.status.spectator_mode,
+                    crate::app::OBS_IN_EYE | crate::app::OBS_ROAMING
+                ))
             || self.status.fov < 55.0
-            || self.chat.is_some()
-            || self.menu().is_some()
+            || SNIPER_RIFLES.contains(&self.weapon_id)
+    }
+
+    /// A new round clears the bodies of the last.
+    pub fn clear_corpses(&mut self) {
+        self.corpses.clear();
     }
 
     pub fn take_sounds(&mut self) -> Vec<(String, i32, f32)> {
+        if self.geiger_at.elapsed() >= GEIGER_TICK {
+            self.geiger_at = Instant::now();
+            self.geiger_click();
+        }
         self.pending_sounds.drain(..).collect()
     }
 
@@ -923,6 +1348,8 @@ impl LiveHud {
                 self.center = None;
                 self.channels.clear();
                 self.icons.clear();
+                self.status_lines = Default::default();
+                self.status_values = [0; STATUS_VALUES];
                 self.bar = None;
                 self.bot_progress = None;
                 self.bomb_origin = None;
@@ -1013,6 +1440,11 @@ impl LiveHud {
             "ShowTimer" => {
                 self.show_timer = true;
             }
+            // A driven `func_vehicle`: 0 for none, else which frame.
+            "Train" => self.train = data.first().copied().unwrap_or(0),
+            "Geiger" => {
+                self.geiger_range = data.first().map_or(0, |&range| u16::from(range) << 2);
+            }
             "HideWeapon" => {
                 if let Some(&flags) = data.first() {
                     self.hide = flags;
@@ -1020,6 +1452,8 @@ impl LiveHud {
             }
             "ResetHUD" => {
                 self.hide = 0;
+                self.train = 0;
+                self.geiger_range = 0;
                 self.clip = -1;
                 self.ammo_type = None;
                 self.round_deadline = None;
@@ -1046,14 +1480,14 @@ impl LiveHud {
             "MOTD" => self.motd_chunk(data),
             "Location" => self.location_msg(data),
             "Scenario" => self.scenario_msg(data),
-            "SendAudio" => self.send_audio(data, client),
+            "SendAudio" => self.send_audio(data),
             "AmmoPickup" => {
                 if let [ammo, amount] = data {
                     let sprite = self
-                        .arsenal
-                        .values()
-                        .find(|(_, kind)| *kind == Some(*ammo))
-                        .map(|(name, _)| format!("ammo_{name}"));
+                        .weapon_menu
+                        .weapons()
+                        .find(|weapon| weapon.ammo_type == Some(*ammo))
+                        .map(|weapon| format!("ammo_{}", sprite_key(&weapon.name)));
                     if let Some(sprite) = sprite {
                         self.picked_up(sprite, Some(*amount));
                     }
@@ -1063,8 +1497,8 @@ impl LiveHud {
             }
             "WeapPickup" => {
                 if let Some(&id) = data.first() {
-                    if let Some((name, _)) = self.arsenal.get(&id) {
-                        self.picked_up(format!("weapon_{name}"), None);
+                    if let Some(weapon) = self.weapon_menu.get(id) {
+                        self.picked_up(format!("weapon_{}", sprite_key(&weapon.name)), None);
                     }
                     self.pending_sounds
                         .push_back(("items/gunpickup2.wav".into(), 100, 1.0));
@@ -1088,23 +1522,18 @@ impl LiveHud {
             }
             "BotProgress" => self.bot_progress_msg(data),
             "StatusText" => {
-                // channel byte + template
-                let template = data
-                    .get(1..)
-                    .unwrap_or(data)
-                    .split(|&b| b == 0)
-                    .next()
-                    .map(String::from_utf8_lossy)
-                    .unwrap_or_default();
-                self.status_text = template.trim().to_owned();
-                self.status_until = Some(Instant::now() + Duration::from_secs(2));
+                if let Some((&line, template)) = data.split_first()
+                    && let Some(kept) = self.status_lines.get_mut(usize::from(line))
+                {
+                    let template = template.split(|&b| b == 0).next().unwrap_or_default();
+                    *kept = String::from_utf8_lossy(template).into_owned();
+                }
             }
             "StatusValue" => {
                 if let [index, a, b] = data
-                    && (*index as usize) < self.status_values.len()
+                    && let Some(value) = self.status_values.get_mut(usize::from(*index))
                 {
-                    self.status_values[*index as usize] = i16::from_le_bytes([*a, *b]);
-                    self.status_until = Some(Instant::now() + Duration::from_secs(2));
+                    *value = i16::from_le_bytes([*a, *b]);
                 }
             }
             "ReloadSound" => {
@@ -1153,14 +1582,17 @@ impl LiveHud {
                     self.status.health = health;
                 }
             }
-            "Shake" => self.screen_shake(data),
+            "ScreenShake" => self.screen_shake(data),
             "Flashlight" => {
                 if let [on, battery] = data {
                     self.flashlight_on = *on != 0;
                     self.flashlight_battery = *battery;
                 }
             }
-            "BuyClose" => self.clear_menu(),
+            "BuyClose" => {
+                self.clear_menu();
+                self.vgui_menu = Some((0, 0));
+            }
             "ReceiveW" => {
                 // Weather mode for the map (0 clear, 1 rain, 2 snow).
                 self.weather = data.first().copied().unwrap_or(0);
@@ -1169,10 +1601,17 @@ impl LiveHud {
                 self.allow_spec = data.first().copied().unwrap_or(1) != 0;
             }
             "VGUIMenu" => {
-                // Classic team / class VGUI. Clear leftover ShowMenu text.
-                if data.first().copied().unwrap_or(0) == 0 {
-                    self.clear_menu();
-                }
+                // Classic team / class / buy VGUI. Clear leftover ShowMenu text.
+                self.clear_menu();
+                // The menu, then the slots it allows.
+                let keys = match data {
+                    [_, low, high, ..] => u16::from_le_bytes([*low, *high]),
+                    _ => 0,
+                };
+                self.vgui_menu = data
+                    .first()
+                    .filter(|&&menu| menu != 0)
+                    .map(|&menu| (menu, keys));
             }
             "BotVoice" => {
                 // on/off byte + player index
@@ -1191,6 +1630,7 @@ impl LiveHud {
             }
             "CurWeapon" => {
                 if let [state, id, clip] = data {
+                    self.weapon_menu.current_weapon(*state, *id, *clip as i8);
                     if *state != 0 {
                         self.weapon_id = *id;
                         self.clip = *clip as i8;
@@ -1250,6 +1690,14 @@ impl LiveHud {
                 // HUD_PRINTNOTIFY=1, HUD_PRINTCONSOLE=2, HUD_PRINTTALK=3,
                 // HUD_PRINTCENTER=4, HUD_PRINTRADIO=5.
                 let mut fields = strings();
+                // A radio line names its sender's slot ahead of the template.
+                let sender = (first == 5)
+                    .then(|| {
+                        fields
+                            .next()
+                            .and_then(|slot| slot.trim().parse::<u8>().ok())
+                    })
+                    .flatten();
                 if let Some(template) = fields.next() {
                     let args: Vec<_> = fields.take(4).collect();
                     let message = self.filled(&template, &args);
@@ -1263,7 +1711,17 @@ impl LiveHud {
                                 self.pending_console.push_back(plain);
                             }
                         }
-                        3 | 5 => {
+                        5 => {
+                            // The sender's name takes the color of the team.
+                            let line = match args.first().map(|name| name.trim()) {
+                                Some(name) if !name.is_empty() => {
+                                    message.replacen(name, &format!("\x03{name}\x01"), 1)
+                                }
+                                _ => message,
+                            };
+                            self.print_chat(&line, sender.unwrap_or(0));
+                        }
+                        3 => {
                             let (plain, _) = parse_chat_segments(
                                 self.title(message.trim()),
                                 CHAT_COLOR_TEAM_SPEC,
@@ -1360,10 +1818,103 @@ impl LiveHud {
         }
     }
 
-    pub fn register_weapon(&mut self, id: u8, name: &str, ammo_type: Option<u8>) {
-        let bare = name.strip_prefix("weapon_").unwrap_or(name);
-        self.arsenal
-            .insert(id, (bare.to_ascii_lowercase(), ammo_type));
+    /// One throw of the dice of `CHudGeiger`: the nearer the radiation,
+    /// the likelier and louder a click.
+    fn geiger_click(&mut self) {
+        let range = self.geiger_range;
+        if range == 0 || range >= 1000 {
+            return;
+        }
+        let Some(&(_, chance, volume, samples)) = GEIGER.iter().find(|&&(above, ..)| range > above)
+        else {
+            return;
+        };
+        let random = &mut self.geiger_random;
+        let volume = volume * random.long(0, 127) as f32 / 255.0 + 0.25;
+        if random.long(0, 127) >= chance && random.long(0, 127) >= chance {
+            return;
+        }
+        let mut sample = 1 + random.long(0, 1);
+        if samples > 2 {
+            sample += random.long(0, 1);
+        }
+        self.pending_sounds
+            .push_back((format!("player/geiger{sample}.wav"), 100, volume));
+    }
+
+    /// The speed dial of the vehicle being driven, right of the armor.
+    fn draw_train(&self, size: [f32; 2], rects: &mut Vec<HudRect>, hud_color: [f32; 4]) {
+        let Some(sprites) = &self.sprites else {
+            return;
+        };
+        if self.train == 0 {
+            return;
+        }
+        let name = format!("train_{}", self.train - 1);
+        let Some([width, height]) = sprites.size_of(&name) else {
+            return;
+        };
+        let position = [
+            size[0] / 3.0 + width / 4.0,
+            size[1] - (height + 25.0) * SPRITE_SCALE,
+        ];
+        rects.extend(sprites.blit(&name, position, SPRITE_SCALE, hud_color));
+    }
+
+    pub fn register_weapon(&mut self, id: u8, weapon: &WeaponSlot) {
+        let picture = format!("weapon_{}", sprite_key(&weapon.name));
+        self.sprites_stale |= self
+            .sprites
+            .as_ref()
+            .is_some_and(|sprites| !sprites.contains(&picture));
+        self.weapon_menu.register(id, weapon.clone());
+    }
+
+    /// Loads the sprites of weapons a server named by their own files.
+    pub fn refresh_sprites(&mut self) {
+        if std::mem::take(&mut self.sprites_stale) {
+            let names: Vec<&str> = self
+                .weapon_menu
+                .weapons()
+                .map(|weapon| weapon.name.as_str())
+                .collect();
+            self.sprites = HudSprites::load_with(&self.files, &names);
+        }
+    }
+
+    pub fn queue_sound(&mut self, name: &str) {
+        self.pending_sounds.push_back((name.into(), 100, 1.0));
+    }
+
+    pub fn press_slot(&mut self, slot: u8, fast: bool) -> crate::weapon_menu::Press {
+        if self.hide & (HIDE_WEAPONS | HIDE_ALL) != 0 || !self.status.playable {
+            return Default::default();
+        }
+        self.weapon_menu.press_slot(slot, &self.ammo_types, fast)
+    }
+
+    pub fn step_weapon(&mut self, next: bool) {
+        if self.hide & (HIDE_WEAPONS | HIDE_ALL) == 0 && self.status.playable {
+            self.weapon_menu.step(next, &self.ammo_types);
+        }
+    }
+
+    fn draw_weapon_menu(&self, rects: &mut Vec<HudRect>, hud_color: [f32; 4]) {
+        let Some(sprites) = &self.sprites else {
+            return;
+        };
+        if !self.status.playable || self.hide & HIDE_WEAPONS != 0 {
+            return;
+        }
+        let scale = SPRITE_SCALE * self.hud_scale.get();
+        // Beside the radar, which has the corner.
+        let radar = sprites
+            .size_of("radar")
+            .filter(|_| self.radar_enabled)
+            .map_or(0.0, |size| size[0]);
+        let left = (radar + 10.0) * scale;
+        self.weapon_menu
+            .draw(sprites, left, scale, hud_color, &self.ammo_types, rects);
     }
 
     fn picked_up(&mut self, sprite: String, count: Option<u8>) {
@@ -1426,10 +1977,15 @@ impl LiveHud {
         let Some((&done, rest)) = data.split_first() else {
             return;
         };
-        let chunk = String::from_utf8_lossy(rest.split(|&b| b == 0).next().unwrap_or_default());
-        self.motd_chunks.push_str(&chunk);
+        let chunk = rest.split(|&b| b == 0).next().unwrap_or_default();
+        // The engine cuts MOTDs at 1536 bytes; this only stops a server that
+        // never sends the final chunk.
+        if self.motd_chunks.len() < 64 * 1024 {
+            self.motd_chunks.extend_from_slice(chunk);
+        }
         if done != 0 {
             let body = std::mem::take(&mut self.motd_chunks);
+            let body = String::from_utf8_lossy(&body).into_owned();
             let title = if self.server_name.is_empty() {
                 self.catalog().t(i18n::Key::HudMessageOfTheDay).into()
             } else {
@@ -1475,12 +2031,13 @@ impl LiveHud {
         self.scenario = (!name.is_empty()).then_some(name);
     }
 
-    fn send_audio(&mut self, data: &[u8], client: &Client) {
+    fn send_audio(&mut self, data: &[u8]) {
         // sender byte, sentence string, pitch short
         if data.len() < 2 {
             return;
         }
-        let sender = data[0];
+        // Only the sound: the radio line, when the server wants one shown,
+        // comes as a `TextMsg`.
         let end = data[1..]
             .iter()
             .position(|&b| b == 0)
@@ -1495,17 +2052,6 @@ impl LiveHud {
         let path = self.radio_path(&sentence);
         self.pending_sounds
             .push_back((path, i32::from(pitch.max(1)), 1.0));
-        if sender != 0 {
-            let name =
-                player_name(client, sender).unwrap_or(self.catalog().t(i18n::Key::HudPlayer));
-            let key = sentence.trim_start_matches("%!").trim_start_matches('!');
-            let label = self
-                .titles
-                .get(&key.trim_start_matches('#').to_ascii_lowercase())
-                .map(String::as_str)
-                .unwrap_or_else(|| key.trim_start_matches("MRAD_"));
-            self.print(&format!("(RADIO) {name}: {label}"), false);
-        }
     }
 
     fn cl_corpse(&mut self, data: &[u8]) {
@@ -1537,7 +2083,6 @@ impl LiveHud {
             angles,
             sequence,
             body,
-            expires: now + Duration::from_secs(180),
             anim_started: now,
         });
         if self.corpses.len() > 32 {
@@ -1580,9 +2125,6 @@ impl LiveHud {
         };
         self.bomb_planted = flag != 0;
         self.bomb_origin = Some(origin);
-        if self.bomb_planted {
-            self.icons.entry("c4".into()).or_insert([255, 80, 40]);
-        }
     }
 
     fn hostage_pos(&mut self, data: &[u8]) {
@@ -1675,7 +2217,8 @@ impl LiveHud {
         if data.len() < 6 {
             return;
         }
-        if data[1] == 0 {
+        // Neither health nor armor taken: only an icon to show.
+        if data[0] == 0 && data[1] == 0 {
             return;
         }
         let origin = if data.len() >= 18 {
@@ -1684,13 +2227,13 @@ impl LiveHud {
             };
             [read(6), read(10), read(14)]
         } else if data.len() >= 12 {
-            let read = |at: usize| i16::from_le_bytes([data[at], data[at + 1]]) as f32;
+            // `WRITE_COORD`: eighths of a unit.
+            let read = |at: usize| f32::from(i16::from_le_bytes([data[at], data[at + 1]])) / 8.0;
             [read(6), read(8), read(10)]
         } else {
             return;
         };
         self.pending_damage = Some(origin);
-        self.damage_pulse_until = Some(Instant::now() + Duration::from_millis(120));
     }
 
     fn screen_shake(&mut self, data: &[u8]) {
@@ -1745,20 +2288,23 @@ impl LiveHud {
         let slots = u16::from_le_bytes([data[0], data[1]]);
         let hold = data[2] as i8;
         let more = data[3] != 0;
-        let chunk = String::from_utf8_lossy(&data[4..])
-            .trim_end_matches('\0')
-            .to_owned();
+        // Chunks may split a multi-byte UTF-8 character, so decode only after reassembly.
+        let bytes = &data[4..];
+        let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+        let room = MENU_MAX_BYTES.saturating_sub(self.menu_chunks.len());
+        self.menu_chunks
+            .extend_from_slice(&bytes[..bytes.len().min(room)]);
         if more {
-            self.menu_chunks.push_str(&chunk);
             return;
         }
-        let raw = if self.menu_chunks.is_empty() {
-            chunk
-        } else {
-            let mut body = std::mem::take(&mut self.menu_chunks);
-            body.push_str(&chunk);
-            body
-        };
+        let mut text = std::mem::take(&mut self.menu_chunks);
+        // The limit may fall inside a letter.
+        if let Err(error) = std::str::from_utf8(&text)
+            && error.error_len().is_none()
+        {
+            text.truncate(error.valid_up_to());
+        }
+        let raw = String::from_utf8_lossy(&text).into_owned();
         if slots == 0 {
             self.clear_menu();
             return;
@@ -1868,16 +2414,21 @@ impl LiveHud {
         // Continuous YRES factor (GoldSrc: y * ScreenHeight/480); do not round the factor.
         let scale = (size[1] / 480.0).max(1.0);
         let margin = 25.0;
-        let line = 12.0 * TEXT_SCALE;
         let columns = ((size[0] - 2.0 * margin) / (6.0 * TEXT_SCALE)).max(1.0) as usize;
 
+        // The map views show the overview in place of the world.
+        if !self.status.playable && matches!(self.status.spectator_mode, 5 | 6) {
+            self.draw_map_view(size, rects);
+        }
         if self.hide & HIDE_ALL == 0 {
             self.draw_game_hud(size, TEXT_SCALE, rects, hud_color);
             self.draw_history(size, rects, hud_color);
+            self.draw_weapon_menu(rects, hud_color);
+            self.draw_train(size, rects, hud_color);
             self.draw_death_notices(size, rects);
         }
         self.draw_scope(size, rects);
-        self.draw_status_id(size, TEXT_SCALE, client, rects);
+        self.draw_status_bar(size, client, rects);
         if self.nightvision && self.status.playable {
             rects.push(HudRect {
                 min: [0.0, 0.0],
@@ -1887,7 +2438,9 @@ impl LiveHud {
                 overview: false,
                 avatar: false,
                 additive: false,
+                glyph: false,
                 disc: None,
+                quad: None,
             });
             self.draw_nvg_battery(size, TEXT_SCALE, rects);
         }
@@ -1901,7 +2454,9 @@ impl LiveHud {
                 overview: false,
                 avatar: false,
                 additive: false,
+                glyph: false,
                 disc: None,
+                quad: None,
             });
         }
         self.draw_fade(size, rects);
@@ -1916,12 +2471,12 @@ impl LiveHud {
         }
 
         let chat_px = chat_font_height(size[1]);
-        let chat_line = chat_px + 2.0;
+        let chat_line = chat_px + 3.0;
         let chat_bottom = if !self.status.playable && self.status.spectator_mode != 0 {
             let bar = (size[1] * (66.0 / 480.0)).round().max(40.0);
             size[1] - bar - chat_line - 12.0
         } else {
-            size[1] - 60.0 - chat_line
+            (size[1] - 60.0).min(status_bar_top(size[1]) - 2.0) - chat_line
         };
         let visible_feed: Vec<&Notice> = self.feed.iter().filter(|msg| msg.expires > now).collect();
         let mut row = 0usize;
@@ -1959,7 +2514,9 @@ impl LiveHud {
                 .into_iter()
                 .rev()
                 .collect();
-            let prompt = if self.chat_team {
+            let prompt = if let Some(command) = &self.chat_to {
+                command.as_str()
+            } else if self.chat_team {
                 self.catalog().t(i18n::Key::HudSayTeam)
             } else {
                 self.catalog().t(i18n::Key::HudSay)
@@ -1975,38 +2532,25 @@ impl LiveHud {
         if let Some(msg) = self.center.as_ref().filter(|msg| msg.expires > now) {
             for (row, value) in msg.text.lines().enumerate() {
                 let value: String = value.chars().take(columns).collect();
-                let x = (size[0] - text_width(&value, TEXT_SCALE)) * 0.5;
-                text(
+                let px = message_font_height(size[1]);
+                let x = (size[0] - chat_text_width(&value, px)) * 0.5;
+                chat_text(
                     rects,
                     &value,
-                    [x, size[1] * 0.34 + row as f32 * line],
-                    TEXT_SCALE,
+                    [x, size[1] * 0.34 + row as f32 * (px + 2.0)],
+                    px,
                     [hud_color[0], hud_color[1], hud_color[2], 1.0],
                 );
             }
         }
-        // Keep server/channel captions clear of the radar disc.
-        let radar_clear_y = if self.radar_enabled && self.status.playable {
-            136.0
-        } else {
-            0.0
-        };
-        for (message, notice) in self.channels.values().filter(|(_, msg)| msg.expires > now) {
-            let [x, y] = message.position;
-            let x = (x >= 0.0).then_some(x * size[0]);
-            let y = if y < 0.0 { 0.5 } else { y };
-            let mut py = y * size[1];
-            if x.is_some_and(|px| px < size[0] * 0.35) && py < radar_clear_y {
-                py = radar_clear_y;
-            }
-            let [r, g, b, _] = message.color.map(|n| f32::from(n) / 255.0);
-            // Larger than the other captions, and shadowed.
-            for (row, value) in notice.text.lines().enumerate() {
-                let x = x.unwrap_or((size[0] - text_width(value, 1.9)) * 0.5);
-                let y = py + row as f32 * 26.0;
-                text(rects, value, [x + 1.0, y + 1.0], 1.9, [0.0, 0.0, 0.0, 0.8]);
-                text(rects, value, [x, y], 1.9, [r, g, b, 1.0]);
-            }
+        for (message, notice, started) in self.channels.values().filter(|(_, n, _)| n.expires > now)
+        {
+            let t = now.saturating_duration_since(*started).as_secs_f32();
+            let px = message_font_height(size[1]);
+            // ~10% of frames flicker (effect 1), decided once per message per frame.
+            let tick = (t * 60.0) as u32;
+            let flicker = tick.wrapping_mul(2_654_435_761).rotate_left(11) % 100 < 10;
+            draw_text_message(rects, message, &notice.text, size, px, t, flicker);
         }
         if !self.status.playable {
             if self.status.spectator_mode != 0 {
@@ -2221,7 +2765,9 @@ impl LiveHud {
                 ] {
                     rects.push(HudRect {
                         additive: true,
+                        glyph: false,
                         disc: None,
+                        quad: None,
                         ..HudRect::solid([cx, y], [cx + dot, y + dot], color)
                     });
                 }
@@ -2517,135 +3063,98 @@ impl LiveHud {
         }
     }
 
-    fn draw_status_id(
-        &self,
-        size: [f32; 2],
-        scale: f32,
-        client: &Client,
-        rects: &mut Vec<HudRect>,
-    ) {
-        if self
-            .status_until
-            .is_none_or(|until| until <= Instant::now())
-            || self.status_text.trim().is_empty()
-            || self.status_text.trim() == " "
-        {
-            return;
-        }
-        let target_type = self.status_values.get(1).copied().unwrap_or(0);
-        let color = match target_type {
-            1 => [0.35, 1.0, 0.45, 1.0], // teammate
-            2 => [1.0, 0.35, 0.3, 1.0],  // enemy
-            3 => [1.0, 0.85, 0.35, 1.0], // hostage
-            _ => [0.9, 0.9, 0.9, 1.0],
+    /// The words of one status bar line and their color. A part that starts
+    /// with a number is left out while that value is zero.
+    fn status_line(&self, template: &str, client: &Client) -> (String, [f32; 4]) {
+        let value = |slot: usize| self.status_values.get(slot).copied().unwrap_or(0);
+        let word = |key: &'static str| {
+            self.titles
+                .get(&key.to_ascii_lowercase())
+                .map_or(key, |title| title.trim())
         };
-        let value = |index: u32| self.status_values.get(index as usize).copied().unwrap_or(0);
         let mut out = String::new();
-        let bytes = self.status_text.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            // Drop GoldSrc channel prefixes "1 " / "2 " at line starts.
-            if (i == 0 || bytes[i - 1] == b'\n')
-                && bytes[i].is_ascii_digit()
-                && bytes.get(i + 1) == Some(&b' ')
-            {
-                i += 2;
+        let mut color = CHAT_COLOR_DEFAULT;
+        for part in self.title(template.trim_end()).split('\n') {
+            let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+            let slot: usize = part[..part.len() - rest.len()].parse().unwrap_or(0);
+            if slot != 0 && value(slot) == 0 {
                 continue;
             }
-            if bytes[i] == b'%' {
-                let kind = bytes.get(i + 1).copied();
-                let digit = bytes
-                    .get(i + 2)
-                    .copied()
-                    .filter(u8::is_ascii_digit)
-                    .map(|d| d - b'0');
-                match (kind, digit) {
-                    (Some(b'p'), Some(d)) => {
-                        out.push_str(
-                            player_name(client, value(u32::from(d)) as u8)
-                                .unwrap_or(self.catalog().t(i18n::Key::HudPlayer)),
-                        );
-                        i += 3;
-                    }
-                    (Some(b'i'), Some(d)) => {
-                        out.push_str(&value(u32::from(d)).to_string());
-                        i += 3;
-                    }
-                    (Some(b'c'), Some(_)) => {
-                        // Color/type is applied to the whole block; omit the token.
-                        i += 3;
-                        if bytes.get(i) == Some(&b':') {
-                            i += 1;
-                        }
-                        if bytes.get(i) == Some(&b' ') {
-                            i += 1;
-                        }
-                    }
-                    (Some(b'h'), _) => {
-                        out.push('+');
-                        i += 2;
-                    }
-                    (Some(b'%'), _) => {
-                        out.push('%');
-                        i += 2;
-                    }
-                    _ => {
-                        out.push('%');
-                        i += 1;
-                    }
-                }
+            let mut chars = if rest.len() < part.len() {
+                rest.strip_prefix(' ').unwrap_or(rest).chars().peekable()
             } else {
-                out.push(bytes[i] as char);
-                i += 1;
+                part.chars().peekable()
+            };
+            while let Some(c) = chars.next() {
+                if c != '%' {
+                    out.push(c);
+                    continue;
+                }
+                let Some(kind) = chars.next() else { break };
+                if kind == '%' {
+                    out.push('%');
+                    continue;
+                }
+                let mut argument = 0;
+                while let Some(digit) = chars.peek().and_then(|c| c.to_digit(10)) {
+                    argument = argument * 10 + digit as usize;
+                    chars.next();
+                }
+                match kind {
+                    'p' => {
+                        let id = u8::try_from(value(argument)).unwrap_or(0);
+                        if let Some(name) = player_name(client, id) {
+                            out.push_str(name);
+                            color = self.team_color(id);
+                        } else {
+                            out.push_str("******");
+                        }
+                    }
+                    'i' => out.push_str(&value(argument).to_string()),
+                    'h' => out.push_str(word("Health")),
+                    'c' => out.push_str(match value(argument) {
+                        1 => word("Friend"),
+                        2 => word("Enemy"),
+                        3 => word("Hostage"),
+                        _ => "",
+                    }),
+                    _ => {}
+                }
             }
         }
-        let cleaned = out
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if cleaned.is_empty() {
+        (out.trim().to_owned(), color)
+    }
+
+    /// Who is aimed at, as long as the server says so: at the bottom left, or
+    /// under the crosshair with `hud_centerid`.
+    fn draw_status_bar(&self, size: [f32; 2], client: &Client, rects: &mut Vec<HudRect>) {
+        let watching = !self.status.playable && self.status.spectator_mode != 0;
+        if watching || self.hide & HIDE_ALL != 0 {
             return;
         }
-        let y = size[1] * 0.55;
-        for (row, line) in cleaned.lines().enumerate() {
-            let width = line.chars().count() as f32 * 6.0 * scale;
-            text(
-                rects,
-                line,
-                [(size[0] - width) * 0.5, y + row as f32 * 12.0 * scale],
-                scale,
-                color,
-            );
+        let px = chat_font_height(size[1]);
+        for (row, template) in self.status_lines.iter().enumerate() {
+            let (line, color) = self.status_line(template, client);
+            if line.is_empty() {
+                continue;
+            }
+            let position = if row == 0 && self.name_centered.get() {
+                let x = (size[0] - chat_text_width(&line, px)) * 0.5;
+                [x.max(0.0), size[1] * 0.5 + px]
+            } else {
+                [CHAT_MARGIN_X, status_bar_top(size[1]) - row as f32 * px]
+            };
+            chat_text(rects, &line, position, px, color);
         }
     }
 
     fn draw_bar(&self, size: [f32; 2], scale: f32, rects: &mut Vec<HudRect>, hud_color: [f32; 4]) {
-        // Stock CHudProgressBar: ScreenWidth/4, ScreenHeight*2/3, w=ScreenWidth/2.
-        let width = size[0] * 0.5;
-        let height = (10.0 * scale).round().max(8.0);
-        let x = size[0] * 0.25;
-        let y = size[1] * 2.0 / 3.0;
-        let inset = (2.0 * scale).max(2.0);
+        let y = (size[1] * 0.5).floor() + BAR_BELOW_CENTER;
         if let Some((deadline, total)) = self.bar {
             let left = deadline.saturating_duration_since(Instant::now());
             if !left.is_zero() {
-                let fraction =
-                    (1.0 - left.as_secs_f32() / total.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
-                rects.push(HudRect::solid(
-                    [x, y],
-                    [x + width, y + height],
-                    [0.05, 0.05, 0.05, 0.75],
-                ));
-                rects.push(HudRect::solid(
-                    [x + inset, y + inset],
-                    [
-                        x + inset + fraction * (width - inset * 2.0),
-                        y + height - inset,
-                    ],
-                    [1.0, 0.55, 0.0, 1.0],
-                ));
+                let fraction = 1.0 - left.as_secs_f32() / total.as_secs_f32().max(0.001);
+                progress_bar(size[0], y, self.hud_scale.get(), fraction, hud_color, rects);
                 return;
             }
         }
@@ -2665,19 +3174,14 @@ impl LiveHud {
                 );
                 hy + 16.0 * scale
             };
-            rects.push(HudRect::solid(
-                [x, bar_y],
-                [x + width, bar_y + height],
-                [0.05, 0.05, 0.05, 0.75],
-            ));
-            rects.push(HudRect::solid(
-                [x + inset, bar_y + inset],
-                [
-                    x + inset + fraction * (width - inset * 2.0),
-                    bar_y + height - inset,
-                ],
-                [1.0, 0.55, 0.0, 1.0],
-            ));
+            progress_bar(
+                size[0],
+                bar_y,
+                self.hud_scale.get(),
+                fraction,
+                hud_color,
+                rects,
+            );
         }
     }
 
@@ -2742,76 +3246,34 @@ impl LiveHud {
         ));
     }
 
+    /// The arcs round the crosshair on the sides the player was hit from.
     fn draw_damage(&self, size: [f32; 2], rects: &mut Vec<HudRect>) {
-        let now = Instant::now();
-        if self.damage_pulse_until.is_some_and(|until| until > now) {
-            let remain = self
-                .damage_pulse_until
-                .map(|until| (until - now).as_secs_f32() / 0.12)
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0);
-            rects.push(HudRect {
-                min: [0.0, 0.0],
-                max: size,
-                color: [0.85, 0.05, 0.02, 0.28 * remain],
-                uv: None,
-                overview: false,
-                avatar: false,
-                additive: false,
-                disc: None,
-            });
+        // Part of the stock health display: gone with it, and for spectators.
+        if !self.status.playable || self.hide & (HIDE_HEALTH | HIDE_ALL) != 0 {
+            return;
         }
-        let [cx, cy] = [size[0] * 0.5, size[1] * 0.5];
-        let radius = size[1] * 0.28;
-        let scale = (size[1] / 480.0).max(1.0);
-        // `dmg_*` sprites in hud.txt are status icons (bio/cold/…), not
-        // directional pain wedges — using them here drew a huge random glyph.
-        for mark in self.damage.iter().filter(|mark| mark.expires > now) {
-            let alpha = ((mark.expires - now).as_secs_f32() / 0.8).clamp(0.0, 1.0);
-            // Screen Y is down; yaw 0 is forward (+screen up).
-            let x = cx + mark.yaw.sin() * radius;
-            let y = cy - mark.yaw.cos() * radius;
-            let color = [1.0, 0.15, 0.1, 0.7 * alpha];
-            let (sx, sy) = (mark.yaw.sin(), -mark.yaw.cos());
-            let (px, py) = (-sy, sx);
-            let tip = [x + sx * 14.0 * scale, y + sy * 14.0 * scale];
-            let base = [x - sx * 6.0 * scale, y - sy * 6.0 * scale];
-            let half = 7.0 * scale;
-            let thick = (2.5 * scale).max(2.0);
-            rects.push(HudRect {
-                min: [
-                    tip[0].min(base[0]) - thick * 0.5,
-                    tip[1].min(base[1]) - thick * 0.5,
-                ],
-                max: [
-                    tip[0].max(base[0]) + thick * 0.5,
-                    tip[1].max(base[1]) + thick * 0.5,
-                ],
-                color,
-                uv: None,
-                overview: false,
-                avatar: false,
-                additive: false,
-                disc: None,
-            });
-            let left = [base[0] + px * half, base[1] + py * half];
-            let right = [base[0] - px * half, base[1] - py * half];
-            rects.push(HudRect {
-                min: [
-                    left[0].min(right[0]) - thick * 0.35,
-                    left[1].min(right[1]) - thick * 0.35,
-                ],
-                max: [
-                    left[0].max(right[0]) + thick * 0.35,
-                    left[1].max(right[1]) + thick * 0.35,
-                ],
-                color: [color[0], color[1], color[2], color[3] * 0.85],
-                uv: None,
-                overview: false,
-                avatar: false,
-                additive: false,
-                disc: None,
-            });
+        let Some(sprites) = &self.sprites else {
+            return;
+        };
+        let scale = SPRITE_SCALE * self.hud_scale.get();
+        for (side, strength) in self.pain_left(Instant::now()).into_iter().enumerate() {
+            let name = format!("pain_{side}");
+            let Some([w, h]) = sprites.size_of(&name) else {
+                continue;
+            };
+            if strength <= PAIN_SEEN {
+                continue;
+            }
+            let (w, h) = (w * scale, h * scale);
+            let [x, y] = [size[0] * 0.5, size[1] * 0.5];
+            let at = [
+                [x - w * 0.5, y - h * 3.0],
+                [x + w * 2.0, y - h * 0.5],
+                [x - w * 0.5, y + h * 2.0],
+                [x - w * 3.0, y - h * 0.5],
+            ][side];
+            let shade = strength.max(0.5);
+            rects.extend(sprites.blit(&name, at, scale, [shade, shade, shade, 1.0]));
         }
     }
 
@@ -3072,7 +3534,9 @@ impl LiveHud {
                 overview: false,
                 avatar: false,
                 additive: false,
+                glyph: false,
                 disc: None,
+                quad: None,
             });
         }
     }
@@ -3178,10 +3642,14 @@ impl LiveHud {
                 white,
             );
         } else {
-            // Mode 1/2: cmdrate-ish line (our ~60 Hz send).
+            // Mode 1/2: the command rate.
             text(
                 rects,
-                catalog.t(i18n::Key::HudNetCommands),
+                &i18n::tr!(
+                    catalog,
+                    i18n::Key::HudNetCommands,
+                    rate = format_args!("{:.0}", self.net_cmdrate)
+                ),
                 [x0 + 4.0 * scale, y],
                 scale,
                 [0.85, 0.85, 0.85, 0.85],
@@ -3238,11 +3706,13 @@ impl LiveHud {
             overview: false,
             avatar: false,
             additive: false,
+            glyph: false,
             disc: None,
+            quad: None,
         });
     }
 
-    /// CS Steam SpectatorGUI: letterbox bars + scores/timer/map + target strip.
+    /// CS Steam / NextClient SpectatorGUI: letterbox bars + scores/timer/map + target strip.
     fn draw_spectator_gui(
         &self,
         size: [f32; 2],
@@ -3251,9 +3721,10 @@ impl LiveHud {
         rects: &mut Vec<HudRect>,
     ) {
         let hud_scale = (size[1] / 480.0).max(1.0);
-        let bar = (size[1] * 64.0 / 480.0).round();
+        let bar = (size[1] * 54.0 / 480.0).round();
         let orange = [1.0, 176.0 / 255.0, 0.0, 1.0];
-        let bar_alpha = [0.0, 0.0, 0.0, 153.0 / 255.0];
+        let muted = [1.0, 176.0 / 255.0, 0.0, 0.72];
+        let bar_alpha = [0.0, 0.0, 0.0, 175.0 / 255.0];
         let char_w = 6.0 * hud_scale;
         let xres = |x: f32| (x * size[0] / 640.0).round();
 
@@ -3264,12 +3735,12 @@ impl LiveHud {
             bar_alpha,
         ));
 
-        // Top right: the team scores, a divider, then money or the map
-        // above the round timer. The original lets that column run off the
-        // screen; here it is measured first.
-        const FONT: f32 = 2.0;
+        // Top right: team scores, amber divider, money or map above round timer.
+        // Scaled proportionally to `bar` so it stays centered at every resolution.
+        let top_font = (hud_scale * 0.9).max(1.0);
         let (t_wins, ct_wins) = self.team_score;
-        let [line1, line2] = [33.0, 60.0];
+        let line1 = (bar * 0.20).round();
+        let line2 = (bar * 0.56).round();
         let on_team = matches!(
             self.team_of(client.server.as_ref().map_or(0, |s| s.player_number + 1)),
             Some("CT" | "TERRORIST")
@@ -3279,20 +3750,21 @@ impl LiveHud {
         } else {
             self.map_label.clone()
         };
-        let timer = if self.bomb_planted {
-            self.catalog().t(i18n::Key::HudBombTimer).to_owned()
-        } else if let Some(deadline) = self.round_deadline {
+        // A planted bomb takes the round clock away, as in the game.
+        let timer = if let Some(deadline) = self.round_deadline.filter(|_| !self.bomb_planted) {
             let secs = deadline.saturating_duration_since(Instant::now()).as_secs();
             format!("{}:{:02}", secs / 60, secs % 60)
         } else {
             String::new()
         };
-        const WATCH: f32 = 24.0;
-        let column = text_width(&info, FONT)
-            .max(WATCH + 8.0 + text_width(&timer, FONT))
+        let watch = (12.0 * top_font).round();
+        let gap = (4.0 * top_font).round();
+        let column = text_width(&info, top_font)
+            .max(watch + gap + text_width(&timer, top_font))
             .ceil();
-        let info_x = size[0] - column - 12.0;
-        let divider = info_x - 17.0;
+        let pad = (10.0 * hud_scale).round();
+        let info_x = size[0] - column - pad;
+        let divider = info_x - (10.0 * hud_scale).round();
         for (key, fallback, wins, y) in [
             (
                 "Cstrike_Spec_CT_Score",
@@ -3313,118 +3785,208 @@ impl LiveHud {
                 .map(String::as_str)
                 .unwrap_or(fallback);
             let value = format!("{} {wins}", label.trim_end());
-            let x = divider - 27.0 - text_width(&value, FONT);
-            text(rects, &value, [x, y], FONT, orange);
+            let x = divider - (12.0 * hud_scale).round() - text_width(&value, top_font);
+            text(rects, &value, [x, y], top_font, orange);
         }
         rects.push(HudRect::solid(
-            [divider, 27.0],
-            [divider + 1.0, 94.0],
-            [188.0 / 255.0, 112.0 / 255.0, 0.0, 128.0 / 255.0],
+            [divider, (bar * 0.16).round()],
+            [divider + 1.0, (bar * 0.86).round()],
+            [188.0 / 255.0, 112.0 / 255.0, 0.0, 160.0 / 255.0],
         ));
-        text(rects, &info, [info_x, line1], FONT, orange);
+        text(rects, &info, [info_x, line1], top_font, orange);
         if !timer.is_empty() {
             if let Some(sprites) = &self.sprites {
-                let native = sprites.size_of("stopwatch").map_or(WATCH, |[w, _]| w);
+                let native = sprites.size_of("stopwatch").map_or(watch, |[w, _]| w);
                 let at = [info_x, line2];
-                rects.extend(sprites.blit("stopwatch", at, WATCH / native.max(1.0), orange));
+                rects.extend(sprites.blit("stopwatch", at, watch / native.max(1.0), orange));
             }
-            text(rects, &timer, [info_x + WATCH + 8.0, line2], FONT, orange);
+            text(
+                rects,
+                &timer,
+                [info_x + watch + gap, line2],
+                top_font,
+                orange,
+            );
         }
 
-        // Without the menu there is only the watched player's name.
+        // Without the options menu: watched player's name centered + subtle mode & hint.
+        let mode_label = spectator_mode_name(self.status.spectator_mode, self.catalog());
         if !self.spec_menu_open {
-            let name = self.spectator_caption();
-            let color = notice_color(self.team_of(self.status.spectator_target_id));
-            let x = (size[0] - text_width(&name, FONT)) * 0.5;
-            let y = (size[1] - bar * 0.65).round();
-            text(rects, &name, [x, y], FONT, color);
-            self.draw_spectator_map(size, hud_scale, rects);
+            let caption = if matches!(self.status.spectator_mode, 3 | 5)
+                && self.status.spectator_target.is_empty()
+            {
+                mode_label.to_owned()
+            } else {
+                self.spectator_caption()
+            };
+            let name_font = (hud_scale * 1.15).max(1.2);
+            let color = if matches!(self.status.spectator_mode, 3 | 5)
+                && self.status.spectator_target.is_empty()
+            {
+                orange
+            } else {
+                notice_color(self.team_of(self.status.spectator_target_id))
+            };
+            let x = (size[0] - text_width(&caption, name_font)) * 0.5;
+            let y = (size[1] - bar * 0.62).round();
+            text(rects, &caption, [x, y], name_font, color);
+            let _ = muted;
+
+            self.draw_spectator_map(size, rects);
             return;
         }
 
-        // ── Bottom bar: Options | ◄ name (hp) ► | camera mode ───────────
-        let btn_y = size[1] - bar + (30.0 * hud_scale).round();
+        // ── Bottom bar: Options ▾ | < name (hp) ▾ > | camera mode ▾ ─────
         let btn_h = (22.0 * hud_scale).round();
-        let frame = |rects: &mut Vec<HudRect>, x: f32, w: f32| {
-            // Hollow orange button outline (DrawRectangle look).
+        let btn_y = size[1] - bar + ((bar - btn_h) * 0.5).round();
+        let border_col = [188.0 / 255.0, 112.0 / 255.0, 0.0, 0.85];
+        let box_fill = [0.0, 0.0, 0.0, 0.72];
+        let hover_fill = [196.0 / 255.0, 130.0 / 255.0, 0.0, 0.45];
+        let [cx, cy] = self.spec_cursor;
+        let hit = |x: f32, y: f32, w: f32, h: f32| cx >= x && cx <= x + w && cy >= y && cy <= y + h;
+        let draw_box = |rects: &mut Vec<HudRect>, x: f32, y: f32, w: f32, h: f32, active: bool| {
             let thick = (1.0 * hud_scale).max(1.0);
-            let y = btn_y;
-            let color = [orange[0], orange[1], orange[2], 0.85];
-            rects.push(HudRect::solid([x, y], [x + w, y + thick], color));
             rects.push(HudRect::solid(
-                [x, y + btn_h - thick],
-                [x + w, y + btn_h],
-                color,
+                [x, y],
+                [x + w, y + h],
+                if active { hover_fill } else { box_fill },
             ));
-            rects.push(HudRect::solid([x, y], [x + thick, y + btn_h], color));
+            rects.push(HudRect::solid([x, y], [x + w, y + thick], border_col));
+            rects.push(HudRect::solid(
+                [x, y + h - thick],
+                [x + w, y + h],
+                border_col,
+            ));
+            rects.push(HudRect::solid([x, y], [x + thick, y + h], border_col));
             rects.push(HudRect::solid(
                 [x + w - thick, y],
-                [x + w, y + btn_h],
-                color,
+                [x + w, y + h],
+                border_col,
             ));
         };
+        let draw_caret = |rects: &mut Vec<HudRect>, right_x: f32, mid_y: f32| {
+            // Small downward triangle on the right edge of combo boxes.
+            let rows = (3.0 * hud_scale).round().max(3.0) as i32;
+            let cx = right_x - (8.0 * hud_scale).round();
+            let top_y = mid_y - (rows as f32) * 0.5;
+            for r in 0..rows {
+                let half = (rows - 1 - r) as f32;
+                rects.push(HudRect::solid(
+                    [cx - half, top_y + r as f32],
+                    [cx + half + 1.0, top_y + r as f32 + 1.0],
+                    orange,
+                ));
+            }
+        };
 
-        // Options (left) — DUCK / spec_menu
-        let opt_x = 5.0 * hud_scale;
-        let opt_w = 135.0 * hud_scale;
-        frame(rects, opt_x, opt_w);
+        let btn_font = (hud_scale * 0.9).max(1.0);
+        let text_y = btn_y + ((btn_h - 9.0 * btn_font) * 0.5).max(2.0);
+        let opt_x = (5.0 * hud_scale).round();
+        let opt_w = xres(135.0);
+        let mid_w = xres(300.0);
+        let mid_x = (size[0] * 0.5 - xres(150.0)).round();
+        let arrow_w = xres(20.0);
+        let prev_x = (size[0] * 0.5 - xres(175.0)).round();
+        let next_x = (size[0] * 0.5 + xres(155.0)).round();
+        let view_w = xres(135.0);
+        let view_x = (size[0] - xres(140.0)).round();
+
+        // Options (left)
+        draw_box(
+            rects,
+            opt_x,
+            btn_y,
+            opt_w,
+            btn_h,
+            self.spec_popup == SpecPopup::Options || hit(opt_x, btn_y, opt_w, btn_h),
+        );
         text(
             rects,
             self.catalog().t(i18n::Key::HudOptions),
-            [opt_x + 10.0 * hud_scale, btn_y + 4.0 * hud_scale],
-            hud_scale,
+            [opt_x + 8.0 * hud_scale, text_y],
+            btn_font,
             orange,
         );
+        draw_caret(rects, opt_x + opt_w, btn_y + btn_h * 0.5);
 
-        // BottomSpectator.res: playerprev c-175, playercombo c-150×300, playernext c155.
-        let name = self.spectator_caption();
-        let name_color = team_hud_color(self.team_of(self.status.spectator_target_id));
-        let mid_w = xres(300.0);
-        let mid_x = size[0] * 0.5 - xres(150.0);
-        let arrow_w = xres(20.0);
-        let prev_x = size[0] * 0.5 - xres(175.0);
-        let next_x = size[0] * 0.5 + xres(155.0);
-        frame(rects, prev_x, arrow_w);
+        // Prev / Player combo / Next (center)
+        draw_box(
+            rects,
+            prev_x,
+            btn_y,
+            arrow_w,
+            btn_h,
+            hit(prev_x, btn_y, arrow_w, btn_h),
+        );
         text(
             rects,
             "<",
-            [prev_x + 6.0 * hud_scale, btn_y + 4.0 * hud_scale],
-            hud_scale,
+            [prev_x + (arrow_w - text_width("<", btn_font)) * 0.5, text_y],
+            btn_font,
             orange,
         );
-        frame(rects, mid_x, mid_w);
-        let name_x = mid_x + (mid_w - name.chars().count() as f32 * char_w) * 0.5;
+
+        let name = self.spectator_caption();
+        let name_color = if self.status.spectator_target.is_empty() {
+            orange
+        } else {
+            team_hud_color(self.team_of(self.status.spectator_target_id))
+        };
+        draw_box(
+            rects,
+            mid_x,
+            btn_y,
+            mid_w,
+            btn_h,
+            self.spec_popup == SpecPopup::Players || hit(mid_x, btn_y, mid_w, btn_h),
+        );
         text(
             rects,
             &name,
-            [name_x, btn_y + 4.0 * hud_scale],
-            hud_scale,
+            [mid_x + 8.0 * hud_scale, text_y],
+            btn_font,
             name_color,
         );
-        frame(rects, next_x, arrow_w);
+        draw_caret(rects, mid_x + mid_w, btn_y + btn_h * 0.5);
+
+        draw_box(
+            rects,
+            next_x,
+            btn_y,
+            arrow_w,
+            btn_h,
+            hit(next_x, btn_y, arrow_w, btn_h),
+        );
         text(
             rects,
             ">",
-            [next_x + 6.0 * hud_scale, btn_y + 4.0 * hud_scale],
-            hud_scale,
+            [next_x + (arrow_w - text_width(">", btn_font)) * 0.5, text_y],
+            btn_font,
             orange,
         );
 
-        // viewcombo: r140, 135×22
+        // Camera mode combo (right)
         let mode = spectator_mode_name(self.status.spectator_mode, self.catalog());
-        let view_w = xres(135.0);
-        let view_x = size[0] - xres(140.0);
-        frame(rects, view_x, view_w);
+        draw_box(
+            rects,
+            view_x,
+            btn_y,
+            view_w,
+            btn_h,
+            self.spec_popup == SpecPopup::Modes || hit(view_x, btn_y, view_w, btn_h),
+        );
         text(
             rects,
             mode,
-            [view_x + 8.0 * hud_scale, btn_y + 4.0 * hud_scale],
-            hud_scale,
+            [view_x + 8.0 * hud_scale, text_y],
+            btn_font,
             orange,
         );
+        draw_caret(rects, view_x + view_w, btn_y + btn_h * 0.5);
 
-        self.draw_spectator_map(size, hud_scale, rects);
-        self.draw_spectator_options(size, hud_scale, rects);
+        let _ = char_w;
+        self.draw_spectator_map(size, rects);
+        self.draw_spectator_popup(size, hud_scale, bar, client, rects);
         let _ = scale;
     }
 
@@ -3447,12 +4009,93 @@ impl LiveHud {
         }
     }
 
-    /// The full map in the map modes, otherwise the round radar.
-    fn draw_spectator_map(&self, size: [f32; 2], hud_scale: f32, rects: &mut Vec<HudRect>) {
-        if matches!(self.status.spectator_mode, 5 | 6) {
-            self.draw_overview_panel(size, hud_scale, true, rects);
-        } else if self.spec_pip {
+    /// The inset map outside the map modes, which draw it whole.
+    fn draw_spectator_map(&self, size: [f32; 2], rects: &mut Vec<HudRect>) {
+        if !matches!(self.status.spectator_mode, 5 | 6) && self.spec_pip {
             self.draw_round_radar(size, rects);
+        }
+    }
+
+    /// The overview lying in the world, seen through the map camera: its
+    /// layer at `HEIGHT`, the players marked on it.
+    fn draw_map_view(&self, size: [f32; 2], rects: &mut Vec<HudRect>) {
+        self.draw_map_layer(size, rects);
+        // The frame of the inset, which the renderer fills.
+        if self.spec_pip && !self.status.spectator_target.is_empty() {
+            let [x, y, width, height] = spectator_inset_rect(size);
+            rects.push(HudRect::solid(
+                [x - 2.0, y - 2.0],
+                [x + width + 2.0, y + height + 2.0],
+                [1.0, 0.63, 0.0, 0.8],
+            ));
+        }
+    }
+
+    fn draw_map_layer(&self, size: [f32; 2], rects: &mut Vec<HudRect>) {
+        rects.push(HudRect::solid([0.0, 0.0], size, [0.0, 0.0, 0.0, 1.0]));
+        let (Some(ov), Some(view)) = (&self.overview, &self.map_view) else {
+            return;
+        };
+        let (forward, right) = (view.forward(), view.right());
+        let up = right.cross(forward);
+        // A 90 degree view; a wide window keeps the whole 4:3 picture.
+        let focal = (size[0] * 0.5).min(size[1] * (2.0 / 3.0));
+        let project = |point: Vec3| {
+            let to = point - view.origin;
+            let depth = to.dot(forward).max(1.0);
+            [
+                size[0] * 0.5 + to.dot(right) / depth * focal,
+                size[1] * 0.5 - to.dot(up) / depth * focal,
+            ]
+        };
+        // The layer and everything on it sink as the view tips over.
+        let level = ov.height * (90.0 - view.pitch) / 90.0;
+        // Small flat pieces keep the perspective close enough.
+        const COLUMNS: usize = 32;
+        const ROWS: usize = 24;
+        for row in 0..ROWS {
+            for column in 0..COLUMNS {
+                let uvs = [[0, 0], [1, 0], [1, 1], [0, 1]].map(|[x, y]| {
+                    [
+                        (column + x) as f32 / COLUMNS as f32,
+                        (row + y) as f32 / ROWS as f32,
+                    ]
+                });
+                let corners = uvs.map(|uv| {
+                    let [x, y] = ov.uv_to_world(uv);
+                    project(Vec3::new(x, y, level))
+                });
+                rects.push(HudRect::overview_quad(corners, uvs));
+            }
+        }
+        let radius = (size[1] / 100.0).max(4.0);
+        for blip in &self.overview_blips {
+            let [x, y] = blip.position;
+            let color = match blip.kind {
+                2 => [1.0, 0.2, 0.15, 1.0],  // bomb
+                3 => [1.0, 0.85, 0.35, 1.0], // hostage
+                1 => [0.35, 0.65, 1.0, 1.0],
+                _ => [1.0, 0.55, 0.15, 1.0],
+            };
+            let at = project(Vec3::new(x, y, level));
+            if blip.is_target {
+                rects.push(HudRect::circle(at, radius * 1.5, [1.0, 1.0, 0.2, 1.0]));
+            }
+            rects.push(HudRect::circle(at, radius, color));
+            if let Some(name) = &blip.name {
+                let px = (size[1] / 54.0).round().max(11.0);
+                let left = at[0] - chat_text_width(name, px) * 0.5;
+                chat_text(rects, name, [left, at[1] + radius + 2.0], px, color);
+            }
+        }
+        // Which way the watched player faces.
+        if let Some((x, y, yaw)) = self.overview_focus {
+            let (sin, cos) = yaw.to_radians().sin_cos();
+            for step in 2..=6 {
+                let reach = step as f32 * 30.0;
+                let at = project(Vec3::new(x + cos * reach, y + sin * reach, level));
+                rects.push(HudRect::circle(at, radius * 0.35, [1.0, 1.0, 0.35, 0.9]));
+            }
         }
     }
 
@@ -3501,190 +4144,279 @@ impl LiveHud {
         rects.push(HudRect::circle(center, 5.5, [0.1, 0.9, 0.2, 1.0]));
     }
 
-    /// Draw overview BMP either full (between letterbox bars) or as inset PiP.
-    fn draw_overview_panel(
+    /// Living / active players for the center spectator player dropdown.
+    fn spec_player_entries(&self, client: &Client) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for &id in self.scores.keys() {
+            let Some(raw) = player_name(client, id) else {
+                continue;
+            };
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let team = self.team_of(id).unwrap_or("");
+            if team.eq_ignore_ascii_case("SPECTATOR") {
+                continue;
+            }
+            let label = if team.eq_ignore_ascii_case("CT") {
+                format!("{name} (CT)")
+            } else if team.eq_ignore_ascii_case("TERRORIST") {
+                format!("{name} (TERRORIST)")
+            } else {
+                name.to_owned()
+            };
+            out.push((name.to_owned(), label));
+        }
+        out
+    }
+
+    /// Popup menu rising upward from the active bottom-bar dropdown (CS 1.6 / NextClient).
+    fn draw_spectator_popup(
         &self,
         size: [f32; 2],
         hud_scale: f32,
-        fullscreen: bool,
+        bar: f32,
+        client: &Client,
         rects: &mut Vec<HudRect>,
     ) {
-        let Some(ov) = &self.overview else {
+        if self.spec_popup == SpecPopup::None {
             return;
-        };
-        let bar = (66.0 * hud_scale).round();
-        let (x, y, w, h) = if fullscreen {
-            let y = bar;
-            let h = (size[1] - bar * 2.0).max(64.0);
-            let aspect = ov.size[0] as f32 / (ov.size[1] as f32).max(1.0);
-            let mut w = size[0];
-            let mut hh = w / aspect;
-            if hh > h {
-                hh = h;
-                w = hh * aspect;
-            }
-            ((size[0] - w) * 0.5, y + (h - hh) * 0.5, w, hh)
-        } else {
-            // XRES inset from overview txt (default 4,4,240,180), under top bar.
-            let [ix, iy, iw, ih] = ov.inset;
-            (
-                ix * hud_scale,
-                bar + iy * hud_scale,
-                iw * hud_scale,
-                ih * hud_scale,
-            )
-        };
-        // Dark backing
-        rects.push(HudRect::solid(
-            [x - 2.0, y - 2.0],
-            [x + w + 2.0, y + h + 2.0],
-            [0.0, 0.0, 0.0, 0.85],
-        ));
-        rects.push(HudRect::overview_image(
-            [x, y],
-            [x + w, y + h],
-            [0.0, 0.0, 1.0, 1.0],
-            [1.0, 1.0, 1.0, 1.0],
-        ));
-        // Player / objective blips
-        let dot = (3.0 * hud_scale).max(2.0);
-        for &(wx, wy, kind, is_target) in &self.overview_blips {
-            let [u, v] = ov.world_to_uv(wx, wy);
-            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                continue;
-            }
-            let px = x + u * w;
-            let py = y + v * h;
-            let (color, s) = match kind {
-                2 => ([1.0, 0.2, 0.15, 1.0], dot * 1.4),  // bomb
-                3 => ([1.0, 0.85, 0.35, 1.0], dot * 1.2), // hostage
-                _ if is_target => ([1.0, 1.0, 0.2, 1.0], dot * 1.6),
-                1 => ([0.35, 0.65, 1.0, 1.0], dot),
-                _ => ([1.0, 0.55, 0.15, 1.0], dot),
-            };
-            rects.push(HudRect::solid([px - s, py - s], [px + s, py + s], color));
         }
-        // Facing markers for the watched player (CS overview cone).
-        if let Some((fx, fy, yaw)) = self.overview_focus {
-            let [u, v] = ov.world_to_uv(fx, fy);
-            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                let px = x + u * w;
-                let py = y + v * h;
-                // Overview v flips world Y; yaw 0 = +X in GoldSrc.
-                let mut rad = yaw.to_radians();
-                if ov.rotated {
-                    rad -= std::f32::consts::FRAC_PI_2;
-                }
-                let len = (16.0 * hud_scale).max(10.0);
-                let cone = [1.0, 1.0, 0.35, 0.9];
-                for i in 1..=5 {
-                    let t = i as f32 / 5.0;
-                    let sx = px + rad.cos() * len * t;
-                    let sy = py - rad.sin() * len * t;
-                    let s = if i == 5 { dot * 1.1 } else { dot * 0.55 };
-                    rects.push(HudRect::solid([sx - s, sy - s], [sx + s, sy + s], cone));
-                }
+        let orange = [1.0, 176.0 / 255.0, 0.0, 1.0];
+        let border = [188.0 / 255.0, 112.0 / 255.0, 0.0, 0.85];
+        let panel_bg = [0.0, 0.0, 0.0, 0.82];
+        let active_bg = [196.0 / 255.0, 130.0 / 255.0, 0.0, 0.50];
+        let xres = |x: f32| (x * size[0] / 640.0).round();
+        let row_h = (28.0 * hud_scale).round();
+        let font = (hud_scale * 0.9).max(1.0);
+        let [cx, cy] = self.spec_cursor;
+        let hit = |x: f32, y: f32, w: f32, h: f32| cx >= x && cx <= x + w && cy >= y && cy <= y + h;
+
+        let (x, w, rows): (f32, f32, Vec<(String, bool)>) = match self.spec_popup {
+            SpecPopup::None => return,
+            SpecPopup::Options => {
+                let opt_x = (5.0 * hud_scale).round();
+                let opt_w = xres(135.0);
+                let pip = if self.spec_pip {
+                    self.catalog().t(i18n::Key::HudPipOOn)
+                } else {
+                    self.catalog().t(i18n::Key::HudPipOOff)
+                };
+                let director = self.catalog().t(if self.spec_auto_director {
+                    i18n::Key::HudAutoDirectorOn
+                } else {
+                    i18n::Key::HudAutoDirectorOff
+                });
+                (
+                    opt_x,
+                    opt_w,
+                    vec![
+                        (self.catalog().t(i18n::Key::HudCloseDuck).to_owned(), false),
+                        (pip.to_owned(), self.spec_pip),
+                        (
+                            self.catalog().t(i18n::Key::HudShowScoresTab).to_owned(),
+                            self.scoreboard,
+                        ),
+                        (director.to_owned(), self.spec_auto_director),
+                    ],
+                )
             }
+            SpecPopup::Players => {
+                let mid_w = xres(300.0);
+                let mid_x = (size[0] * 0.5 - xres(150.0)).round();
+                let max_rows = (((size[1] - bar * 2.0 - 8.0) / row_h).floor() as usize).max(1);
+                let list = self
+                    .spec_player_entries(client)
+                    .into_iter()
+                    .take(max_rows)
+                    .map(|(raw, label)| {
+                        let selected = raw.eq_ignore_ascii_case(&self.status.spectator_target);
+                        (label, selected)
+                    })
+                    .collect();
+                (mid_x, mid_w, list)
+            }
+            SpecPopup::Modes => {
+                let view_w = xres(135.0);
+                let view_x = (size[0] - xres(140.0)).round();
+                let modes: [(&str, i32); 6] = [
+                    (self.catalog().t(i18n::Key::HudChaseMapOverview), 6),
+                    (self.catalog().t(i18n::Key::HudFreeMapOverview), 5),
+                    (self.catalog().t(i18n::Key::HudFirstPerson), 4),
+                    (self.catalog().t(i18n::Key::HudFreeLook), 3),
+                    (self.catalog().t(i18n::Key::HudFreeChaseCamera), 2),
+                    (self.catalog().t(i18n::Key::HudLockedChaseCamera), 1),
+                ];
+                let list = modes
+                    .into_iter()
+                    .map(|(label, mode)| (label.to_owned(), self.status.spectator_mode == mode))
+                    .collect();
+                (view_x, view_w, list)
+            }
+        };
+
+        if rows.is_empty() {
+            return;
+        }
+        let panel_h = rows.len() as f32 * row_h;
+        let top_y = (size[1] - bar - panel_h).max(bar + 2.0);
+        let thick = (1.0 * hud_scale).max(1.0);
+        rects.push(HudRect::solid(
+            [x, top_y],
+            [x + w, top_y + panel_h],
+            panel_bg,
+        ));
+        rects.push(HudRect::solid([x, top_y], [x + w, top_y + thick], border));
+        rects.push(HudRect::solid(
+            [x, top_y + panel_h - thick],
+            [x + w, top_y + panel_h],
+            border,
+        ));
+        rects.push(HudRect::solid(
+            [x, top_y],
+            [x + thick, top_y + panel_h],
+            border,
+        ));
+        rects.push(HudRect::solid(
+            [x + w - thick, top_y],
+            [x + w, top_y + panel_h],
+            border,
+        ));
+
+        for (index, (label, selected)) in rows.into_iter().enumerate() {
+            let ry = top_y + index as f32 * row_h;
+            let hovered = hit(x, ry, w, row_h);
+            if selected || hovered {
+                rects.push(HudRect::solid(
+                    [x + thick, ry],
+                    [x + w - thick, ry + row_h],
+                    active_bg,
+                ));
+            }
+            let ty = ry + ((row_h - 9.0 * font) * 0.5).max(2.0);
+            text(rects, &label, [x + 8.0 * hud_scale, ty], font, orange);
         }
     }
 
-    /// Spectate Options panel (right column of CHudSpectatorGui).
-    fn draw_spectator_options(&self, size: [f32; 2], hud_scale: f32, rects: &mut Vec<HudRect>) {
-        let orange = [1.0, 176.0 / 255.0, 0.0, 1.0];
-        let entries: [(&str, i32); 6] = [
-            (self.catalog().t(i18n::Key::HudChaseMapOverview), 6),
-            (self.catalog().t(i18n::Key::HudFreeMapOverview), 5),
-            (self.catalog().t(i18n::Key::HudFirstPerson), 4),
-            (self.catalog().t(i18n::Key::HudFreeLook), 3),
-            (self.catalog().t(i18n::Key::HudFreeChaseCamera), 2),
-            (self.catalog().t(i18n::Key::HudLockedChaseCamera), 1),
-        ];
-        let bar = (66.0 * hud_scale).round();
-        let btn_h = (size[1] / 10.0).round().max(28.0);
-        let btn_w = (size[0] / 16.0 * 4.0).round();
-        let x = size[0] - btn_w - (size[0] / 16.0 * 0.5);
-        // Stack upward from above the bottom bar (YPOS 7.5 → 2.5 in 10-row grid).
-        let mut y = size[1] - bar - btn_h - 4.0 * hud_scale;
-        for (label, mode) in entries.into_iter().rev() {
-            let active = self.status.spectator_mode == mode;
-            let fill = if active {
-                [orange[0], orange[1], orange[2], 0.22]
+    /// Handle a left-click while the bottom spectator bar is open.
+    pub fn click_spectator_menu(
+        &mut self,
+        size: [f32; 2],
+        cursor: [f32; 2],
+        client: &Client,
+    ) -> Option<SpecAction> {
+        self.spec_cursor = cursor;
+        let [cx, cy] = cursor;
+        let hud_scale = (size[1] / 480.0).max(1.0);
+        let bar = (size[1] * 54.0 / 480.0).round();
+        let btn_h = (22.0 * hud_scale).round();
+        let btn_y = size[1] - bar + ((bar - btn_h) * 0.5).round();
+        let xres = |x: f32| (x * size[0] / 640.0).round();
+        let row_h = (28.0 * hud_scale).round();
+        let hit = |x: f32, y: f32, w: f32, h: f32| cx >= x && cx <= x + w && cy >= y && cy <= y + h;
+
+        let opt_x = (5.0 * hud_scale).round();
+        let opt_w = xres(135.0);
+        let mid_w = xres(300.0);
+        let mid_x = (size[0] * 0.5 - xres(150.0)).round();
+        let arrow_w = xres(20.0);
+        let prev_x = (size[0] * 0.5 - xres(175.0)).round();
+        let next_x = (size[0] * 0.5 + xres(155.0)).round();
+        let view_w = xres(135.0);
+        let view_x = (size[0] - xres(140.0)).round();
+
+        // 1. Check active popup rows first.
+        match self.spec_popup {
+            SpecPopup::Options => {
+                let count = 4usize;
+                let panel_h = count as f32 * row_h;
+                let top_y = (size[1] - bar - panel_h).max(bar + 2.0);
+                if hit(opt_x, top_y, opt_w, panel_h) {
+                    let idx = ((cy - top_y) / row_h).floor() as usize;
+                    self.spec_popup = SpecPopup::None;
+                    return match idx {
+                        0 => Some(SpecAction::Close),
+                        1 => Some(SpecAction::TogglePip),
+                        2 => Some(SpecAction::ToggleScores),
+                        3 => Some(SpecAction::ToggleDirector),
+                        _ => None,
+                    };
+                }
+            }
+            SpecPopup::Players => {
+                let max_rows = (((size[1] - bar * 2.0 - 8.0) / row_h).floor() as usize).max(1);
+                let players: Vec<String> = self
+                    .spec_player_entries(client)
+                    .into_iter()
+                    .take(max_rows)
+                    .map(|(raw, _)| raw)
+                    .collect();
+                if !players.is_empty() {
+                    let panel_h = players.len() as f32 * row_h;
+                    let top_y = (size[1] - bar - panel_h).max(bar + 2.0);
+                    if hit(mid_x, top_y, mid_w, panel_h) {
+                        let idx = ((cy - top_y) / row_h).floor() as usize;
+                        self.spec_popup = SpecPopup::None;
+                        return players.get(idx).cloned().map(SpecAction::SelectPlayer);
+                    }
+                }
+            }
+            SpecPopup::Modes => {
+                let modes = [6, 5, 4, 3, 2, 1];
+                let panel_h = modes.len() as f32 * row_h;
+                let top_y = (size[1] - bar - panel_h).max(bar + 2.0);
+                if hit(view_x, top_y, view_w, panel_h) {
+                    let idx = ((cy - top_y) / row_h).floor() as usize;
+                    self.spec_popup = SpecPopup::None;
+                    return modes.get(idx).copied().map(SpecAction::SelectMode);
+                }
+            }
+            SpecPopup::None => {}
+        }
+
+        // 2. Check bottom bar buttons.
+        if hit(opt_x, btn_y, opt_w, btn_h) {
+            self.spec_popup = if self.spec_popup == SpecPopup::Options {
+                SpecPopup::None
             } else {
-                [0.0, 0.0, 0.0, 0.55]
+                SpecPopup::Options
             };
-            rects.push(HudRect::solid([x, y], [x + btn_w, y + btn_h], fill));
-            let thick = (1.0 * hud_scale).max(1.0);
-            let border = [
-                orange[0],
-                orange[1],
-                orange[2],
-                if active { 1.0 } else { 0.7 },
-            ];
-            rects.push(HudRect::solid([x, y], [x + btn_w, y + thick], border));
-            rects.push(HudRect::solid(
-                [x, y + btn_h - thick],
-                [x + btn_w, y + btn_h],
-                border,
-            ));
-            rects.push(HudRect::solid([x, y], [x + thick, y + btn_h], border));
-            rects.push(HudRect::solid(
-                [x + btn_w - thick, y],
-                [x + btn_w, y + btn_h],
-                border,
-            ));
-            text(
-                rects,
-                label,
-                [x + 8.0 * hud_scale, y + btn_h * 0.3],
-                hud_scale,
-                orange,
-            );
-            y -= btn_h + 2.0 * hud_scale;
+            return None;
         }
-        // Left Options column shortcuts.
-        let lx = size[0] / 16.0 * 0.5;
-        let pip = if self.spec_pip {
-            self.catalog().t(i18n::Key::HudPipOOn)
-        } else {
-            self.catalog().t(i18n::Key::HudPipOOff)
-        };
-        let left_items = [
-            self.catalog().t(i18n::Key::HudCloseDuck),
-            pip,
-            self.catalog().t(i18n::Key::HudShowScoresTab),
-        ];
-        let mut ly = bar + 8.0 * hud_scale;
-        for (index, label) in left_items.into_iter().enumerate() {
-            let active = index == 1 && self.spec_pip;
-            rects.push(HudRect::solid(
-                [lx, ly],
-                [lx + btn_w, ly + btn_h],
-                if active {
-                    [orange[0], orange[1], orange[2], 0.22]
-                } else {
-                    [0.0, 0.0, 0.0, 0.55]
-                },
-            ));
-            text(
-                rects,
-                label,
-                [lx + 8.0 * hud_scale, ly + btn_h * 0.3],
-                hud_scale,
-                orange,
-            );
-            ly += btn_h + 2.0 * hud_scale;
+        if hit(prev_x, btn_y, arrow_w, btn_h) {
+            self.spec_popup = SpecPopup::None;
+            return Some(SpecAction::PrevPlayer);
         }
+        if hit(mid_x, btn_y, mid_w, btn_h) {
+            self.spec_popup = if self.spec_popup == SpecPopup::Players {
+                SpecPopup::None
+            } else {
+                SpecPopup::Players
+            };
+            return None;
+        }
+        if hit(next_x, btn_y, arrow_w, btn_h) {
+            self.spec_popup = SpecPopup::None;
+            return Some(SpecAction::NextPlayer);
+        }
+        if hit(view_x, btn_y, view_w, btn_h) {
+            self.spec_popup = if self.spec_popup == SpecPopup::Modes {
+                SpecPopup::None
+            } else {
+                SpecPopup::Modes
+            };
+            return None;
+        }
+
+        self.spec_popup = SpecPopup::None;
+        None
     }
 
     fn draw_menu(&self, size: [f32; 2], _scale: f32, menu: &ServerMenu, rects: &mut Vec<HudRect>) {
         // Classic GoldSrc / CS 1.6 / NextClient CHudMenu:
-        // EngineFont (Verdana Bold + 1px dropshadow) on the left, vertically centered,
+        // EngineFont, added to the view, on the left around the vertical middle,
         // no background box, with \w/\r/\y/\d color codes and \R right-alignment.
-        const WHITE: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
-        const RED: [f32; 4] = [210.0 / 255.0, 24.0 / 255.0, 0.0, 1.0];
-        const YELLOW: [f32; 4] = [1.0, 210.0 / 255.0, 64.0 / 255.0, 1.0];
-        const DIM: [f32; 4] = [100.0 / 255.0, 100.0 / 255.0, 100.0 / 255.0, 1.0];
-
         let trimmed = menu.body.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             return;
@@ -3694,14 +4426,14 @@ impl LiveHud {
             .map(|l| l.trim_end_matches('\r'))
             .collect();
 
-        let px = chat_font_height(size[1]);
+        let px = message_font_height(size[1]);
         let line_height = px + 2.0;
-        let total_height = lines.len() as f32 * line_height;
         let left_x = 20.0;
         let right_edge = size[0] * 0.5;
-        let start_y = (size[1] * 0.5 - total_height * 0.5 - 40.0).max(16.0);
+        // Stock `CHudMenu` counts 12 px a line here whatever the font.
+        let start_y = (size[1] * 0.5 - (lines.len() / 2) as f32 * 12.0 - 40.0).max(16.0);
 
-        let mut color = WHITE;
+        let mut color = MENU_WHITE;
         for (index, line) in lines.iter().enumerate() {
             let y = start_y + index as f32 * line_height;
             let mut left_runs: Vec<(String, [f32; 4])> = Vec::new();
@@ -3726,63 +4458,34 @@ impl LiveHud {
 
             let mut chars = line.chars();
             while let Some(ch) = chars.next() {
-                if ch == '\\' {
-                    match chars.next() {
-                        Some('w') => {
-                            flush(
-                                &mut buf,
-                                color,
-                                right_aligned,
-                                &mut left_runs,
-                                &mut right_runs,
-                            );
-                            color = WHITE;
-                        }
-                        Some('r') => {
-                            flush(
-                                &mut buf,
-                                color,
-                                right_aligned,
-                                &mut left_runs,
-                                &mut right_runs,
-                            );
-                            color = RED;
-                        }
-                        Some('y') => {
-                            flush(
-                                &mut buf,
-                                color,
-                                right_aligned,
-                                &mut left_runs,
-                                &mut right_runs,
-                            );
-                            color = YELLOW;
-                        }
-                        Some('d') => {
-                            flush(
-                                &mut buf,
-                                color,
-                                right_aligned,
-                                &mut left_runs,
-                                &mut right_runs,
-                            );
-                            color = DIM;
-                        }
-                        Some('R') => {
-                            flush(
-                                &mut buf,
-                                color,
-                                right_aligned,
-                                &mut left_runs,
-                                &mut right_runs,
-                            );
-                            right_aligned = true;
-                        }
-                        Some('\\') => buf.push('\\'),
-                        Some(_) | None => {}
-                    }
-                } else {
+                if ch != '\\' {
                     buf.push(ch);
+                    continue;
+                }
+                let code = chars.next();
+                let next = match code {
+                    Some('R') => None,
+                    Some('#') => menu_hex_color(&mut chars),
+                    Some('\\') => {
+                        buf.push('\\');
+                        continue;
+                    }
+                    Some(code) => menu_color(code),
+                    None => None,
+                };
+                if next.is_none() && code != Some('R') {
+                    continue;
+                }
+                flush(
+                    &mut buf,
+                    color,
+                    right_aligned,
+                    &mut left_runs,
+                    &mut right_runs,
+                );
+                match next {
+                    Some(next) => color = next,
+                    None => right_aligned = true,
                 }
             }
             flush(
@@ -3795,7 +4498,7 @@ impl LiveHud {
 
             let mut pen_x = left_x;
             for (segment, seg_color) in &left_runs {
-                pen_x += chat_text(rects, segment, [pen_x, y], px, *seg_color);
+                pen_x += glow_text(rects, segment, [pen_x, y], px, *seg_color);
             }
 
             if !right_runs.is_empty() {
@@ -3805,7 +4508,7 @@ impl LiveHud {
                     .sum();
                 let mut rx = (right_edge - right_w).max(pen_x + 12.0);
                 for (segment, seg_color) in &right_runs {
-                    rx += chat_text(rects, segment, [rx, y], px, *seg_color);
+                    rx += glow_text(rects, segment, [rx, y], px, *seg_color);
                 }
             }
         }
@@ -4127,6 +4830,31 @@ fn death_weapon_sprite(weapon: &str) -> String {
     name
 }
 
+/// The damage arcs lose this much of their strength a second, and are no
+/// longer drawn below the second value.
+const PAIN_FADE: f32 = 2.0;
+const PAIN_SEEN: f32 = 0.4;
+
+/// How strongly a hit from `origin` lights the arcs ahead, right, behind and
+/// left of a player at `eye` looking along `yaw` degrees; `None` when the
+/// damage came from nowhere, as a fall does.
+fn hit_arcs(origin: [f32; 3], eye: [f32; 3], yaw: f32) -> Option<[f32; 4]> {
+    if origin == [0.0; 3] {
+        return None;
+    }
+    let [x, y, z]: [f32; 3] = std::array::from_fn(|axis| origin[axis] - eye[axis]);
+    let distance = (x * x + y * y + z * z).sqrt();
+    // At the player's own feet, as a grenade may be: every side.
+    if distance <= 50.0 {
+        return Some([1.0; 4]);
+    }
+    let (sin, cos) = yaw.to_radians().sin_cos();
+    let ahead = (x * cos + y * sin) / distance;
+    let right = (x * sin - y * cos) / distance;
+    let felt = |amount: f32| if amount > 0.3 { amount } else { 0.0 };
+    Some([felt(ahead), felt(right), felt(-ahead), felt(-right)])
+}
+
 fn health_color(health: i32, hud_color: [f32; 4]) -> [f32; 4] {
     // cs16-client GetPainColor: default HUD until ≤25, then red.
     if health <= 25 {
@@ -4278,6 +5006,11 @@ impl AvatarAtlas {
     }
 }
 
+/// The line typed for `messagemode <command>`.
+pub fn typed_command(command: &str, input: &str) -> Option<String> {
+    say_like(command, input)
+}
+
 pub fn say_command(input: &str) -> Option<String> {
     say_like("say", input)
 }
@@ -4297,9 +5030,55 @@ fn say_like(command: &str, input: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_hit_points_where_it_came_from_in_world_units() {
+        let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
+        // 10 damage from 800 units along +y, sent in eighths.
+        let mut message = vec![0, 10, 0, 0, 0, 0];
+        for coord in [800.0_f32, 1600.0, 0.0] {
+            message.extend(((coord * 8.0) as i16).to_le_bytes());
+        }
+        hud.damage_msg(&message);
+        assert_eq!(hud.pending_damage, Some([800.0, 1600.0, 0.0]));
+        // Looking along +x from x = 800, that is the left.
+        hud.resolve_damage([800.0, 800.0, 0.0], 0.0);
+        assert_eq!(hud.pain, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn the_geiger_counter_clicks_only_near_radiation() {
+        let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
+        for _ in 0..100 {
+            hud.geiger_click();
+        }
+        assert!(hud.pending_sounds.is_empty());
+        hud.geiger_range = 40;
+        for _ in 0..100 {
+            hud.geiger_click();
+        }
+        assert!(hud.pending_sounds.len() > 50);
+        assert!(hud.pending_sounds[0].0.starts_with("player/geiger"));
+    }
+
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn overview_is_looked_for_once_a_map() {
+        let files = GameFiles::for_game_dir(std::path::Path::new(""));
+        let mut hud = LiveHud::new(&files);
+        let mut looked_for = |map: &str| {
+            let before = hud.overview_gen;
+            hud.set_map_label(map);
+            hud.load_overview(&files, map);
+            hud.overview_gen != before
+        };
+
+        assert!(looked_for("maps/de_one.bsp"));
+        assert!(!looked_for("maps/de_one.bsp"));
+        assert!(looked_for("maps/de_two.bsp"));
+    }
 
     #[test]
     fn knife_after_c4_has_no_ammo() {
@@ -4473,6 +5252,25 @@ mod tests {
     }
 
     #[test]
+    fn a_long_menu_is_cut_at_the_limit_between_letters() {
+        let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
+        let client = Client::default();
+        // One byte, then two-byte letters, so that the limit falls inside one.
+        let text = format!("a{}", "я".repeat(600));
+        let parts: Vec<&[u8]> = text.as_bytes().chunks(175).collect();
+        for (index, part) in parts.iter().enumerate() {
+            let more = u8::from(index + 1 < parts.len());
+            let mut payload = vec![1, 0, 0xFF, more];
+            payload.extend_from_slice(part);
+            payload.push(0);
+            hud.user_message("ShowMenu", &payload, &client);
+        }
+        let body = &hud.menu().unwrap().body;
+        assert_eq!(body.len(), MENU_MAX_BYTES - 1);
+        assert!(body.ends_with('я'));
+    }
+
+    #[test]
     fn death_message_builds_kill_feed() {
         let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
         let mut client = Client::default();
@@ -4488,6 +5286,26 @@ mod tests {
             hud.scores.get(&2).map(|s| s.attrib & SCORE_DEAD),
             Some(SCORE_DEAD)
         );
+    }
+
+    #[test]
+    fn status_bar_names_who_the_server_points_at() {
+        let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
+        let mut client = Client::default();
+        client.user_info.insert(1, r"\name\Bob".to_owned());
+        hud.user_message("StatusText", b"\x001 %c1: %p2\n2  %h: %i3%%\0", &client);
+        let line = |hud: &LiveHud| hud.status_line(&hud.status_lines[0], &client).0;
+        assert_eq!(line(&hud), "");
+        for (slot, value) in [(1u8, 1u8), (2, 2), (3, 80)] {
+            hud.user_message("StatusValue", &[slot, value, 0], &client);
+        }
+        assert_eq!(line(&hud), "Friend: Bob Health: 80%");
+        // An enemy gets no health line.
+        hud.user_message("StatusText", b"\x001 %c1: %p2\0", &client);
+        hud.user_message("StatusValue", &[1, 2, 0], &client);
+        assert_eq!(line(&hud), "Enemy: Bob");
+        hud.user_message("StatusValue", &[1, 0, 0], &client);
+        assert_eq!(line(&hud), "");
     }
 
     #[test]
@@ -4508,6 +5326,16 @@ mod tests {
         fade.extend_from_slice(&[255, 255, 255, 200]);
         hud.user_message("ScreenFade", &fade, &client);
         assert!(hud.fade.is_some());
+    }
+
+    #[test]
+    fn motd_chunks_may_split_a_character() {
+        let mut hud = LiveHud::new(&GameFiles::for_game_dir(Path::new("missing/cstrike")));
+        let client = Client::default();
+        let text = "Привет".as_bytes();
+        hud.user_message("MOTD", &[&[0], &text[..3], &[0]].concat(), &client);
+        hud.user_message("MOTD", &[&[1], &text[3..], &[0]].concat(), &client);
+        assert_eq!(hud.take_motd().expect("motd").1, "Привет");
     }
 
     #[test]
@@ -4538,7 +5366,20 @@ mod tests {
         let sounds = hud.take_sounds();
         assert_eq!(sounds[0].0, "radio/ct_coverme.wav");
         assert!((sounds[0].2 - 1.0).abs() < f32::EPSILON);
-        assert!(hud.feed.back().unwrap().text.contains("Alice"));
+        assert!(hud.feed.is_empty());
+        hud.titles
+            .insert("game_radio".into(), "%s (RADIO): %s".into());
+        hud.titles
+            .insert("fire_in_the_hole".into(), "Fire in the hole!".into());
+        hud.user_message(
+            "TextMsg",
+            b"\x051\0#Game_radio\0Alice\0#Fire_in_the_hole\0",
+            &client,
+        );
+        assert_eq!(
+            hud.feed.back().unwrap().text,
+            "Alice (RADIO): Fire in the hole!"
+        );
         hud.user_message("BlinkAcct", &[4], &client);
         assert!(hud.money_blink_until.is_some());
 
@@ -4583,7 +5424,7 @@ mod tests {
         shake.extend_from_slice(&4096i16.to_le_bytes()); // amplitude 1.0
         shake.extend_from_slice(&8192i16.to_le_bytes()); // 2s
         shake.extend_from_slice(&256i16.to_le_bytes()); // 1 Hz
-        hud.user_message("Shake", &shake, &client);
+        hud.user_message("ScreenShake", &shake, &client);
         assert!(hud.shake.is_some());
         hud.user_message("Flashlight", &[1, 80], &client);
         assert!(hud.flashlight_on);
@@ -4702,5 +5543,42 @@ mod tests {
         let mut local_rects = Vec::new();
         hud.draw_voice_status([1280.0, 720.0], &client, &mut local_rects);
         assert!(!local_rects.is_empty());
+    }
+
+    #[test]
+    fn a_hit_lights_the_side_it_came_from() {
+        let eye = [10.0, 20.0, 0.0];
+        // Looking along +y: ahead is +y and the right hand points to +x.
+        let from = |x: f32, y: f32| hit_arcs([10.0 + x, 20.0 + y, 0.0], eye, 90.0).unwrap();
+        for (hit, side) in [(from(0.0, 500.0), 0), (from(500.0, 0.0), 1)]
+            .into_iter()
+            .chain([(from(0.0, -500.0), 2), (from(-500.0, 0.0), 3)])
+        {
+            assert!(hit[side] > 0.99, "{hit:?}");
+            assert_eq!(hit.iter().filter(|&&s| s > 0.0).count(), 1, "{hit:?}");
+        }
+        assert_eq!(from(20.0, 0.0), [1.0; 4]);
+        assert_eq!(hit_arcs([0.0; 3], eye, 90.0), None);
+    }
+
+    #[test]
+    fn menu_color_codes_cover_stock_ours_and_hex() {
+        assert_eq!(menu_color('w'), Some(MENU_WHITE));
+        assert!(
+            ['y', 'r', 'd', 'g', 'b', 'c', 'o', 'p']
+                .map(menu_color)
+                .iter()
+                .all(Option::is_some)
+        );
+        assert_eq!(menu_color('R'), None);
+
+        let mut chars = "FF8000tail".chars();
+        assert_eq!(menu_hex_color(&mut chars), Some(rgb_color([255, 128, 0])));
+        assert_eq!(chars.as_str(), "tail");
+        for broken in ["12345", "+12345", "zz0000", "Привет"] {
+            let mut chars = broken.chars();
+            assert_eq!(menu_hex_color(&mut chars), None);
+            assert_eq!(chars.as_str(), broken);
+        }
     }
 }

@@ -17,6 +17,8 @@ pub enum Paint {
     /// Text with every glyph selected: (bounds, value, text color, plate color).
     /// Text with the byte range highlighted by the last color.
     Selected(Rect, String, Color, Color, std::ops::Range<usize>),
+    /// An image only the caller knows, by its number.
+    Picture(Rect, u16),
 }
 
 #[derive(Clone, Copy)]
@@ -371,7 +373,12 @@ impl<'a> Widgets<'a> {
         let close_pad = if close.is_some() { 28.0 } else { 0.0 };
         // Align title top with icon top (retail caption), not vertically centered in bar.
         let title_r = if let Some(slot) = icon {
-            rect(bar.x + title_x, slot.y + 2.0, bar.w - title_x - close_pad, slot.h)
+            rect(
+                bar.x + title_x,
+                slot.y + 2.0,
+                bar.w - title_x - close_pad,
+                slot.h,
+            )
         } else {
             rect(bar.x + title_x, bar.y, bar.w - title_x - close_pad, bar.h)
         };
@@ -675,7 +682,14 @@ impl<'a> Widgets<'a> {
         self.combo_box_enabled(id, r, value, open, true);
     }
 
-    pub fn combo_box_enabled(&mut self, id: usize, r: Rect, value: &str, open: bool, enabled: bool) {
+    pub fn combo_box_enabled(
+        &mut self,
+        id: usize,
+        r: Rect,
+        value: &str,
+        open: bool,
+        enabled: bool,
+    ) {
         if enabled {
             self.hit(id, r, true, "");
         }
@@ -780,11 +794,7 @@ impl<'a> Widgets<'a> {
         if hot {
             self.fill(r, [149, 136, 49, 255]);
         }
-        let color = if hot {
-            [255; 4]
-        } else {
-            [160, 170, 149, 255]
-        };
+        let color = if hot { [255; 4] } else { [160, 170, 149, 255] };
         self.paints.push(Paint::Text(
             rect(r.x + 5.0, r.y, (r.w - 7.0).max(0.0), r.h),
             label.into(),
@@ -845,7 +855,8 @@ impl<'a> Widgets<'a> {
         let track = rect(r.x, r.y + edge, r.w, (r.h - edge * 2.0).max(0.0));
         self.hit(id, track, true, "");
         self.fill(track, [90, 106, 80, 255]);
-        let nob = (track.h * visible as f32 / total.max(1) as f32).clamp(23.0_f32.min(track.h), track.h);
+        let nob =
+            (track.h * visible as f32 / total.max(1) as f32).clamp(23.0_f32.min(track.h), track.h);
         let position = offset as f32 / total.saturating_sub(visible).max(1) as f32;
         let nob = rect(
             r.x,
@@ -904,20 +915,16 @@ impl<'a> Widgets<'a> {
             }
         }
         let r = rect(r.x, r.y + edge, r.w, (r.h - edge * 2.0).max(0.0));
-        let track = self
-            .theme
-            .colors(&["ScrollBar.BgColor", "ScrollBarSlider.BgColor"], [90, 106, 80, 255]);
+        let track = self.theme.colors(
+            &["ScrollBar.BgColor", "ScrollBarSlider.BgColor"],
+            [90, 106, 80, 255],
+        );
         self.fill(r, track);
         if total > visible && r.h > 2.0 {
             self.hit(id, r, true, "Drag to scroll");
             let h = (r.h * visible as f32 / total as f32).clamp(16.0_f32.min(r.h), r.h);
             let pos = offset as f32 / total.saturating_sub(visible).max(1) as f32;
-            let thumb = rect(
-                r.x,
-                r.y + (r.h - h) * pos.clamp(0.0, 1.0),
-                r.w,
-                h,
-            );
+            let thumb = rect(r.x, r.y + (r.h - h) * pos.clamp(0.0, 1.0), r.w, h);
             self.fill(
                 thumb,
                 self.theme
@@ -1017,12 +1024,7 @@ impl<'a> Widgets<'a> {
             );
             self.paints.push(Paint::Text(
                 // Both tab states share one baseline.
-                rect(
-                    tab.x + 6.0,
-                    r.y + 6.0,
-                    (tab.w - 8.0).max(0.0),
-                    20.0,
-                ),
+                rect(tab.x + 6.0, r.y + 6.0, (tab.w - 8.0).max(0.0), 20.0),
                 (*label).into(),
                 if active { gold } else { idle },
                 Align::Left,
@@ -1206,17 +1208,45 @@ impl<'a> Widgets<'a> {
         );
     }
 
-    pub fn tooltip(&mut self, point: [f32; 2], label: &str) {
-        let width = label.chars().count() as f32 * 8.0 + 12.0;
-        let r = rect(
-            (point[0] + 12.0).min(self.clip.w - width),
-            (point[1] + 18.0).min(self.clip.h - 22.0),
-            width,
-            22.0,
+    /// A small dark plate below the pointer, around text `text_width` wide.
+    pub fn tooltip(&mut self, point: [f32; 2], label: &str, text_width: f32) {
+        let width = text_width.ceil() + 16.0;
+        let height = 21.0;
+        let x = (point[0] + 10.0).min(self.clip.w - width - 3.0).max(0.0);
+        // Above the pointer where there is no room below it.
+        let below = point[1] + 20.0;
+        let y = if below + height + 3.0 > self.clip.h {
+            point[1] - height - 6.0
+        } else {
+            below
+        };
+        let edge = self
+            .theme
+            .colors(&["Border.Bright", "BorderBright"], [136, 145, 128, 255]);
+        // Shadow, then the outline with its corners left out, then the face.
+        self.fill(
+            rect(x + 3.0, y + 3.0, width - 2.0, height - 1.0),
+            [0, 0, 0, 50],
         );
-        self.fill(r, self.theme.color("Tooltip.BgColor", [47, 53, 40, 255]));
-        self.bevel(r, "tooltipborder", false);
-        self.label(rect(r.x + 5.0, r.y, r.w - 10.0, r.h), label, Role::Normal);
+        self.fill(
+            rect(x + 2.0, y + 2.0, width - 2.0, height - 1.0),
+            [0, 0, 0, 60],
+        );
+        self.fill(rect(x + 1.0, y, width - 2.0, 1.0), edge);
+        self.fill(rect(x + 1.0, y + height - 1.0, width - 2.0, 1.0), edge);
+        self.fill(rect(x, y + 1.0, 1.0, height - 2.0), edge);
+        self.fill(rect(x + width - 1.0, y + 1.0, 1.0, height - 2.0), edge);
+        self.fill(
+            rect(x + 1.0, y + 1.0, width - 2.0, height - 2.0),
+            [40, 46, 34, 255],
+        );
+        self.paints.push(Paint::Text(
+            rect(x, y, width, height),
+            label.into(),
+            [232, 236, 226, 255],
+            Align::Center,
+            Role::Small,
+        ));
     }
 }
 

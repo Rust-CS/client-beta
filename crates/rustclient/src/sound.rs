@@ -26,6 +26,11 @@ const NOMINAL_CLIP_DISTANCE: f32 = 1000.0;
 const MASTER_VOLUME: f32 = 0.7;
 /// Cap on concurrent mix voices (≥2× stock); oldest are dropped on overflow.
 const MAX_VOICES: usize = 256;
+/// Stands for the `mp3` command's track among the voices.
+const MUSIC: usize = usize::MAX / 2;
+/// The largest MP3 file read for it, and the longest it is decoded.
+const MUSIC_BYTES: u64 = 32 << 20;
+const MUSIC_SECONDS: usize = 20 * 60;
 
 /// Channels of an entity; a new sound on one stops the old, except on
 /// `AUTO`.
@@ -46,8 +51,36 @@ struct Clip {
     loop_range: Option<std::ops::Range<usize>>,
 }
 
+/// The group a sound belongs to, each with a volume of its own on top of
+/// the overall one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Other,
+    Weapons,
+    Footsteps,
+    Radio,
+    /// What the server has the player hear: `spk`, `play` and long tracks.
+    Server,
+    Suit,
+    Music,
+}
+
+impl Group {
+    /// The setting and its default for every group.
+    pub const SETTINGS: [(Self, &str); 7] = [
+        (Self::Other, "snd_other"),
+        (Self::Weapons, "snd_weapons"),
+        (Self::Footsteps, "snd_footsteps"),
+        (Self::Radio, "snd_radio"),
+        (Self::Server, "snd_server"),
+        (Self::Suit, "suitvolume"),
+        (Self::Music, "mp3volume"),
+    ];
+}
+
 /// One sound playing.
 struct Voice {
+    group: Group,
     clip: Arc<Clip>,
     /// Where in the clip, in its own samples.
     position: f64,
@@ -292,8 +325,11 @@ struct Shared {
     right: Vec3,
     volume: Option<f32>,
     voice_scale: f32,
-    suit_volume: f32,
-    music_volume: f32,
+    /// Indexed by [`Group`].
+    groups: [f32; Group::SETTINGS.len()],
+    /// Moves on whenever the track is stopped or replaced, so that one still
+    /// being decoded is dropped.
+    music_generation: u64,
     /// `hisound 0` applies a cheap low-pass for the Low quality option.
     high_quality: bool,
     dsp: Dsp,
@@ -308,8 +344,8 @@ impl Default for Shared {
             right: Vec3::X,
             volume: None,
             voice_scale: 0.75,
-            suit_volume: 0.25,
-            music_volume: 0.5,
+            groups: [1.0, 1.0, 1.0, 1.0, 1.0, 0.25, 0.5],
+            music_generation: 0,
             high_quality: true,
             dsp: Dsp::default(),
         }
@@ -486,6 +522,7 @@ impl Sound {
             let clip = Arc::new(test_tone());
             if let Ok(mut shared) = shared.lock() {
                 shared.push_voice(Voice {
+                    group: Group::Other,
                     clip,
                     position: 0.0,
                     step: 1.0,
@@ -499,16 +536,139 @@ impl Sound {
         });
     }
 
-    pub fn set_suit_volume(&self, volume: f32) {
+    pub fn set_group_volume(&self, group: Group, volume: f32) {
         if let Ok(mut shared) = self.shared.lock() {
-            shared.suit_volume = volume.clamp(0.0, 1.0);
+            shared.groups[group as usize] = volume.clamp(0.0, 2.0);
         }
     }
 
-    pub fn set_music_volume(&self, volume: f32) {
-        if let Ok(mut shared) = self.shared.lock() {
-            shared.music_volume = volume.clamp(0.0, 1.0);
+    /// Every group's volume, as `setting` reads it.
+    pub fn set_group_volumes(&self, setting: impl Fn(&str) -> f32) {
+        for (group, name) in Group::SETTINGS {
+            self.set_group_volume(group, setting(name));
         }
+    }
+
+    /// `stopmusic`: what the server plays stops, the game's sounds go on.
+    pub fn stop_server_sounds(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared
+                .voices
+                .retain(|voice| !matches!(voice.group, Group::Server | Group::Music));
+            shared.music_generation += 1;
+        }
+    }
+
+    /// `spk`: the words one after another, later ones from the folder of the
+    /// first, as in `vox/access granted`.
+    pub fn say(&mut self, words: &[&str]) {
+        let folder = words
+            .first()
+            .and_then(|word| word.rsplit_once('/'))
+            .map_or("", |(folder, _)| folder);
+        let mut joined: Option<Clip> = None;
+        for word in words {
+            let word = word.trim_end_matches(".wav");
+            let name = if word.contains('/') || folder.is_empty() {
+                format!("{word}.wav")
+            } else {
+                format!("{folder}/{word}.wav")
+            };
+            let Some(clip) = self.clip(&name) else {
+                continue;
+            };
+            match &mut joined {
+                None => {
+                    joined = Some(Clip {
+                        rate: clip.rate,
+                        samples: clip.samples.clone(),
+                        loop_range: None,
+                    });
+                }
+                Some(all) if all.rate == clip.rate => all.samples.extend(&clip.samples),
+                Some(_) => {}
+            }
+        }
+        if let Some(clip) = joined
+            && let Ok(mut shared) = self.shared.lock()
+        {
+            let step = sample_step(clip.rate, 100);
+            shared.push_voice(Voice {
+                group: Group::Server,
+                clip: Arc::new(clip),
+                position: 0.0,
+                step,
+                entity: 0,
+                channel: channel::AUTO,
+                origin: None,
+                volume: 1.0,
+                attenuation: 0.0,
+            });
+        }
+    }
+
+    pub fn stop_all(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.voices.clear();
+            shared.music_generation += 1;
+        }
+    }
+
+    /// `mp3 stop`.
+    pub fn stop_music(&self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.voices.retain(|voice| voice.entity != MUSIC);
+            shared.music_generation += 1;
+        }
+    }
+
+    /// `mp3 play` and `mp3 loop`: one track at a time, named from the game
+    /// directory. Decoding takes a moment, so it runs beside the game.
+    pub fn play_music(&mut self, name: &str, looped: bool) {
+        if !name.to_ascii_lowercase().ends_with(".mp3") {
+            return;
+        }
+        self.stop_music();
+        let Some(path) = self.files.find(name) else {
+            eprintln!("sound: cannot find {name}");
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        let Ok(generation) = shared.lock().map(|shared| shared.music_generation) else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let small = std::fs::metadata(&path).is_ok_and(|file| file.len() <= MUSIC_BYTES);
+            let clip = small
+                .then(|| std::fs::read(&path).ok())
+                .flatten()
+                .and_then(read_mp3);
+            let Some(mut clip) = clip else {
+                eprintln!("sound: cannot play {}", path.display());
+                return;
+            };
+            if looped {
+                clip.loop_range = Some(0..clip.samples.len());
+            }
+            let Ok(mut shared) = shared.lock() else {
+                return;
+            };
+            if shared.music_generation != generation {
+                return;
+            }
+            let step = sample_step(clip.rate, 100);
+            shared.push_voice(Voice {
+                clip: Arc::new(clip),
+                position: 0.0,
+                step,
+                group: Group::Music,
+                entity: MUSIC,
+                channel: channel::STATIC,
+                origin: None,
+                volume: 1.0,
+                attenuation: 0.0,
+            });
+        });
     }
 
     pub fn set_listener(&self, origin: Vec3, right: Vec3) {
@@ -546,13 +706,14 @@ impl Sound {
         let Ok(mut shared) = self.shared.lock() else {
             return;
         };
-        let volume = volume * bus_scale(name, &shared);
+        let group = group_of(name, &clip);
         if channel != channel::AUTO {
             shared
                 .voices
                 .retain(|voice| voice.entity != entity || voice.channel != channel);
         }
         shared.push_voice(Voice {
+            group,
             clip,
             position: 0.0,
             step,
@@ -579,7 +740,6 @@ impl Sound {
         let Ok(mut shared) = self.shared.lock() else {
             return false;
         };
-        let gain = volume.map(|volume| volume * bus_scale(name, &shared));
         let Some(index) = shared.voices.iter().position(|voice| {
             voice.entity == entity && voice.channel == channel && Arc::ptr_eq(&voice.clip, &clip)
         }) else {
@@ -589,8 +749,8 @@ impl Sound {
             shared.voices.remove(index);
         } else {
             let voice = &mut shared.voices[index];
-            if let Some(gain) = gain {
-                voice.volume = gain;
+            if let Some(volume) = volume {
+                voice.volume = volume;
             }
             if let Some(pitch) = pitch {
                 voice.step = sample_step(clip.rate, pitch);
@@ -880,8 +1040,10 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
         if let Ok(mut shared) = shared.lock() {
             let (listener, right) = (shared.listener, shared.right);
             let volume = shared.volume.unwrap_or(MASTER_VOLUME);
+            let groups = shared.groups;
             shared.voices.retain_mut(|voice| {
-                let (left_gain, right_gain) = spatialize(voice, listener, right, volume);
+                let gain = volume * groups[voice.group as usize];
+                let (left_gain, right_gain) = spatialize(voice, listener, right, gain);
                 for frame in 0..CHUNK {
                     let Some(sample) = voice.next_sample() else {
                         return false;
@@ -927,24 +1089,96 @@ fn mix_thread(shared: &Mutex<Shared>, mut out: impl Write) {
     }
 }
 
-/// HEV / geiger use `suitvolume`; media-ish names use `mp3volume`.
-fn bus_scale(name: &str, shared: &Shared) -> f32 {
+/// The samples of an MP3 file, its channels mixed into one.
+fn read_mp3(data: Vec<u8>) -> Option<Clip> {
+    use symphonia::core::codecs::CodecParameters;
+    use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+    use symphonia::core::formats::{FormatOptions, FormatReader};
+    use symphonia::core::io::MediaSourceStream;
+
+    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(data)), Default::default());
+    let mut reader =
+        symphonia::default::formats::MpaReader::try_new(source, FormatOptions::default()).ok()?;
+    let Some(CodecParameters::Audio(params)) = reader.tracks().first()?.codec_params.clone() else {
+        return None;
+    };
+    let mut decoder =
+        symphonia::default::codecs::MpaDecoder::try_new(&params, &AudioDecoderOptions::default())
+            .ok()?;
+    let mut rate = 0;
+    let mut samples = Vec::new();
+    let mut frame = Vec::<f32>::new();
+    while let Ok(Some(packet)) = reader.next_packet() {
+        // A damaged frame is skipped.
+        let Ok(decoded) = decoder.decode(&packet) else {
+            continue;
+        };
+        rate = decoded.spec().rate();
+        let channels = decoded.spec().channels().count().max(1);
+        decoded.copy_to_vec_interleaved(&mut frame);
+        samples.extend(
+            frame
+                .chunks(channels)
+                .map(|channel| channel.iter().sum::<f32>() / channels as f32),
+        );
+        if samples.len() > MUSIC_SECONDS * rate as usize {
+            break;
+        }
+    }
+    (rate > 0 && !samples.is_empty()).then_some(Clip {
+        rate,
+        samples,
+        loop_range: None,
+    })
+}
+
+/// The footstep recordings of `player/`, by how their names start.
+const FOOTSTEPS: [&str; 11] = [
+    "pl_step",
+    "pl_metal",
+    "pl_dirt",
+    "pl_duct",
+    "pl_grate",
+    "pl_tile",
+    "pl_slosh",
+    "pl_wade",
+    "pl_swim",
+    "pl_ladder",
+    "pl_snow",
+];
+
+/// Longer than any sound of the game that does not loop: a track a server
+/// plays, in seconds.
+const TRACK_SECONDS: usize = 8;
+
+fn group_of(name: &str, clip: &Clip) -> Group {
     let lower = name.to_ascii_lowercase();
     if lower.contains("fvox")
         || lower.starts_with("scientist/")
         || lower.contains("geiger")
         || lower.starts_with("plats/") && lower.contains("talk")
     {
-        shared.suit_volume
+        Group::Suit
     } else if lower.starts_with("music/")
         || lower.starts_with("media/")
         || lower.ends_with(".mp3")
         || lower.contains("/half-life")
         || lower.contains("gamestartup")
     {
-        shared.music_volume
+        Group::Music
+    } else if clip.loop_range.is_none() && clip.samples.len() > TRACK_SECONDS * clip.rate as usize {
+        Group::Server
+    } else if lower.starts_with("weapons/") {
+        Group::Weapons
+    } else if lower
+        .strip_prefix("player/")
+        .is_some_and(|file| FOOTSTEPS.iter().any(|start| file.starts_with(start)))
+    {
+        Group::Footsteps
+    } else if lower.starts_with("radio/") {
+        Group::Radio
     } else {
-        1.0
+        Group::Other
     }
 }
 
@@ -1105,6 +1339,7 @@ mod tests {
         let clip = Arc::new(read_wav(&data).unwrap());
         assert_eq!(clip.loop_range, Some(1..3));
         let mut voice = Voice {
+            group: Group::Other,
             clip,
             position: 0.0,
             step: 1.0,
@@ -1118,6 +1353,22 @@ mod tests {
             .map(|_| voice.next_sample().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(samples, [0.0, 0.25, 0.5, 0.25, 0.5, 0.25]);
+    }
+
+    #[test]
+    fn sounds_fall_into_their_groups() {
+        let clip = |seconds: usize, looped: bool| Clip {
+            rate: 100,
+            samples: vec![0.0; seconds * 100],
+            loop_range: looped.then_some(0..1),
+        };
+        let short = clip(1, false);
+        assert_eq!(group_of("weapons/ak47-1.wav", &short), Group::Weapons);
+        assert_eq!(group_of("player/pl_step3.wav", &short), Group::Footsteps);
+        assert_eq!(group_of("player/pl_pain2.wav", &short), Group::Other);
+        assert_eq!(group_of("radio/go.wav", &short), Group::Radio);
+        assert_eq!(group_of("jail/song.wav", &clip(60, false)), Group::Server);
+        assert_eq!(group_of("ambience/wind.wav", &clip(60, true)), Group::Other);
     }
 
     #[test]
@@ -1209,6 +1460,7 @@ mod tests {
     fn voices_mix_into_the_output_and_end() {
         let shared = Mutex::new(Shared::default());
         shared.lock().unwrap().voices.push(Voice {
+            group: Group::Other,
             clip: Arc::new(Clip {
                 rate: OUTPUT_RATE,
                 samples: vec![0.5; CHUNK + 10],
@@ -1235,6 +1487,7 @@ mod tests {
     #[test]
     fn sounds_fade_with_distance_and_lean_to_their_side() {
         let voice = |origin| Voice {
+            group: Group::Other,
             clip: Arc::new(Clip {
                 rate: 11025,
                 samples: Vec::new(),

@@ -8,8 +8,10 @@ use studio::{MAX_BONES, StudioModel, Texture, texture_flags};
 use wgpu::util::DeviceExt;
 
 use crate::gamma::GammaTables;
+use crate::hd_textures;
 use crate::render_fx::RenderMode;
 use crate::rgba_texture;
+use crate::rgba_texture::apply_gamma;
 use crate::studio_models::StudioDraw;
 
 /// The engine's `lambert` cvar: how far round the back of a model the
@@ -76,6 +78,8 @@ enum DrawPass {
     Blended,
     Additive,
 }
+
+const DRAW_PASSES: usize = 3;
 
 impl MeshStyle {
     fn pass(self) -> DrawPass {
@@ -145,7 +149,15 @@ pub struct StudioRenderer {
     instance_layout: wgpu::BindGroupLayout,
     instance_stride: u64,
     slots: Slots,
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    texture_gamma: [u8; 256],
     models: Vec<ModelBuffers>,
+    /// The skin of glow shells.
+    shell: Option<wgpu::BindGroup>,
+    /// What `prepare` uploads, kept for its memory.
+    bones: Vec<[[f32; 4]; BONE_ROWS]>,
+    instances: Vec<u8>,
 }
 
 /// Room for the poses and lights of `capacity` draws a frame.
@@ -229,6 +241,8 @@ impl StudioRenderer {
         models: &[StudioModel],
         capacity: usize,
         gamma: &GammaTables,
+        shell: Option<&Texture>,
+        samples: u32,
     ) -> Self {
         let capacity = capacity.max(1);
         let frame_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -292,6 +306,16 @@ impl StudioRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -328,6 +352,7 @@ impl StudioRenderer {
                 depth_format,
                 style,
                 mirrored,
+                samples,
             )
         };
         let pipelines = [
@@ -352,11 +377,6 @@ impl StudioRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let models = models
-            .iter()
-            .map(|model| upload_model(device, queue, model, &texture_layout, &sampler, gamma))
-            .collect();
-
         let slots = Slots::new(
             device,
             &frame_buffer,
@@ -367,7 +387,7 @@ impl StudioRenderer {
             capacity,
         );
 
-        StudioRenderer {
+        let mut renderer = StudioRenderer {
             pipelines,
             mirrored_pipelines,
             frame_buffer,
@@ -376,7 +396,46 @@ impl StudioRenderer {
             instance_layout,
             instance_stride,
             slots,
-            models,
+            texture_layout,
+            sampler,
+            texture_gamma: gamma.texture,
+            models: Vec::new(),
+            shell: None,
+            bones: Vec::new(),
+            instances: Vec::new(),
+        };
+        renderer.shell = shell.map(|texture| renderer.skin_group(device, queue, texture));
+        renderer.sync(device, queue, models);
+        renderer
+    }
+
+    fn skin_group(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: &Texture,
+    ) -> wgpu::BindGroup {
+        skin_group(
+            device,
+            queue,
+            texture,
+            &self.texture_layout,
+            &self.sampler,
+            &self.texture_gamma,
+        )
+    }
+
+    /// Uploads the models it has not seen yet: some load during play.
+    pub fn sync(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, models: &[StudioModel]) {
+        for model in &models[self.models.len().min(models.len())..] {
+            self.models.push(upload_model(
+                device,
+                queue,
+                model,
+                &self.texture_layout,
+                &self.sampler,
+                &self.texture_gamma,
+            ));
         }
     }
 
@@ -417,17 +476,23 @@ impl StudioRenderer {
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
-        for (slot, draw) in draws.iter().enumerate() {
-            let bones: Vec<[[f32; 4]; 3]> = draw.bones.iter().take(MAX_BONES).copied().collect();
-            let bone_base = slot * MAX_BONES;
-            queue.write_buffer(
-                &self.slots.bone_buffer,
-                (bone_base * BONE_ROWS * size_of::<[f32; 4]>()) as u64,
-                bytemuck::cast_slice(&bones),
-            );
+        self.bones.clear();
+        self.instances.clear();
+        self.instances
+            .resize(self.instance_stride as usize * draws.len(), 0);
+        for (draw, instance) in draws.iter().zip(
+            self.instances
+                .chunks_exact_mut(self.instance_stride as usize),
+        ) {
+            let bone_base = self.bones.len();
+            self.bones.extend(draw.bones.iter().take(MAX_BONES));
 
             let light = &draw.light;
             let (light_color, ambient, shade) = match draw.mode {
+                // Unlit, in its own color.
+                _ if draw.shell.is_some() => {
+                    ([draw.tint[0], draw.tint[1], draw.tint[2], 1.0], 255.0, 0.0)
+                }
                 // TransAdd replaces lit values with the blend, as
                 // R_StudioDrawPoints does.
                 RenderMode::TransAdd => ([draw.blend, draw.blend, draw.blend, 1.0], 255.0, 0.0),
@@ -451,26 +516,65 @@ impl StudioRenderer {
                 light_direction: light.direction.extend(0.0).to_array(),
                 light_color,
                 light: [ambient, shade, LAMBERT, 0.0],
-                bone_base: [bone_base as u32, 0, 0, 0],
+                bone_base: [bone_base as u32, draw.shell.map_or(0, f32::to_bits), 0, 0],
             };
+            instance[..size_of::<InstanceUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+        }
+        if !draws.is_empty() {
             queue.write_buffer(
-                &self.slots.instance_buffer,
-                slot as u64 * self.instance_stride,
-                bytemuck::bytes_of(&uniform),
+                &self.slots.bone_buffer,
+                0,
+                bytemuck::cast_slice(&self.bones),
             );
+            queue.write_buffer(&self.slots.instance_buffer, 0, &self.instances);
         }
     }
 
-    /// Draws what `prepare` uploaded: solid meshes, then blended entity
-    /// modes, then additive ones over everything solid.
-    /// Draws the models into a target of `size` pixels.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass, draws: &[StudioDraw], size: [f32; 2]) {
-        pass.set_bind_group(0, &self.slots.frame_bind_group, &[]);
+    /// Draws what `prepare` uploaded into a target of `size` pixels: solid
+    /// meshes, then blended entity modes, then additive ones over
+    /// everything solid.
+    /// `rect` is the viewport: left, top, width and height.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass, draws: &[StudioDraw], rect: [f32; 4]) {
+        struct Item<'a> {
+            slot: usize,
+            style: MeshStyle,
+            texture: &'a wgpu::BindGroup,
+            vertices: Range<u32>,
+        }
 
-        for draw_pass in [DrawPass::Solid, DrawPass::Blended, DrawPass::Additive] {
-            for (slot, draw) in draws.iter().enumerate() {
-                let buffers = &self.models[draw.model];
-                let offset = (slot as u64 * self.instance_stride) as u32;
+        let mut passes = [const { Vec::new() }; DRAW_PASSES];
+        for (slot, draw) in draws.iter().enumerate() {
+            let buffers = &self.models[draw.model];
+            for mesh in buffers
+                .parts
+                .iter()
+                .filter_map(|part| part.model_for(draw.body))
+                .flatten()
+            {
+                let Some(texture) = buffers.skin_texture(draw.skin, mesh.skin_ref) else {
+                    continue;
+                };
+                let style = entity_style(draw.mode, buffers.styles[texture]);
+                let texture = match (draw.shell, &self.shell) {
+                    (Some(_), Some(shell)) => shell,
+                    _ => &buffers.textures[texture],
+                };
+                passes[style.pass() as usize].push(Item {
+                    slot,
+                    style,
+                    texture,
+                    vertices: mesh.vertices.clone(),
+                });
+            }
+        }
+
+        pass.set_bind_group(0, &self.slots.frame_bind_group, &[]);
+        let mut bound_slot = None;
+        let mut bound_pipeline = None;
+        for item in passes.iter().flatten() {
+            let draw = &draws[item.slot];
+            if bound_slot != Some(item.slot) {
+                bound_slot = Some(item.slot);
                 // The engine squeezes the view model into the front of the
                 // depth range so it never sinks into walls.
                 let depth_end = if draw.view_model {
@@ -478,36 +582,23 @@ impl StudioRenderer {
                 } else {
                     1.0
                 };
-                pass.set_viewport(0.0, 0.0, size[0], size[1], 0.0, depth_end);
-                let pipelines = if draw.view_model && draw.mirror_view {
+                pass.set_viewport(rect[0], rect[1], rect[2], rect[3], 0.0, depth_end);
+                let offset = (item.slot as u64 * self.instance_stride) as u32;
+                pass.set_bind_group(2, &self.slots.instance_bind_group, &[offset]);
+                pass.set_vertex_buffer(0, self.models[draw.model].vertices.slice(..));
+            }
+            let mirrored = draw.view_model && draw.mirror_view;
+            if bound_pipeline != Some((mirrored, item.style)) {
+                bound_pipeline = Some((mirrored, item.style));
+                let pipelines = if mirrored {
                     &self.mirrored_pipelines
                 } else {
                     &self.pipelines
                 };
-                pass.set_bind_group(2, &self.slots.instance_bind_group, &[offset]);
-                pass.set_vertex_buffer(0, buffers.vertices.slice(..));
-
-                for part in &buffers.parts {
-                    let Some(meshes) = part.model_for(draw.body) else {
-                        continue;
-                    };
-
-                    for mesh in meshes {
-                        let Some(texture_index) = buffers.skin_texture(draw.skin, mesh.skin_ref)
-                        else {
-                            continue;
-                        };
-                        let style = entity_style(draw.mode, buffers.styles[texture_index]);
-                        if style.pass() != draw_pass {
-                            continue;
-                        }
-
-                        pass.set_pipeline(&pipelines[style as usize]);
-                        pass.set_bind_group(1, &buffers.textures[texture_index], &[]);
-                        pass.draw(mesh.vertices.clone(), 0..1);
-                    }
-                }
+                pass.set_pipeline(&pipelines[item.style as usize]);
             }
+            pass.set_bind_group(1, item.texture, &[]);
+            pass.draw(item.vertices.clone(), 0..1);
         }
     }
 }
@@ -528,7 +619,7 @@ fn upload_model(
     model: &StudioModel,
     texture_layout: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
-    gamma: &GammaTables,
+    texture_gamma: &[u8; 256],
 ) -> ModelBuffers {
     let mut vertices = Vec::new();
     // Lighting flags come from the default skin.
@@ -585,21 +676,14 @@ fn upload_model(
         .textures
         .iter()
         .map(|texture| {
-            let view = upload_texture(device, queue, texture, gamma);
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&texture.name),
-                layout: texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(sampler),
-                    },
-                ],
-            })
+            skin_group(
+                device,
+                queue,
+                texture,
+                texture_layout,
+                sampler,
+                texture_gamma,
+            )
         })
         .collect();
 
@@ -614,6 +698,46 @@ fn upload_model(
             .map(|texture| MeshStyle::of(texture.flags))
             .collect(),
     }
+}
+
+fn skin_group(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &Texture,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    texture_gamma: &[u8; 256],
+) -> wgpu::BindGroup {
+    let view = upload_texture(device, queue, texture, texture_gamma);
+    // Texture coordinates count the file's texels, however large the upload.
+    let size = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("studio skin size"),
+        contents: bytemuck::cast_slice(&[
+            texture.width.max(1) as f32,
+            texture.height.max(1) as f32,
+            0.0,
+            0.0,
+        ]),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(&texture.name),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: size.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 /// RGBA pixels of a skin: masked skins keep their palette and lose index
@@ -643,16 +767,32 @@ fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     texture: &Texture,
-    gamma: &GammaTables,
+    texture_gamma: &[u8; 256],
 ) -> wgpu::TextureView {
+    let mut size = [texture.width.max(1), texture.height.max(1)];
+    let pixels = match hd_textures::upscaled(&texture.name, size, &file_pixels(texture)) {
+        Some((mut pixels, larger)) => {
+            if texture.flags & texture_flags::MASKED == 0 {
+                apply_gamma(&mut pixels, texture_gamma);
+            }
+            size = larger;
+            pixels
+        }
+        None => skin_pixels(texture, texture_gamma),
+    };
     rgba_texture::upload(
         device,
         queue,
         &texture.name,
-        skin_pixels(texture, &gamma.texture),
-        [texture.width.max(1), texture.height.max(1)],
+        pixels,
+        size,
         texture.flags & texture_flags::NO_MIPS == 0,
     )
+}
+
+/// A skin before any gamma: what gets upscaled.
+pub fn file_pixels(texture: &Texture) -> Vec<u8> {
+    skin_pixels(texture, &std::array::from_fn(|value| value as u8))
 }
 
 fn create_pipeline(
@@ -663,6 +803,7 @@ fn create_pipeline(
     depth_format: wgpu::TextureFormat,
     style: MeshStyle,
     mirrored: bool,
+    samples: u32,
 ) -> wgpu::RenderPipeline {
     let (fragment, blend, depth_write) = match style {
         MeshStyle::Opaque => ("fs_main", None, true),
@@ -730,7 +871,10 @@ fn create_pipeline(
             stencil: Default::default(),
             bias: Default::default(),
         }),
-        multisample: Default::default(),
+        multisample: wgpu::MultisampleState {
+            count: samples,
+            ..Default::default()
+        },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some(fragment),

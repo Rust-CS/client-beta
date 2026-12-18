@@ -3,6 +3,8 @@
 //! aged as the client library's `HUD_TempEntUpdate` ages them. The sprite kinds live here; each frame they go into the
 //! sprite scene as plain sprite entities.
 
+use std::collections::HashMap;
+
 use glam::Vec3;
 use protocol::temp_entity::{TempEntity, kind};
 
@@ -55,11 +57,28 @@ struct TempSprite {
     born: f32,
     /// When its life ends: it goes then, or starts to fade.
     die: f32,
-    fades: bool,
+    /// Share of its opacity it loses a second once its life is over; 0 goes
+    /// at once.
+    fade: f32,
 }
+
+/// A sprite a player wears over the head (`TE_PLAYERATTACHMENT`).
+struct Attached {
+    player: usize,
+    model: usize,
+    offset: Vec3,
+    frame_rate: f32,
+    born: f32,
+    die: f32,
+    frames: usize,
+}
+
+/// Frames a second of an attached sprite that animates.
+const ATTACHED_FRAME_RATE: f32 = 10.0;
 
 #[derive(Default)]
 pub struct TempEntities {
+    attached: Vec<Attached>,
     sprites: Vec<TempSprite>,
     random: FxRandom,
 }
@@ -75,6 +94,34 @@ impl TempEntities {
         scene: &SpriteScene,
         palette: &Palette,
     ) {
+        let player = usize::try_from(te.start_entity).unwrap_or(0);
+        match te.kind {
+            kind::PLAYER_ATTACHMENT => {
+                if let Some(model) = sprite_model(te.model) {
+                    self.attached.push(Attached {
+                        player,
+                        model,
+                        offset: Vec3::Z * te.scale,
+                        frame_rate: ATTACHED_FRAME_RATE,
+                        born: time,
+                        die: time + te.life,
+                        frames: scene.models[model].frames.len().max(1),
+                    });
+                }
+                return;
+            }
+            kind::PLAYER_SPRITES => {
+                if let Some(model) = sprite_model(te.model) {
+                    self.player_sprites(te, model, time, scene);
+                }
+                return;
+            }
+            kind::KILL_PLAYER_ATTACHMENTS => {
+                self.attached.retain(|attached| attached.player != player);
+                return;
+            }
+            _ => {}
+        }
         let origin = Vec3::from_array(te.origin);
         let end = Vec3::from_array(te.end);
 
@@ -83,7 +130,13 @@ impl TempEntities {
             return;
         }
 
-        let Some(model) = sprite_model(te.model) else {
+        // `TE_BEAMSPRITE` sends the sprite where a beam sends its first frame.
+        let index = if te.kind == kind::BEAM_SPRITE {
+            te.start_frame
+        } else {
+            te.model
+        };
+        let Some(model) = sprite_model(index) else {
             return;
         };
         // The engine's `frameMax`: an animation ends as it reaches the
@@ -107,7 +160,7 @@ impl TempEntities {
                 frame_max,
                 born: time,
                 die: time + frame_max as f32 / frame_rate,
-                fades: false,
+                fade: 0.0,
             }
         };
 
@@ -164,7 +217,7 @@ impl TempEntities {
                 let mut sprite = animated(DEFAULT_FRAME_RATE);
                 sprite.frame_rate = None;
                 sprite.die = time + te.life;
-                sprite.fades = true;
+                sprite.fade = FADE_SPEED;
                 sprite.scale = te.scale;
                 sprite.render = Render {
                     mode: RenderMode::Glow,
@@ -212,9 +265,105 @@ impl TempEntities {
                 }
                 sprite
             }
+            kind::BEAM_SPRITE => {
+                let mut sprite = animated(DEFAULT_FRAME_RATE);
+                sprite.origin = end;
+                sprite.scale = 0.1;
+                sprite.frame_rate = None;
+                sprite.die = time + 0.01;
+                sprite.render = Render {
+                    mode: RenderMode::TransAdd,
+                    amount: 89,
+                    ..Render::default()
+                };
+                sprite
+            }
+            // A model flies on its own; this is the sprite kind.
+            kind::PROJECTILE => {
+                let mut sprite = animated(DEFAULT_FRAME_RATE);
+                sprite.velocity = end;
+                sprite.die = time + te.life;
+                // Short animations loop, so hold one frame instead of ending.
+                sprite.frame_rate = None;
+                sprite
+            }
             _ => return,
         };
         self.push_sprite(sprite);
+    }
+
+    /// `R_RicochetSprite`: a flash that is gone in an eighth of a second.
+    pub fn ricochet(&mut self, origin: Vec3, scale: f32, model: usize, time: f32) {
+        let roll = 45.0 * self.range(0, 7) as f32;
+        self.push_sprite(TempSprite {
+            model,
+            origin,
+            velocity: Vec3::ZERO,
+            acceleration: Vec3::ZERO,
+            roll,
+            scale,
+            render: Render {
+                mode: RenderMode::Glow,
+                amount: 200,
+                fx: FX_NO_DISSIPATION,
+                ..Render::default()
+            },
+            frame_rate: None,
+            frame_max: 0,
+            born: time,
+            die: time + 0.1,
+            fade: 8.0,
+        });
+    }
+
+    /// `R_PlayerSprites`: a cloud around a player that stays with them,
+    /// all but the first piece, which flies off.
+    fn player_sprites(&mut self, te: &TempEntity, model: usize, time: f32, scene: &SpriteScene) {
+        let player = usize::try_from(te.start_entity).unwrap_or(0);
+        let frames = scene.models[model].frames.len().max(1);
+        let (life, frame_rate) = if frames > 2 {
+            ((frames - 1) as f32 * 0.05, 20.0)
+        } else {
+            (0.35, 0.0)
+        };
+        for index in 0..te.count.max(0) {
+            let offset = Vec3::new(
+                self.uniform(-10.0, 10.0),
+                self.uniform(-10.0, 10.0),
+                self.uniform(-20.0, 36.0),
+            );
+            if index == 0 {
+                let mut velocity = offset.normalize_or_zero() * 60.0;
+                velocity.y = self.uniform(20.0, 60.0);
+                self.push_sprite(TempSprite {
+                    model,
+                    origin: Vec3::from_array(te.origin) + offset,
+                    velocity,
+                    acceleration: Vec3::ZERO,
+                    roll: 0.0,
+                    scale: 1.0,
+                    render: Render {
+                        fx: FX_NO_DISSIPATION,
+                        ..Render::default()
+                    },
+                    frame_rate: None,
+                    frame_max: frames - 1,
+                    born: time,
+                    die: time + life,
+                    fade: 0.0,
+                });
+            } else {
+                self.attached.push(Attached {
+                    player,
+                    model,
+                    offset,
+                    frame_rate,
+                    born: time,
+                    die: time + life,
+                    frames,
+                });
+            }
+        }
     }
 
     /// `R_Sprite_Trail` / `R_Spray` / `R_Bubbles` / `R_FireField`: true when
@@ -237,10 +386,51 @@ impl TempEntities {
                     | kind::BUBBLES
                     | kind::BUBBLE_TRAIL
                     | kind::FIRE_FIELD
+                    | kind::LARGE_FUNNEL
             );
         };
         let frame_max = scene.models[model].frames.len().saturating_sub(1);
         match te.kind {
+            kind::LARGE_FUNNEL => {
+                let reverse = te.flags != 0;
+                for x in -8..8 {
+                    for y in -8..8 {
+                        let far = origin
+                            + Vec3::new(
+                                x as f32 * 32.0,
+                                y as f32 * 32.0,
+                                self.uniform(100.0, 800.0),
+                            );
+                        let (from, to) = if reverse {
+                            (origin, far)
+                        } else {
+                            (far, origin)
+                        };
+                        let speed = (far.z / 8.0).max(64.0) + self.uniform(64.0, 128.0);
+                        let flight = (to - from).length() / speed;
+                        self.push_sprite(TempSprite {
+                            model,
+                            origin: from,
+                            velocity: (to - from).normalize_or_zero() * speed,
+                            acceleration: Vec3::ZERO,
+                            roll: 0.0,
+                            scale: 1.0,
+                            render: Render {
+                                mode: RenderMode::Glow,
+                                amount: 200,
+                                fx: FX_NO_DISSIPATION,
+                                ..Render::default()
+                            },
+                            frame_rate: None,
+                            frame_max,
+                            born: time,
+                            die: time + (flight - 0.5).max(0.0),
+                            fade: 2.0,
+                        });
+                    }
+                }
+                true
+            }
             kind::SPRITE_TRAIL => {
                 let delta = end - origin;
                 let dir = delta.normalize_or_zero();
@@ -275,7 +465,7 @@ impl TempEntities {
                         frame_max,
                         born: time,
                         die,
-                        fades: true,
+                        fade: FADE_SPEED,
                     });
                 }
                 true
@@ -292,17 +482,17 @@ impl TempEntities {
                         self.uniform(0.0, znoise),
                     );
                     let speed = self.uniform(te.speed * 0.8, te.speed * 1.2);
-                    let (die, frame_rate, fades, mode) = if sprite_spray {
-                        (time + 0.35, Some(0.5), true, RenderMode::TransAlpha)
+                    let (die, frame_rate, fade, mode) = if sprite_spray {
+                        (time + 0.35, Some(0.5), FADE_SPEED, RenderMode::TransAlpha)
                     } else if frame_max > 1 {
                         (
                             time + frame_max as f32 * 0.1,
                             Some(DEFAULT_FRAME_RATE),
-                            false,
+                            0.0,
                             RenderMode::from_key(te.flags),
                         )
                     } else {
-                        (time + 0.35, None, false, RenderMode::from_key(te.flags))
+                        (time + 0.35, None, 0.0, RenderMode::from_key(te.flags))
                     };
                     self.push_sprite(TempSprite {
                         model,
@@ -321,7 +511,7 @@ impl TempEntities {
                         frame_max,
                         born: time,
                         die,
-                        fades,
+                        fade,
                     });
                 }
                 true
@@ -358,7 +548,7 @@ impl TempEntities {
                         frame_max,
                         born: time,
                         die: time + life,
-                        fades: false,
+                        fade: 0.0,
                     });
                 }
                 true
@@ -417,7 +607,7 @@ impl TempEntities {
                         frame_max,
                         born: time,
                         die: time + life,
-                        fades: false,
+                        fade: 0.0,
                     });
                 }
                 true
@@ -456,6 +646,37 @@ impl TempEntities {
         }
     }
 
+    /// Puts what players wear over their heads; `origins` are those the
+    /// server sent this packet.
+    pub fn place_attached(
+        &mut self,
+        time: f32,
+        origins: &HashMap<usize, Vec3>,
+        scene: &mut SpriteScene,
+    ) {
+        self.attached
+            .retain(|attached| (attached.born..attached.die).contains(&time));
+        for attached in &self.attached {
+            let Some(&origin) = origins.get(&attached.player) else {
+                continue;
+            };
+            let frame = ((time - attached.born) * attached.frame_rate) as usize % attached.frames;
+            scene.entities.push(SpriteEntity::network(
+                0,
+                attached.model,
+                origin + attached.offset,
+                Vec3::ZERO,
+                1.0,
+                Render {
+                    fx: FX_NO_DISSIPATION,
+                    amount: 255,
+                    ..Render::default()
+                },
+                frame as f32,
+            ));
+        }
+    }
+
     /// A whole number in `low..=high`.
     fn range(&mut self, low: u32, high: u32) -> u32 {
         low + self.random.next() % (high - low + 1)
@@ -488,10 +709,10 @@ impl TempSprite {
         if left >= 0.0 {
             return Some((frame, self.render.amount));
         }
-        if !self.fades {
+        if self.fade <= 0.0 {
             return None;
         }
-        let amount = (self.render.amount as f32 * (1.0 + left * FADE_SPEED)) as i32;
+        let amount = (self.render.amount as f32 * (1.0 + left * self.fade)) as i32;
         (amount > 0).then_some((frame, amount))
     }
 }
@@ -517,6 +738,7 @@ mod tests {
     use super::*;
 
     fn sprite(frame_rate: Option<f32>, fades: bool) -> TempSprite {
+        let fade = if fades { FADE_SPEED } else { 0.0 };
         TempSprite {
             model: 0,
             origin: Vec3::ZERO,
@@ -532,7 +754,7 @@ mod tests {
             frame_max: 5,
             born: 10.0,
             die: 10.5,
-            fades,
+            fade,
         }
     }
 

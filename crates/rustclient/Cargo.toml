@@ -14,6 +14,7 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 protocol = { path = "../protocol" }
 sprite = { path = "../sprite" }
 studio = { path = "../studio" }
+webview = { path = "../webview" }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.34"
 libloading = "0.8"
@@ -21,13 +22,12 @@ md5 = "0.8"
 pollster = "1"
 wgpu = "31"
 winit = "0.30"
+serde_json = "1"
 ureq = { version = "2", default-features = false, features = ["tls"] }
 bzip2 = "0.5"
 toml = "1.2.3"
 discord-rich-presence = "1.1.0"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-serde_json = "1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3"] }
 
 [lints.rust]
 unsafe_code = "allow"

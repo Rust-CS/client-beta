@@ -47,6 +47,10 @@ struct Track {
     blending: [u8; 2],
     /// The last change of sequence.
     change: Option<SequenceChange>,
+    /// The frame last sent, of 256, and how often the animation has
+    /// started: a new sequence, or the same one from the top again.
+    frame: f32,
+    starts: u32,
 }
 
 /// `latched.prevsequence` and its company: what an entity showed before
@@ -70,6 +74,8 @@ impl Track {
             sequence: state.sequence,
             blending: [state.blending[0], state.blending[1]],
             change: None,
+            frame: state.frame,
+            starts: 0,
         };
         track.samples[0] = sample;
         track.samples[1] = sample;
@@ -174,6 +180,10 @@ impl EntityTracks {
                     time: anim_time,
                 });
             }
+            if state.sequence != track.sequence || state.frame + 1.0 < track.frame {
+                track.starts = track.starts.wrapping_add(1);
+            }
+            track.frame = state.frame;
             track.sequence = state.sequence;
             track.blending = [state.blending[0], state.blending[1]];
             if (origin - track.origin).length() > teleport {
@@ -204,6 +214,11 @@ impl EntityTracks {
     /// time for those smoothed by it.
     pub fn anim_time(&self, number: u16) -> Option<f32> {
         self.tracks.get(&number).map(|track| track.anim_time)
+    }
+
+    /// Counts the starts of the entity's animation.
+    pub fn starts(&self, number: u16) -> u32 {
+        self.tracks.get(&number).map_or(0, |track| track.starts)
     }
 
     pub fn sequence_change(&self, number: u16) -> Option<SequenceChange> {

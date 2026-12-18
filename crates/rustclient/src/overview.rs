@@ -7,9 +7,10 @@ pub struct Overview {
     pub zoom: f32,
     pub origin: [f32; 3],
     pub rotated: bool,
-    pub inset: [f32; 4],
-    /// Layer camera height from the overview txt (kept for map-mode camera).
+    /// Where the stock inset window sits; the round radar stands instead.
     #[allow(dead_code)]
+    pub inset: [f32; 4],
+    /// The layer's `HEIGHT` in the world.
     pub height: f32,
     pub rgba: Vec<u8>,
     pub size: [u32; 2],
@@ -41,24 +42,30 @@ impl Overview {
         })
     }
 
-    /// World XY → overview pixel UV in 0..=1 (top-left origin).
+    /// World XY → overview image UV in 0..=1 (top-left origin). The image
+    /// spans 8192 by 6144 units over `ZOOM`; unrotated, its right is world
+    /// -Y and its top world +X.
     pub fn world_to_uv(&self, x: f32, y: f32) -> [f32; 2] {
-        // GoldSrc overview: pixels per unit ≈ zoom * (image fits ~1024 world scale).
-        // Stock draws with TriAPI; this matches the common client mapping:
-        //   mapX = (worldX - originX) / (8192/zoom)  then flip/rotate.
-        let scale = 8192.0 / self.zoom.max(0.01);
-        let mut dx = (x - self.origin[0]) / scale;
-        let mut dy = (y - self.origin[1]) / scale;
+        let zoom = self.zoom.max(0.01);
+        let (width, height) = (8192.0 / zoom, 6144.0 / zoom);
+        let (dx, dy) = (x - self.origin[0], y - self.origin[1]);
         if self.rotated {
-            // 90° CW: (dx,dy) → (dy, -dx), then re-center.
-            let (rx, ry) = (dy, -dx);
-            dx = rx;
-            dy = ry;
+            [0.5 + dx / width, 0.5 - dy / height]
+        } else {
+            [0.5 - dy / width, 0.5 - dx / height]
         }
-        // Center of image is overview origin.
-        let u = 0.5 + dx;
-        let v = 0.5 - dy;
-        [u, v]
+    }
+
+    /// The reverse of [`Self::world_to_uv`].
+    pub fn uv_to_world(&self, [u, v]: [f32; 2]) -> [f32; 2] {
+        let zoom = self.zoom.max(0.01);
+        let (width, height) = (8192.0 / zoom, 6144.0 / zoom);
+        let [x, y] = if self.rotated {
+            [(u - 0.5) * width, (0.5 - v) * height]
+        } else {
+            [(0.5 - v) * height, (0.5 - u) * width]
+        };
+        [self.origin[0] + x, self.origin[1] + y]
     }
 }
 
@@ -217,6 +224,31 @@ layer
         assert!(meta.rotated);
         assert_eq!(meta.image.as_deref(), Some("overviews/de_inferno.bmp"));
         assert_eq!(meta.height, -64.0);
+    }
+
+    #[test]
+    fn unrotated_images_have_world_x_up_and_both_ways_agree() {
+        let overview = Overview {
+            zoom: 1.5,
+            origin: [100.0, 200.0, 0.0],
+            rotated: false,
+            inset: [0.0; 4],
+            height: 0.0,
+            rgba: Vec::new(),
+            size: [1024, 768],
+        };
+        let up = overview.world_to_uv(1100.0, 200.0);
+        assert!((up[0] - 0.5).abs() < 1e-5 && up[1] < 0.5, "{up:?}");
+        for rotated in [false, true] {
+            let overview = Overview {
+                rotated,
+                rgba: Vec::new(),
+                ..overview
+            };
+            let [u, v] = overview.world_to_uv(-700.0, 900.0);
+            let [x, y] = overview.uv_to_world([u, v]);
+            assert!((x + 700.0).abs() < 0.1 && (y - 900.0).abs() < 0.1);
+        }
     }
 
     #[test]

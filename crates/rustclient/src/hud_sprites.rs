@@ -3,12 +3,15 @@
 //! Also packs sniper scope arc TGAs used by `CHudSniperScope`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sprite::{Frame, Sprite, TextureFormat};
 
 use crate::game_files::GameFiles;
 use crate::hud::HudRect;
 use crate::tga::Tga;
+
+static REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// One named HUD glyph cropped from a sprite sheet.
 #[derive(Clone, Copy)]
@@ -25,11 +28,18 @@ pub struct HudSprites {
     entries: HashMap<String, Entry>,
     pub atlas: Vec<u8>,
     pub atlas_size: [u32; 2],
+    /// Another for each atlas loaded, as none changes afterwards.
+    pub revision: u64,
 }
 
 impl HudSprites {
     /// Prefers the 640-res rows when present (CS does the same above 480p).
     pub fn load(files: &GameFiles) -> Option<Self> {
+        Self::load_with(files, &[])
+    }
+
+    /// Also with the sprites of `weapons`, named as `WeaponList` has them.
+    pub fn load_with(files: &GameFiles, weapons: &[&str]) -> Option<Self> {
         let text = files
             .find("sprites/hud.txt")
             .and_then(|p| std::fs::read(p).ok())?;
@@ -84,18 +94,22 @@ impl HudSprites {
             }
         }
 
-        // `sprites/weapon_*.txt` → atlas keys `ammo_<stem>`, `weapon_<stem>`.
-        for path in files.list("sprites") {
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let Some(weapon) = stem.strip_prefix("weapon_") else {
-                continue;
-            };
+        // `sprites/weapon_*.txt`, and the files a server names its own
+        // weapons by → atlas keys `ammo_<key>`, `weapon_<key>`,
+        // `weapon_s_<key>`.
+        let stock = files.list("sprites").into_iter().filter_map(|path| {
+            let weapon = path.file_stem()?.to_str()?.strip_prefix("weapon_")?;
+            Some((weapon.to_owned(), path))
+        });
+        let named = weapons.iter().filter_map(|name| {
+            let path = files.find(&format!("sprites/{name}.txt"))?;
+            Some((crate::weapon_menu::sprite_key(name), path))
+        });
+        for (weapon, path) in stock.chain(named) {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            for kind in ["ammo", "weapon"] {
+            for kind in ["ammo", "weapon", "weapon_s"] {
                 let mut best: Option<(u16, String, [u32; 4])> = None;
                 for line in text.lines() {
                     let mut parts = line.split_whitespace();
@@ -168,7 +182,7 @@ impl HudSprites {
             let Some(sprite) = sheets.get(sheet) else {
                 continue;
             };
-            let Some(rgba) = crop_sprite(sprite, *left, *top, *width, *height) else {
+            let Some(rgba) = crop_sprite(sprite, 0, [*left, *top, *width, *height]) else {
                 continue;
             };
             let additive = matches!(
@@ -178,6 +192,8 @@ impl HudSprites {
             placements.push((name.clone(), *width, *height, rgba, additive));
         }
         placements.extend(rarity_icons(files));
+        placements.extend(train_frames(files));
+        placements.extend(pain_arcs(files));
         // Sniper scope arcs and classic VGUI voice status icons (not in hud.txt).
         for (name, paths) in [
             ("scope_nw", ["sprites/scope_arc_nw.tga", ""].as_slice()),
@@ -256,6 +272,7 @@ impl HudSprites {
             entries,
             atlas,
             atlas_size: [atlas_w, atlas_h],
+            revision: REVISION.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -284,7 +301,9 @@ impl HudSprites {
             overview: false,
             avatar: false,
             additive: entry.additive,
+            glyph: false,
             disc: None,
+            quad: None,
         })
     }
 
@@ -316,7 +335,9 @@ impl HudSprites {
             overview: false,
             avatar: false,
             additive: entry.additive,
+            glyph: false,
             disc: None,
+            quad: None,
         })
     }
 
@@ -350,7 +371,9 @@ impl HudSprites {
             overview: false,
             avatar: false,
             additive: entry.additive,
+            glyph: false,
             disc: None,
+            quad: None,
         })
     }
 
@@ -388,7 +411,9 @@ impl HudSprites {
                 overview: false,
                 avatar: false,
                 additive: entry.additive,
+                glyph: false,
                 disc: None,
+                quad: None,
             });
             // Stock DrawHudNumber advances by glyph width only (no gap).
             x += w;
@@ -437,7 +462,9 @@ impl HudSprites {
                         overview: false,
                         avatar: false,
                         additive: entry.additive,
+                        glyph: false,
                         disc: None,
+                        quad: None,
                     });
                 }
             }
@@ -446,6 +473,31 @@ impl HudSprites {
         }
         (rects, x)
     }
+}
+
+/// The speed dial of a driven `func_vehicle`, a frame a setting.
+fn train_frames(files: &GameFiles) -> Vec<(String, u32, u32, Vec<u8>, bool)> {
+    let Some(sprite) = files
+        .find("sprites/640_train.spr")
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| sprite::parse(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    sprite
+        .frames
+        .iter()
+        .enumerate()
+        .filter_map(|(index, frame)| {
+            let image = match frame {
+                Frame::Single(image) => sprite.images.get(*image)?,
+                Frame::Group { first, .. } => sprite.images.get(*first)?,
+            };
+            let (width, height) = (image.width, image.height);
+            let rgba = crop_sprite(&sprite, index, [0, 0, width, height])?;
+            Some((format!("train_{index}"), width, height, rgba, true))
+        })
+        .collect()
 }
 
 /// The kill feed's extra icons, from the game's `kill_rarity.spr` or the one
@@ -483,8 +535,41 @@ fn rarity_icons(files: &GameFiles) -> Vec<(String, u32, u32, Vec<u8>, bool)> {
     icons
 }
 
-fn crop_sprite(sprite: &Sprite, left: u32, top: u32, width: u32, height: u32) -> Option<Vec<u8>> {
-    let image = match sprite.frames.first()? {
+/// The four arcs that point at whoever hurt the player, `pain_0` ahead and
+/// on clockwise. They are Half-Life's own, one frame each.
+fn pain_arcs(files: &GameFiles) -> Vec<(String, u32, u32, Vec<u8>, bool)> {
+    let Some(mut sprite) = ["sprites/640_pain.spr", "sprites/320_pain.spr"]
+        .iter()
+        .find_map(|path| files.find(path))
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| sprite::parse(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    let mut arcs = Vec::new();
+    for (index, frame) in std::mem::take(&mut sprite.frames)
+        .into_iter()
+        .take(4)
+        .enumerate()
+    {
+        let image = match frame {
+            Frame::Single(image) => image,
+            Frame::Group { first, .. } => first,
+        };
+        let Some((width, height)) = sprite.images.get(image).map(|i| (i.width, i.height)) else {
+            continue;
+        };
+        sprite.frames = vec![Frame::Single(image)];
+        if let Some(rgba) = crop_sprite(&sprite, 0, [0, 0, width, height]) {
+            arcs.push((format!("pain_{index}"), width, height, rgba, true));
+        }
+    }
+    arcs
+}
+
+fn crop_sprite(sprite: &Sprite, frame: usize, rect: [u32; 4]) -> Option<Vec<u8>> {
+    let [left, top, width, height] = rect;
+    let image = match sprite.frames.get(frame)? {
         Frame::Single(index) => sprite.images.get(*index)?,
         Frame::Group { first, .. } => sprite.images.get(*first)?,
     };

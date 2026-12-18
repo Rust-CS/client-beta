@@ -133,6 +133,9 @@ struct Puff {
     velocity: Vec3,
     frame: f32,
     frame_max: f32,
+    /// Frames a second, and the size.
+    rate: f32,
+    scale: f32,
     amount: i32,
     color: [u8; 3],
     /// The wind's strength and direction along x and y.
@@ -143,6 +146,8 @@ struct Puff {
 #[derive(Default)]
 pub struct Impacts {
     puffs: Vec<Puff>,
+    /// `max_smokepuffs`.
+    puff_limit: Option<usize>,
     random: FxRandom,
     /// Time not yet stepped, less than one tick.
     pending: f32,
@@ -153,6 +158,10 @@ impl Impacts {
     /// `EV_HLDM_DecalGunshot`'s puff for a bullet that struck `impact`.
     /// `puffs` are the loaded wall puff sprites. Returns the material
     /// struck, or `None` when the bullet left no mark, as in the sky.
+    pub fn set_puff_limit(&mut self, limit: usize) {
+        self.puff_limit = Some(limit);
+    }
+
     pub fn strike(
         &mut self,
         impact: &Impact,
@@ -179,18 +188,61 @@ impl Impacts {
         let model = puffs[pick];
         let frame_max = sprites.models[model].frames.len().saturating_sub(1) as f32;
         let wind_sign = [self.sign(), self.sign()];
+        if let Some(limit) = self.puff_limit {
+            if limit == 0 {
+                return Some(material);
+            }
+            let excess = (self.puffs.len() + 1).saturating_sub(limit);
+            self.puffs.drain(..excess.min(self.puffs.len()));
+        }
         self.puffs.push(Puff {
             model,
             origin: impact.point,
             velocity: impact.normal * PUFF_SPEED,
             frame: 0.0,
             frame_max,
+            rate: PUFF_FRAME_RATE,
+            scale: PUFF_SCALE,
             amount: self.random.long(100, 180),
             color,
             wind: [0.0; 2],
             wind_sign,
         });
         Some(material)
+    }
+
+    /// One of the puffs a smoke grenade lets out each second, on the same
+    /// wind. `puffs` are the `black_smoke` sprites.
+    pub fn grenade_smoke(
+        &mut self,
+        origin: Vec3,
+        velocity: Vec3,
+        puffs: &[usize],
+        sprites: &SpriteScene,
+    ) {
+        if puffs.is_empty() || self.puff_limit == Some(0) {
+            return;
+        }
+        let model = puffs[self.random.long(0, puffs.len() as i32 - 1) as usize];
+        let grey = self.random.long(155, 175) as u8;
+        let wind_sign = [self.sign(), self.sign()];
+        if let Some(limit) = self.puff_limit {
+            let excess = (self.puffs.len() + 1).saturating_sub(limit);
+            self.puffs.drain(..excess.min(self.puffs.len()));
+        }
+        self.puffs.push(Puff {
+            model,
+            origin,
+            velocity,
+            frame: 0.0,
+            frame_max: sprites.models[model].frames.len().saturating_sub(1) as f32,
+            rate: 25.0,
+            scale: 1.0,
+            amount: self.random.long(100, 180),
+            color: [grey; 3],
+            wind: [0.0; 2],
+            wind_sign,
+        });
     }
 
     /// Moves the puffs on to `time` and puts them into `scene`.
@@ -212,7 +264,7 @@ impl Impacts {
                 puff.model,
                 puff.origin,
                 Vec3::ZERO,
-                PUFF_SCALE,
+                puff.scale,
                 Render {
                     mode: RenderMode::TransAdd,
                     amount: puff.amount,
@@ -237,7 +289,7 @@ impl Puff {
     /// One frame of the puff; false once it has played its frames.
     fn tick(&mut self, random: &mut FxRandom) -> bool {
         self.origin += self.velocity * PUFF_TICK;
-        self.frame += PUFF_FRAME_RATE * PUFF_TICK;
+        self.frame += self.rate * PUFF_TICK;
         if self.frame >= self.frame_max {
             return false;
         }

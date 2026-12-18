@@ -4,6 +4,7 @@ use bsp::{Bsp, Leaf, Node, Plane};
 use glam::Vec3;
 
 /// Decompressed Potentially Visible Set for the view leaf.
+#[derive(Clone)]
 pub struct Pvs {
     leaves: Vec<Leaf>,
     nodes: Vec<Node>,

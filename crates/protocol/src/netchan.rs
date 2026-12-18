@@ -211,6 +211,20 @@ impl Default for Channel {
 }
 
 impl Channel {
+    /// Progress of an active incoming netchan file transfer (`0.0..=1.0`).
+    pub fn file_progress(&self) -> f32 {
+        if self.file_fragments.parts.is_empty() {
+            return 0.0;
+        }
+        let received = self
+            .file_fragments
+            .parts
+            .iter()
+            .filter(|part| part.is_some())
+            .count();
+        received as f32 / self.file_fragments.parts.len() as f32
+    }
+
     /// Queue one complete reliable message for the next available packet.
     pub fn queue(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
         if self.queued.len() + bytes.len() > MAX_MESSAGE {

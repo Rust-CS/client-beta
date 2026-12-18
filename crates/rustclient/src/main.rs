@@ -1,6 +1,8 @@
 mod animation;
 mod app;
+mod asset_export;
 mod beams;
+mod bench;
 mod binds;
 mod brush_entities;
 mod c_parse;
@@ -14,9 +16,13 @@ mod effects;
 mod entity_tracks;
 mod fastdl;
 mod freetype;
+mod frustum;
 mod game_files;
 mod gamma;
+mod glyph_atlas;
 mod gui_renderer;
+mod gunplay;
+mod hd_textures;
 mod hud;
 mod hud_preview;
 mod hud_sprites;
@@ -30,20 +36,29 @@ mod localization;
 mod menu;
 mod menu_shell;
 mod mesh;
+mod net_analyzer;
 mod overview;
 mod particles;
+mod perf;
 mod player_animation;
 mod player_move;
 mod pvs;
+mod rain;
+mod rcon;
+mod regions;
 mod render_fx;
 mod renderer;
 mod rgba_texture;
 mod server_browser;
+mod server_commands;
+mod server_icons;
 mod settings;
 #[cfg(target_os = "linux")]
 mod single_instance;
 mod sky;
+mod smoke;
 mod sound;
+mod spectator;
 mod spray;
 mod sprite_renderer;
 mod sprites;
@@ -56,7 +71,9 @@ mod textures;
 mod tga;
 mod voice;
 mod weapon_events;
+mod weapon_menu;
 mod weapons;
+mod weather;
 mod world_light;
 mod world_trace;
 
@@ -165,19 +182,23 @@ fn main() -> ExitCode {
                 options.window = args.next().as_deref().and_then(menu::UtilityKind::parse);
                 bad |= options.window.is_none();
             }
+            "--motd" => {
+                options.motd = args.next();
+                bad |= options.motd.is_none();
+            }
             "--options-tab" => {
                 options.options_tab = args.next().as_deref().and_then(menu::options_tab);
                 bad |= options.options_tab.is_none();
             }
             "--size" => {
-                options.menu_size = args.next().and_then(|value| {
+                options.size = args.next().and_then(|value| {
                     let (width, height) = value.split_once('x')?;
                     let size = [width.parse::<u32>().ok()?, height.parse().ok()?];
                     size.into_iter()
                         .all(|dimension| (1..=4096).contains(&dimension))
                         .then_some(size)
                 });
-                bad |= options.menu_size.is_none();
+                bad |= options.size.is_none();
             }
             "--ui-scale" => {
                 options.ui_scale = args.next().and_then(|value| {
@@ -191,6 +212,19 @@ fn main() -> ExitCode {
             "--dump-models" => options.dump_models = true,
             "--check" => options.check = true,
             "--fire" => options.fire = true,
+            "--bench" => {
+                options.bench = args
+                    .next()
+                    .and_then(|text| text.parse::<f32>().ok())
+                    .filter(|seconds| (0.1..=3600.0).contains(seconds));
+                bad |= options.bench.is_none();
+            }
+            "--export-textures" => {
+                options.export_textures = args.next().map(Into::into);
+                bad |= options.export_textures.is_none();
+                // Like a check: no window, no Steam, and beside a running game.
+                options.check = true;
+            }
             "--shot" => {
                 options.shot = args.next();
                 bad |= options.shot.is_none();
@@ -209,7 +243,11 @@ fn main() -> ExitCode {
     }
 
     bad |= options.discord_launch && (path.is_some() || connect.is_some() || options.check);
-    bad |= (options.window.is_some() || options.menu_size.is_some() || options.ui_scale.is_some())
+    bad |= options.bench.is_some() && (!options.check || path.is_none());
+    bad |= (options.window.is_some()
+        || options.motd.is_some()
+        || (options.size.is_some() && options.bench.is_none())
+        || options.ui_scale.is_some())
         && (!options.check || path.is_some() || connect.is_some());
     if options.options_tab.is_some() {
         bad |= !options.check
@@ -224,6 +262,7 @@ fn main() -> ExitCode {
         no_vsync,
         language.as_deref().or(options.check.then_some("en")),
     );
+    renderer::prefer_backend(options.settings.borrow().get("vid_renderer"));
     if let Some(code) = language {
         let settings = options.settings.borrow();
         if settings.i18n.requested() != "auto"
@@ -238,7 +277,17 @@ fn main() -> ExitCode {
         match single_instance::acquire() {
             Ok(single_instance::Acquire::Primary(lock)) => Some(lock),
             Ok(single_instance::Acquire::AlreadyRunning) => {
-                single_instance::show_already_running();
+                // A map or demo file is for a client of its own.
+                let request = match (&path, &connect) {
+                    (Some(_), _) => None,
+                    (None, Some(address)) => settings::resolve_address(address)
+                        .ok()
+                        .map(single_instance::Request::Connect),
+                    (None, None) => Some(single_instance::Request::Open),
+                };
+                if request.is_none_or(|request| single_instance::hand_over(request).is_err()) {
+                    single_instance::show_already_running();
+                }
                 return ExitCode::SUCCESS;
             }
             Err(error) => {
@@ -265,7 +314,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: rustclient [--check [--shot frame.ppm]] [--novsync] [--lang CODE] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|controls|keyboard|mouse|audio|video|voice|game|hud|crosshair|other|language|windows] | --connect IP:PORT] [--game-dir DIR]"
+                "usage: rustclient [--check [--shot frame.ppm] [--at SECONDS] [--bench SECONDS [--size WIDTHxHEIGHT]]] [--export-textures DIR] [--novsync] [--lang CODE] [map.bsp | demo.dem | --menu [--hover N] [--size WIDTHxHEIGHT] [--ui-scale SCALE] [--window console|options|servers|create|loading|quit|about|players] [--options-tab multiplayer|network|controls|keyboard|mouse|audio|video|voice|game|hud|crosshair|other|language|windows] | --connect HOST[:PORT]] [--game-dir DIR]"
             );
             return ExitCode::FAILURE;
         }
@@ -283,8 +332,9 @@ fn main() -> ExitCode {
 fn menu_files(game_dir: Option<&str>) -> Result<GameFiles, Box<dyn Error>> {
     let game_dir = match game_dir {
         Some(path) => path.into(),
-        None => steam::default_game_dir()
-            .ok_or("Could not find a Steam install; pass --game-dir")?,
+        None => {
+            steam::default_game_dir().ok_or("Could not find a Steam install; pass --game-dir")?
+        }
     };
     Ok(GameFiles::for_game_dir(&game_dir))
 }
@@ -309,7 +359,7 @@ fn run_live(
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
     let files = menu_files(game_dir)?;
-    let address = address.parse()?;
+    let address = settings::resolve_address(address)?;
     if !options.check {
         let mut shell = menu_shell::Shell::new(files, None, options, None);
         shell.connect_on_start(address);
@@ -335,7 +385,10 @@ struct Options {
     discord_launch: bool,
     window: Option<menu::UtilityKind>,
     options_tab: Option<usize>,
-    menu_size: Option<[u32; 2]>,
+    /// `--check --menu` shows this file as a message of the day.
+    motd: Option<String>,
+    /// The frame of `--check --menu` and of `--bench`.
+    size: Option<[u32; 2]>,
     ui_scale: Option<f32>,
     /// Print the placed studio models with their pose and light, then quit.
     dump_models: bool,
@@ -349,6 +402,10 @@ struct Options {
     start: f32,
     /// `--check` on a map holds the trigger down.
     fire: bool,
+    /// `--check` plays this many seconds in real time and reports timings.
+    bench: Option<f32>,
+    /// Write the map's textures here for upscaling, then quit.
+    export_textures: Option<std::path::PathBuf>,
 }
 
 /// `"x y z pitch yaw"`.
@@ -371,6 +428,13 @@ fn parse_view(text: &str) -> Option<Camera> {
 }
 
 fn run(path: &str, options: &Options) -> Result<(), Box<dyn Error>> {
+    if let Some(directory) = &options.export_textures
+        && !path.to_ascii_lowercase().ends_with(".bsp")
+    {
+        let written = asset_export::export(Path::new(path), directory)?;
+        println!("exported {written} textures to {}", directory.display());
+        return Ok(());
+    }
     if !path.to_ascii_lowercase().ends_with(".dem") {
         return run_map(
             path,
@@ -415,6 +479,20 @@ fn run_map(
     let Some(loaded) = load_map(path, &files, demo, live, options)? else {
         return Ok(());
     };
+    if let Some(seconds) = options.bench {
+        return bench::run(
+            loaded.scene,
+            loaded.map,
+            loaded.camera,
+            &files,
+            &bench::Options {
+                size: options.size.unwrap_or(app::CHECK_SIZE),
+                start: options.start,
+                seconds,
+                shot: options.shot.as_deref(),
+            },
+        );
+    }
     if options.check {
         return app::check(
             loaded.scene,
@@ -453,6 +531,17 @@ fn load_map(
 ) -> Result<Option<LoadedMap>, Box<dyn Error>> {
     let data = std::fs::read(path)?;
     let map = Bsp::parse(&data)?;
+    if let Some(directory) = &options.export_textures {
+        let written = textures::export(&map, files, directory)?;
+        println!("exported {written} textures to {}", directory.display());
+        return Ok(None);
+    }
+    let hd_scale = match options.settings.borrow().get("gl_hd_textures") {
+        "2" => 2,
+        "4" => 4,
+        _ => 1,
+    };
+    hd_textures::set_scale(hd_scale);
     let (gamma, hd_models, custom_addons) = {
         let settings = options.settings.borrow();
         (
@@ -462,8 +551,6 @@ fn load_map(
         )
     };
     let files = &files.with_content_flags(hd_models, custom_addons);
-    let images = textures::load(&map, files, &gamma.texture)?;
-    let sky = SkyBox::load(&map, files);
     let entity_list = bsp::parse_entities(&map.entities_text());
     let light_styles = LightStyles::for_map(&entity_list);
     // A demo's server places the entities; the map's own are left out.
@@ -473,44 +560,91 @@ fn load_map(
         None => BrushEntities::spawn(&entity_list, &map.models()?),
     };
     let tex_infos = map.tex_infos()?;
-
-    let mut parts = vec![Outlines::world(&map)?];
-    for entity in &entities.list {
-        parts.push(entity_outlines(&map, entity, &tex_infos, &images)?);
-    }
-    let (outlines, part_faces) = mesh::concat(parts);
-    let lightmaps = LightmapAtlas::build(&map, &outlines, &tex_infos)?;
-    let mesh = Mesh::build(&outlines, &part_faces, &tex_infos, &images, &lightmaps)?;
     let camera = match &options.view {
         Some(view) => Camera { ..*view },
         None => spawn_camera(&map),
     };
-    let world_light = WorldLight::build(&map, &entity_list)?;
-    let mut studio = StudioScene::spawn(spawned_entities, files, &world_light);
-    let mut sprites = SpriteScene::spawn(spawned_entities, files);
-    let mut demo = demo;
-    if let Some(demo) = &mut demo {
-        demo.load_models(files, &entities, &mut studio, &mut sprites);
-    }
-    let mut effects = Effects::load(files, &mut studio, &mut sprites);
-    effects.decals.bind_map(&map)?;
-    {
-        let settings = options.settings.borrow();
-        effects.decals.ensure_spray(
-            files,
-            &mut sprites,
-            &settings.get("cl_logofile"),
-            &settings.get("cl_logocolor"),
-        );
-    }
-    if !options.check {
-        let mut sound = Sound::start(files.clone(), options.settings.borrow().get("audio_output"));
-        if demo.is_none() && live.is_none() {
-            sound.start_map_ambience(&entity_list);
+
+    let (
+        (images, outlines, lightmaps, mesh),
+        sky,
+        world_light,
+        mut studio,
+        sprites,
+        effects,
+        weapons,
+        demo,
+    ) = std::thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+        let map_ref = &map;
+        let entities_ref = &entities;
+        let tex_infos_ref = &tex_infos;
+        let gamma_tex = &gamma.texture;
+
+        let geometry_task = scope.spawn(move || -> Result<_, String> {
+            let images =
+                textures::load(map_ref, files, gamma_tex, hd_scale).map_err(|e| e.to_string())?;
+            let mut parts = vec![Outlines::world(map_ref).map_err(|e| e.to_string())?];
+            for entity in &entities_ref.list {
+                parts.push(
+                    entity_outlines(map_ref, entity, tex_infos_ref, &images)
+                        .map_err(|e| e.to_string())?,
+                );
+            }
+            let (outlines, part_faces) = mesh::concat(parts);
+            let lightmaps = LightmapAtlas::build(map_ref, &outlines, tex_infos_ref)
+                .map_err(|e| e.to_string())?;
+            let mesh = Mesh::build(&outlines, &part_faces, tex_infos_ref, &images, &lightmaps)
+                .map_err(|e| e.to_string())?;
+            Ok((images, outlines, lightmaps, mesh))
+        });
+
+        let sky_task = scope.spawn(move || SkyBox::load(map_ref, files));
+
+        let world_light = WorldLight::build(&map, &entity_list)?;
+        let mut studio = StudioScene::spawn(spawned_entities, files, &world_light);
+        let mut sprites = SpriteScene::spawn(spawned_entities, files);
+        let mut demo = demo;
+        if let Some(demo) = &mut demo {
+            demo.load_models(files, &entities, &mut studio, &mut sprites);
         }
-        effects.sound = Some(sound);
-    }
-    let weapons = demo.is_none().then(|| Weapons::load(files, &mut studio));
+        let mut effects = Effects::load(files, &mut studio, &mut sprites);
+        effects.decals.bind_map(&map)?;
+        {
+            let settings = options.settings.borrow();
+            effects.decals.ensure_spray(
+                files,
+                &mut sprites,
+                &settings.get("cl_logofile"),
+                &settings.get("cl_logocolor"),
+            );
+        }
+        if !options.check {
+            let mut sound =
+                Sound::start(files.clone(), options.settings.borrow().get("audio_output"));
+            if demo.is_none() && live.is_none() {
+                sound.start_map_ambience(&entity_list);
+            }
+            effects.sound = Some(sound);
+        }
+        let weapons = demo.is_none().then(|| Weapons::load(files, &mut studio));
+
+        let geometry = geometry_task
+            .join()
+            .map_err(|_| "map geometry loader panicked")??;
+        let (_, outlines, lightmaps, _) = &geometry;
+        effects.decals.bind_light(outlines, lightmaps);
+        let sky = sky_task.join().map_err(|_| "skybox loader panicked")?;
+        Ok((
+            geometry,
+            sky,
+            world_light,
+            studio,
+            sprites,
+            effects,
+            weapons,
+            demo,
+        ))
+    })?;
     println!(
         "sprites: {} entities, {} models",
         sprites.entities.len(),
@@ -565,6 +699,7 @@ fn load_map(
         view_motion: Default::default(),
         demo,
         live,
+        demo_hud: None,
         live_player: Default::default(),
     };
     Ok(Some(LoadedMap {

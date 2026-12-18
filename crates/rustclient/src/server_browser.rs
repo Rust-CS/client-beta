@@ -901,10 +901,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Classic Public #1"));
 
         assert_eq!(
-            query_hostname(
-                "127.0.0.1:9".parse().unwrap(),
-                Duration::from_millis(50)
-            ),
+            query_hostname("127.0.0.1:9".parse().unwrap(), Duration::from_millis(50)),
             None
         );
     }

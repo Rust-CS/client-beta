@@ -122,17 +122,22 @@ macro_rules! gun {
 /// Full CS 1.6 arsenal (offline prediction / free-play). Live play uses the
 /// server's viewmodel; this table still drives local fire when not connected.
 const KINDS: &[WeaponKind] = &[
-    gun!(
-        "models/v_glock18.mdl",
-        "events/glock18.sc",
-        false,
-        0.15,
-        20,
-        2.2,
-        250.0,
-        Spread::Pistol,
-        Secondary::Burst
-    ),
+    WeaponKind {
+        // `shoot` and `shoot2` show three rounds; `shoot3` shows one.
+        shoot: &[5],
+        shoot_last: Some(6),
+        ..gun!(
+            "models/v_glock18.mdl",
+            "events/glock18.sc",
+            false,
+            0.15,
+            20,
+            2.2,
+            250.0,
+            Spread::Pistol,
+            Secondary::Burst
+        )
+    },
     WeaponKind {
         view_model: "models/v_usp.mdl",
         script: Some("events/usp.sc"),
@@ -1162,8 +1167,10 @@ impl Weapons {
             state,
             gait: None,
             carried: None,
+            worn: Vec::new(),
             transition: None,
             number: None,
+            starts: None,
             view_model: true,
             mirror_view: right_hand
                 != crate::demo_player::built_right_handed(self.kind().view_model),

@@ -103,8 +103,8 @@ impl Masters {
         );
 
         let y = area.y + area.h + 10.0;
-        let entry = rect(r.x + 16.0, y, r.w - 122.0, 24.0);
-        let add = rect(r.x + r.w - 96.0, y, 80.0, 24.0);
+        let entry = rect(r.x + 16.0, y, r.w - 142.0, 24.0);
+        let add = rect(r.x + r.w - 116.0, y, 100.0, 24.0);
         ui.button_enabled(
             ADD,
             add,
@@ -137,7 +137,7 @@ impl Masters {
             removable,
             false,
         );
-        let defaults = rect(r.x + 114.0, y, 90.0, 24.0);
+        let defaults = rect(r.x + 114.0, y, 134.0, 24.0);
         ui.button_enabled(
             DEFAULTS,
             defaults,

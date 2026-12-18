@@ -11,6 +11,36 @@ pub const RESET: usize = 3416;
 pub const HUD_MAP: usize = 3417;
 pub const HUD_POSITION: usize = 3418;
 pub const HUD_PRESET: usize = 3419;
+pub const SWATCH_BASE: usize = 3420;
+pub const STYLE: usize = 3426;
+/// The ready colours of the crosshair page.
+pub const SWATCHES: [[u8; 3]; 5] = [
+    [250, 50, 50],
+    [50, 250, 50],
+    [250, 250, 46],
+    [50, 50, 250],
+    [50, 250, 250],
+];
+/// Names of `hud::CROSSHAIR_STYLES`, in its order.
+pub const STYLE_NAMES: [Key; 9] = [
+    Key::OptionsCrosshairStyleClassic,
+    Key::OptionsCrosshairStyleStatic,
+    Key::OptionsCrosshairStyleDynamic,
+    Key::OptionsCrosshairStyleLegacy,
+    Key::OptionsCrosshairStyleCircle,
+    Key::OptionsCrosshairStyleCircleDynamic,
+    Key::OptionsCrosshairStyleSquare,
+    Key::OptionsCrosshairStyleQuad,
+    Key::OptionsCrosshairStyleDot,
+];
+
+pub fn style_index(settings: &Settings) -> usize {
+    let style = settings.get("crosshair_style");
+    crate::hud::CROSSHAIR_STYLES
+        .iter()
+        .position(|(name, ..)| *name == style)
+        .unwrap_or(0)
+}
 pub const POSITIONS: [Key; 3] = [
     Key::OptionsHudPositionNormal,
     Key::OptionsHudPositionBright,
@@ -103,11 +133,12 @@ pub const CROSSHAIR_ROWS: &[OptionRow] = &[
         Range(0.0, 3.0, 1.0),
     ),
     row(
-        "cl_dynamiccrosshair",
-        Key::OptionsCrosshairDynamic,
+        "crosshair_t_shape",
+        Key::OptionsCrosshairTShape,
         None,
         Toggle,
     ),
+    row("crosshair_dot", Key::OptionsCrosshairDot, None, Toggle),
     row(
         "crosshair_shadow",
         Key::OptionsCrosshairShadow,
@@ -115,13 +146,11 @@ pub const CROSSHAIR_ROWS: &[OptionRow] = &[
         Toggle,
     ),
     row(
-        "crosshair_t_shape",
-        Key::OptionsCrosshairTShape,
+        "crosshair_half_outline",
+        Key::OptionsCrosshairHalfOutline,
         None,
         Toggle,
     ),
-    row("crosshair_dot", Key::OptionsCrosshairDot, None, Toggle),
-    row("crosshair_arms", Key::OptionsCrosshairArms, None, Toggle),
 ];
 
 pub fn color_key(category: usize) -> Option<&'static str> {
@@ -138,6 +167,8 @@ pub struct PreviewLayout {
     pub position: Rect,
     pub status: Rect,
     pub preset: Option<Rect>,
+    /// The crosshair page's list of styles.
+    pub style: Option<Rect>,
 }
 
 pub fn draw(
@@ -164,7 +195,7 @@ pub fn draw(
         // One shared 3:2 map view for both tabs: as large as the tab allows while keeping room for the labels below it.
         let width = ((body.w - 48.0) * 0.6)
             .min((body.h - 170.0) * 1.5)
-            .max(210.0);
+            .max(195.0);
         [width, width * 2.0 / 3.0]
     };
     let controls_x = left + preview_width + 16.0;
@@ -224,6 +255,7 @@ pub fn draw(
             draw_rgb(
                 ui,
                 [controls_x, tint_y + 52.0],
+                22.0,
                 controls_width,
                 settings.rgb("hud_color"),
                 catalog,
@@ -231,14 +263,20 @@ pub fn draw(
         }
         CROSSHAIR => {
             const RANGES: usize = 5;
+            let label_width = 143.0;
+            caption(
+                ui,
+                rect(controls_x, y, label_width, 20.0),
+                catalog.t(Key::OptionsCrosshairStyle),
+                GOLD,
+            );
             for (index, spec) in CROSSHAIR_ROWS[..RANGES].iter().enumerate() {
                 let Range(min, max, _) = spec.3 else {
                     unreachable!()
                 };
                 let value = settings.number(spec.0);
                 let label = catalog.t(spec.1);
-                let top = y + index as f32 * 22.0;
-                let label_width = 143.0;
+                let top = y + 26.0 + index as f32 * 20.0;
                 caption(ui, rect(controls_x, top, label_width, 20.0), label, GRAY);
                 ui.slider(
                     CONTROLS + index,
@@ -263,17 +301,29 @@ pub fn draw(
                     GRAY,
                 );
             }
+            let color = settings.rgb("crosshair_color");
+            let swatches_y = y + 128.0;
+            for (index, [r, g, b]) in SWATCHES.into_iter().enumerate() {
+                let at = rect(controls_x + index as f32 * 30.0, swatches_y, 26.0, 18.0);
+                ui.button(SWATCH_BASE + index, at, "", color == [r, g, b], "");
+                ui.fill(
+                    rect(at.x + 4.0, at.y + 4.0, at.w - 8.0, at.h - 8.0),
+                    [r, g, b, 255],
+                );
+            }
+            let [r, g, b] = color;
             caption(
                 ui,
-                rect(controls_x, y + 110.0, controls_width, 20.0),
-                catalog.t(Key::OptionsCrosshairTint),
-                GOLD,
+                rect(controls_x + controls_width - 70.0, swatches_y, 70.0, 18.0),
+                &format!("#{r:02X}{g:02X}{b:02X}"),
+                GRAY,
             );
             draw_rgb(
                 ui,
-                [controls_x, y + 130.0],
+                [controls_x, y + 148.0],
+                20.0,
                 controls_width,
-                settings.rgb("crosshair_color"),
+                color,
                 catalog,
             );
             let column_width = controls_width / 2.0;
@@ -282,7 +332,7 @@ pub fn draw(
                 draw_check(
                     ui,
                     CONTROLS + RANGES + index,
-                    rect(x, y + 195.0 + (index / 2) as f32 * 20.0, column_width, 20.0),
+                    rect(x, y + 210.0 + (index / 2) as f32 * 20.0, column_width, 20.0),
                     catalog.t(spec.1),
                     settings.get(spec.0) == "1",
                     true,
@@ -369,12 +419,14 @@ pub fn draw(
         position: rect(left, y + preview_height + 68.0, preview_width, 23.0),
         status: rect(left, y + preview_height + 92.0, preview_width, 18.0),
         preset: (category == HUD).then(|| rect(controls_x, tint_y + 24.0, controls_width, 23.0)),
+        style: crosshair.then(|| rect(controls_x + 80.0, y - 1.0, controls_width - 80.0, 23.0)),
     }
 }
 
 fn draw_rgb(
     ui: &mut Widgets<'_>,
     [x, y]: [f32; 2],
+    spacing: f32,
     width: f32,
     color: [u8; 3],
     catalog: &i18n::Catalog,
@@ -388,7 +440,7 @@ fn draw_rgb(
     .zip(color)
     .enumerate()
     {
-        let top = y + index as f32 * 22.0;
+        let top = y + index as f32 * spacing;
         let label = catalog.t(key);
         caption(ui, rect(x, top, 18.0, 20.0), label, GRAY);
         ui.slider(

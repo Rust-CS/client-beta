@@ -7,6 +7,7 @@
 use std::f32::consts::TAU;
 
 use glam::Vec3;
+use protocol::state::EntityState;
 use protocol::temp_entity::{TempEntity, kind};
 use sprite::Sprite;
 
@@ -103,6 +104,33 @@ impl Beams {
             self.kill(te.start_entity, time);
             return;
         }
+
+        let fixed;
+        let te = match te.kind {
+            kind::LIGHTNING => {
+                fixed = TempEntity {
+                    kind: kind::BEAM_POINTS,
+                    color: [255, 255, 255, 153],
+                    speed: 3.5,
+                    ..te.clone()
+                };
+                &fixed
+            }
+            // A thin red flash; the sprite at its end is a temp sprite.
+            kind::BEAM_SPRITE => {
+                fixed = TempEntity {
+                    kind: kind::BEAM_POINTS,
+                    color: [255, 0, 0, 148],
+                    speed: 5.0,
+                    life: 0.01,
+                    width: 0.4,
+                    start_frame: 0,
+                    ..te.clone()
+                };
+                &fixed
+            }
+            _ => te,
+        };
 
         let (shape, flags) = match te.kind {
             kind::BEAM_POINTS => (Shape::Segments, 0),
@@ -223,7 +251,66 @@ impl Beams {
     }
 }
 
+impl Beams {
+    /// Draws the beam an entity of the server is, as `env_beam` and lasers
+    /// are: its ends are where its origin and angles say, or on the entities
+    /// it names, and `brightness` is what its effect leaves of it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_entity(
+        &mut self,
+        state: &EntityState,
+        model: usize,
+        brightness: f32,
+        time: f32,
+        view: &View,
+        models: &[Sprite],
+        point: impl Fn(i32) -> Option<Vec3>,
+        draws: &mut Vec<SpriteDraw>,
+    ) {
+        let mut beam = Beam::of_entity(state, model, brightness, time);
+        if beam.amplitude != 0.0 {
+            fractal_noise(&mut beam.noise, &mut self.random);
+        }
+        beam.draw(time, view, models, &point, draws);
+    }
+}
+
 impl Beam {
+    fn of_entity(state: &EntityState, model: usize, brightness: f32, time: f32) -> Self {
+        // The mode holds the kind of beam below and its flags above.
+        let mode = state.render_mode as u32;
+        let ends = match mode & 0x0f {
+            1 => START_ENTITY,
+            2 => START_ENTITY | END_ENTITY,
+            _ => 0,
+        };
+        let source = Vec3::from_array(state.origin);
+        let target = Vec3::from_array(state.angles);
+        // The table sends the scale and `animtime` already in units.
+        let amplitude = state.body as f32 * 0.01;
+        Beam {
+            shape: Shape::Segments,
+            flags: ends | FOREVER | (mode & (SOLID | SHADE_IN | SHADE_OUT)),
+            source,
+            target,
+            start_entity: state.sequence,
+            end_entity: i32::from(state.skin),
+            model,
+            start_frame: state.frame,
+            frame_rate: 0.0,
+            freq: state.anim_time * time,
+            die: time,
+            width: state.scale,
+            amplitude,
+            color: state.render_color.map(|channel| f32::from(channel) / 255.0),
+            brightness,
+            speed: state.anim_time,
+            segments: segment_count((target - source).length(), amplitude),
+            noise: [0.0; NOISE_DIVISIONS + 1],
+            trail: Vec::new(),
+        }
+    }
+
     fn draw(
         &mut self,
         time: f32,
@@ -727,6 +814,7 @@ impl Quads<'_> {
             corners,
             uvs,
             colors: shades.map(|shade| [red * shade, green * shade, blue * shade, 1.0]),
+            light_uvs: None,
             repeat: true,
             mode: self.mode,
             sort: self.sort,
@@ -759,6 +847,26 @@ fn fractal_noise(noise: &mut [f32], random: &mut FxRandom) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_laser_entity_runs_from_its_origin_to_its_angles() {
+        let state = EntityState {
+            origin: [1.0, 2.0, 3.0],
+            angles: [501.0, 2.0, 3.0],
+            render_mode: 0x40,
+            render_amount: 255,
+            render_color: [255, 0, 0],
+            scale: 1.0,
+            anim_time: 2.0,
+            ..EntityState::default()
+        };
+        let beam = Beam::of_entity(&state, 0, 0.5, 3.0);
+        assert_eq!(beam.source, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(beam.target, Vec3::new(501.0, 2.0, 3.0));
+        assert_eq!(beam.width, 1.0);
+        assert_eq!(beam.color, [1.0, 0.0, 0.0]);
+        assert_eq!(beam.flags, FOREVER | SHADE_IN);
+    }
 
     #[test]
     fn segment_counts_grow_with_length_and_noise() {

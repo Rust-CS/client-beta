@@ -307,7 +307,7 @@ pub fn concat(parts: Vec<Outlines>) -> (Outlines, Vec<Range<usize>>) {
     (joined, ranges)
 }
 
-fn normalize([x, y]: [f32; 2], [width, height]: [f32; 2]) -> [f32; 2] {
+pub fn normalize([x, y]: [f32; 2], [width, height]: [f32; 2]) -> [f32; 2] {
     [x / width, y / height]
 }
 
@@ -392,6 +392,7 @@ mod tests {
             height: size,
             levels: std::array::from_fn(|_| Vec::new()),
             masked: false,
+            upscaled: None,
         }
     }
 

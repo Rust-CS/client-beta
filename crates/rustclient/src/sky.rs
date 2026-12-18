@@ -1,6 +1,7 @@
 use bsp::Bsp;
 
 use crate::game_files::GameFiles;
+use crate::hd_textures;
 use crate::tga::Tga;
 
 /// The sky used when the world names none, the stock `sv_skyname`.
@@ -39,7 +40,7 @@ impl SkyBox {
 
             let parsed = std::fs::read(&path)
                 .map_err(|err| err.to_string())
-                .and_then(|data| Tga::parse(&data).map_err(|err| err.to_string()));
+                .and_then(|data| Tga::parse_as_engine(&data).map_err(|err| err.to_string()));
             match parsed {
                 Ok(image) => sides.push(image),
                 Err(err) => {
@@ -48,6 +49,21 @@ impl SkyBox {
                 }
             }
         }
+
+        // Upscaled only if every side is, so that they still match.
+        let larger: Option<Vec<Tga>> = sides
+            .iter()
+            .map(|side| {
+                let (rgba, [width, height]) =
+                    hd_textures::upscaled("sky", [side.width, side.height], &side.rgba)?;
+                Some(Tga {
+                    width,
+                    height,
+                    rgba,
+                })
+            })
+            .collect();
+        let sides = larger.unwrap_or(sides);
 
         // Layers of one texture share a size; the first side sets it.
         let size = sides[0].width;

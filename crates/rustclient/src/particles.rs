@@ -2,6 +2,8 @@
 //! `R_BulletImpactParticles`, `R_SparkStreaks` and `R_StreakSplash` make
 //! them, falling with gravity and drawn as small quads facing the view.
 
+use std::collections::VecDeque;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
@@ -28,6 +30,19 @@ const TRACER_WIDTH: f32 = 0.8;
 const MAX_PARTICLES: usize = 8192;
 /// Beyond this distance a bullet hit raises the fewest specks.
 const IMPACT_DISTANCE: f32 = 1000.0;
+/// Flakes of snow a second.
+const SNOW_RATE: f32 = 150.0 / 0.7;
+/// The stock flake: how long it falls and how long it lies where it landed.
+/// Its size and brightness are set by eye against the stock client, faint and
+/// reached in a third of a second.
+const SNOW_LIFE: f32 = 3.0;
+const SNOW_REST: f32 = 0.5;
+const SNOW_ALPHA: f32 = 0.65;
+const SNOW_FADE_IN: f32 = 0.3;
+/// The wind's largest speed along each axis.
+const WIND: f32 = 80.0;
+/// The longest time between frames that weather makes up for.
+const MAX_WEATHER_STEP: f32 = 0.1;
 /// The life of a speck of dust.
 const SPECK_LIFE: f32 = 0.5;
 
@@ -42,20 +57,49 @@ struct Particle {
     /// An impact spark: the share of its velocity the streak reaches
     /// ahead, fading as it dies.
     spark: Option<f32>,
+    flake: Option<Flake>,
+    /// Keeps its velocity: gravity leaves it alone.
+    weightless: bool,
+}
+
+/// A snowflake: it glows faintly, sways and comes to rest where it lands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Flake {
+    born: f32,
+    lands: f32,
+    /// Half the width of its quad.
+    half: f32,
+    sways: bool,
+    phase: f32,
 }
 
 pub struct Particles {
-    particles: Vec<Particle>,
+    particles: VecDeque<Particle>,
     random: FxRandom,
     stepped_at: Option<f32>,
+    /// When it last rained or snowed, and the share of a drop still due.
+    weather_at: Option<f32>,
+    weather_due: f32,
+    /// `cl_weather`: how much of the stock rain and snow falls, 0 to 3.
+    pub weather_amount: f32,
+    /// Where the weather last fell around, to lead a moving player.
+    weather_eye: Vec3,
+    wind: Vec3,
+    wind_until: f32,
 }
 
 impl Default for Particles {
     fn default() -> Self {
         Self {
-            particles: Vec::with_capacity(MAX_PARTICLES.min(1024)),
+            particles: VecDeque::with_capacity(MAX_PARTICLES.min(1024)),
             random: FxRandom::default(),
             stepped_at: None,
+            weather_at: None,
+            weather_due: 0.0,
+            weather_amount: 1.0,
+            weather_eye: Vec3::ZERO,
+            wind: Vec3::ZERO,
+            wind_until: f32::MIN,
         }
     }
 }
@@ -82,6 +126,8 @@ impl Particles {
                 die: time + SPECK_LIFE,
                 tracer: false,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -102,6 +148,8 @@ impl Particles {
                 die: time + life,
                 tracer: true,
                 spark: Some(0.5),
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -132,6 +180,8 @@ impl Particles {
                 die: time + life,
                 tracer: true,
                 spark: Some(1.0),
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -153,6 +203,8 @@ impl Particles {
                 die,
                 tracer: false,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -174,6 +226,8 @@ impl Particles {
             die: time + (len / speed).max(0.05),
             tracer: true,
             spark: None,
+            flake: None,
+            weightless: false,
         });
     }
 
@@ -193,6 +247,8 @@ impl Particles {
             die: time + life.max(0.05),
             tracer: true,
             spark: None,
+            flake: None,
+            weightless: false,
         });
     }
 
@@ -211,6 +267,8 @@ impl Particles {
                 die: time + SPECK_LIFE,
                 tracer: false,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
         self.spark_streaks(point, 3, -100.0, 100.0, time);
@@ -221,61 +279,89 @@ impl Particles {
         self.spark_streaks(point, 8, -300.0, 300.0, time);
     }
 
-    /// CS `ReceiveW` precipitation around the view: `1` rain, `2` snow.
-    pub fn weather(&mut self, eye: Vec3, kind: u8, time: f32) {
-        match kind {
-            1 => {
-                // Fast thin streaks falling through a volume around the eye.
-                for _ in 0..14 {
-                    let origin = eye
-                        + Vec3::new(
-                            self.random.float(-420.0, 420.0),
-                            self.random.float(-420.0, 420.0),
-                            self.random.float(80.0, 280.0),
-                        );
-                    let velocity = Vec3::new(
-                        self.random.float(-40.0, 40.0),
-                        self.random.float(-40.0, 40.0),
-                        self.random.float(-900.0, -550.0),
-                    );
-                    let die = time + self.random.float(0.35, 0.7);
-                    self.push(Particle {
-                        origin,
-                        velocity,
-                        color: [170, 185, 210],
-                        die,
-                        tracer: true,
-                        spark: None,
-                    });
-                }
+    /// CS `ReceiveW` snow (`2`) around the view; rain is `rain::Rain`.
+    /// `land` takes a flake's start and velocity, and says after how many
+    /// seconds it meets the world, or `None` where there is no sky above.
+    pub fn weather(
+        &mut self,
+        eye: Vec3,
+        kind: u8,
+        time: f32,
+        land: impl Fn(Vec3, Vec3) -> Option<f32>,
+    ) {
+        let elapsed = self
+            .weather_at
+            .replace(time)
+            .map_or(0.0, |at| (time - at).clamp(0.0, MAX_WEATHER_STEP));
+        let rate = if kind == 2 { SNOW_RATE } else { 0.0 };
+        // As far ahead as the player moves in a second.
+        let moved = eye - std::mem::replace(&mut self.weather_eye, eye);
+        let lead = if elapsed > 0.0 && moved.length() < 100.0 {
+            (moved / elapsed).clamp_length_max(1000.0)
+        } else {
+            Vec3::ZERO
+        };
+        self.weather_due += rate * self.weather_amount * elapsed;
+        let count = self.weather_due as u32;
+        self.weather_due -= count as f32;
+        if kind == 2 {
+            if time >= self.wind_until {
+                self.wind = Vec3::new(
+                    self.random.float(-WIND, WIND),
+                    self.random.float(-WIND, WIND),
+                    0.0,
+                );
+                self.wind_until = time + self.random.float(15.0, 30.0);
             }
-            2 => {
-                // Slow fat flakes drifting down.
-                for _ in 0..10 {
-                    let origin = eye
-                        + Vec3::new(
-                            self.random.float(-360.0, 360.0),
-                            self.random.float(-360.0, 360.0),
-                            self.random.float(60.0, 240.0),
-                        );
-                    let velocity = Vec3::new(
-                        self.random.float(-35.0, 35.0),
-                        self.random.float(-35.0, 35.0),
-                        self.random.float(-90.0, -35.0),
+            for _ in 0..count {
+                let origin = eye
+                    + lead
+                    + Vec3::new(
+                        self.random.float(-300.0, 300.0),
+                        self.random.float(-300.0, 300.0),
+                        36.0 + self.random.float(100.0, 300.0),
                     );
-                    let shade = self.random.long(220, 255) as u8;
-                    let die = time + self.random.float(1.2, 2.4);
-                    self.push(Particle {
-                        origin,
-                        velocity,
-                        color: [shade, shade, 255],
-                        die,
-                        tracer: false,
-                        spark: None,
-                    });
+                let mut velocity = Vec3::new(
+                    self.wind.x / self.random.float(1.0, 2.0),
+                    self.wind.y / self.random.float(1.0, 2.0),
+                    self.random.float(-200.0, -100.0),
+                );
+                match self.random.long(0, 9) {
+                    0 => {
+                        velocity.x *= 0.5;
+                        velocity.y *= 0.5;
+                    }
+                    1 => velocity.z = -65.0,
+                    2 => velocity.z = -75.0,
+                    _ => {}
                 }
+                let flake = Flake {
+                    born: time,
+                    lands: 0.0,
+                    half: self.random.float(1.5, 1.9),
+                    sways: self.random.long(0, 1) == 1,
+                    phase: self.random.float(0.0, std::f32::consts::TAU),
+                };
+                let Some(fall) = land(origin, velocity) else {
+                    continue;
+                };
+                let lands = time + fall.min(SNOW_LIFE);
+                let die = if fall < SNOW_LIFE {
+                    lands + SNOW_REST
+                } else {
+                    lands
+                };
+                self.push(Particle {
+                    origin,
+                    velocity,
+                    color: [190, 190, 200],
+                    die,
+                    tracer: false,
+                    spark: None,
+                    flake: Some(Flake { lands, ..flake }),
+                    weightless: false,
+                });
             }
-            _ => {}
         }
     }
 
@@ -314,6 +400,8 @@ impl Particles {
                 die,
                 tracer: false,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -338,6 +426,8 @@ impl Particles {
                     die,
                     tracer: false,
                     spark: None,
+                    flake: None,
+                    weightless: false,
                 });
             }
         }
@@ -365,6 +455,8 @@ impl Particles {
                         die,
                         tracer: false,
                         spark: None,
+                        flake: None,
+                        weightless: false,
                     });
                 }
             }
@@ -398,6 +490,8 @@ impl Particles {
                 die,
                 tracer: false,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -432,6 +526,8 @@ impl Particles {
                 die: time + 0.3,
                 tracer: false,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -454,6 +550,8 @@ impl Particles {
                 die: time + life,
                 tracer: true,
                 spark: None,
+                flake: None,
+                weightless: false,
             });
         }
     }
@@ -489,23 +587,110 @@ impl Particles {
         }
     }
 
-    fn push(&mut self, particle: Particle) {
-        if self.particles.len() >= MAX_PARTICLES {
-            self.particles.remove(0);
-        }
-        self.particles.push(particle);
+    /// A still speck that stays for `life` seconds.
+    fn dot(&mut self, origin: Vec3, color: [u8; 3], die: f32) {
+        self.push(Particle {
+            origin,
+            velocity: Vec3::ZERO,
+            color,
+            die,
+            tracer: false,
+            spark: None,
+            flake: None,
+            weightless: true,
+        });
     }
 
-    /// Moves everything on to `time`, falling with `gravity`.
-    pub fn step(&mut self, time: f32, gravity: f32) {
+    /// `R_ParticleLine` / `R_ShowLine`: specks `gap` units apart.
+    pub fn line(&mut self, start: Vec3, end: Vec3, gap: f32, color: [u8; 3], die: f32) {
+        let length = (end - start).length();
+        let step = (end - start).normalize_or_zero() * gap;
+        for index in 0..=(length / gap) as u32 {
+            self.dot(start + step * index as f32, color, die);
+        }
+    }
+
+    /// `R_ParticleBox`: the twelve edges of a box.
+    pub fn outline(&mut self, a: Vec3, b: Vec3, color: [u8; 3], die: f32) {
+        let corner = |bits: u32| {
+            Vec3::new(
+                if bits & 1 == 0 { a.x } else { b.x },
+                if bits & 2 == 0 { a.y } else { b.y },
+                if bits & 4 == 0 { a.z } else { b.z },
+            )
+        };
+        for from in 0..8 {
+            for axis in [1, 2, 4] {
+                if from & axis == 0 {
+                    self.line(corner(from), corner(from | axis), 2.0, color, die);
+                }
+            }
+        }
+    }
+
+    /// `R_LargeFunnel`: a grid of specks rushing into `point`, or out of it.
+    pub fn funnel(&mut self, point: Vec3, reverse: bool, color: [u8; 3], time: f32) {
+        for x in -8..8 {
+            for y in -8..8 {
+                let far = point
+                    + Vec3::new(
+                        x as f32 * 32.0,
+                        y as f32 * 32.0,
+                        self.random.float(100.0, 800.0),
+                    );
+                let (origin, to) = if reverse { (point, far) } else { (far, point) };
+                let distance = (to - origin).length();
+                let speed = (far.z / 8.0).max(64.0) + self.random.float(64.0, 128.0);
+                self.push(Particle {
+                    origin,
+                    velocity: (to - origin).normalize_or_zero() * speed,
+                    color,
+                    die: time + distance / speed,
+                    tracer: false,
+                    spark: None,
+                    flake: None,
+                    weightless: true,
+                });
+            }
+        }
+    }
+
+    fn push(&mut self, particle: Particle) {
+        if self.particles.len() >= MAX_PARTICLES {
+            self.particles.pop_front();
+        }
+        self.particles.push_back(particle);
+    }
+
+    /// Moves everything on to `time`, falling with `gravity`; a flake that
+    /// drifts where `open` says no weather reaches, under a roof or into a
+    /// wall, is gone.
+    pub fn step(&mut self, time: f32, gravity: f32, open: impl Fn(Vec3) -> bool) {
         let elapsed = self
             .stepped_at
             .map_or(0.0, |at| (time - at).clamp(0.0, 0.1));
         self.stepped_at = Some(time);
         self.particles.retain(|particle| particle.die > time);
         for particle in &mut self.particles {
+            if let Some(flake) = &mut particle.flake {
+                if time < flake.lands {
+                    let mut next = particle.origin + particle.velocity * elapsed;
+                    if flake.sways {
+                        next.x += (time * 5.0 + flake.phase).sin() * 60.0 * elapsed;
+                    }
+                    if open(next) {
+                        particle.origin = next;
+                    } else {
+                        particle.die = time;
+                    }
+                }
+                continue;
+            }
             particle.origin += particle.velocity * elapsed;
             // `pt_grav`.
+            if particle.weightless {
+                continue;
+            }
             particle.velocity.z -= gravity * elapsed;
             if particle.spark.is_some() {
                 let drag = 1.0 - elapsed * 0.9;
@@ -543,6 +728,21 @@ impl Particles {
                     [[-1.0, 0.0], [1.0, 0.0], [1.0, 0.0], [-1.0, 0.0]],
                     alpha,
                     1.0,
+                )
+            } else if let Some(flake) = particle.flake {
+                let (r, u) = (right * flake.half, up * flake.half);
+                let shown = ((now - flake.born) / SNOW_FADE_IN).clamp(0.0, 1.0);
+                (
+                    [
+                        particle.origin - r - u,
+                        particle.origin + r - u,
+                        particle.origin + r + u,
+                        particle.origin - r + u,
+                    ],
+                    [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+                    SNOW_ALPHA * shown,
+                    // Added, and soft all the way as `snowflake.spr` is.
+                    2.0,
                 )
             } else {
                 // The engine grows specks with distance so they stay
@@ -619,8 +819,9 @@ fn vs_main(
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
     // A round dot with a soft rim; premultiplied, so zero alpha adds.
-    let alpha = in.color.a * (1.0 - smoothstep(0.5, 1.0, length(in.uv)));
-    return vec4<f32>(in.color.rgb * alpha, alpha * (1.0 - in.additive));
+    let core = select(0.5, 0.0, in.additive > 1.5);
+    let alpha = in.color.a * (1.0 - smoothstep(core, 1.0, length(in.uv)));
+    return vec4<f32>(in.color.rgb * alpha, alpha * (1.0 - min(in.additive, 1.0)));
 }
 ";
 
@@ -637,6 +838,7 @@ impl ParticleRenderer {
         device: &wgpu::Device,
         color_format: wgpu::TextureFormat,
         depth_format: wgpu::TextureFormat,
+        samples: u32,
     ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles"),
@@ -695,7 +897,10 @@ impl ParticleRenderer {
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-            multisample: Default::default(),
+            multisample: wgpu::MultisampleState {
+            count: samples,
+            ..Default::default()
+        },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_main"),
@@ -766,24 +971,42 @@ mod tests {
         assert!(near.particles.len() > far.particles.len());
         assert_eq!(far.particles.len(), 2 + 4);
 
-        near.step(0.0, 800.0);
-        near.step(0.6, 800.0);
+        near.step(0.0, 800.0, |_| true);
+        near.step(0.6, 800.0, |_| true);
         assert!(near.particles.is_empty());
     }
 
-    #[test]
-    fn weather_spawns_rain_and_snow() {
-        let mut rain = Particles::default();
-        rain.weather(Vec3::new(0.0, 0.0, 64.0), 1, 0.0);
-        assert_eq!(rain.particles.len(), 14);
-        assert!(
-            rain.particles
-                .iter()
-                .all(|p| p.tracer && p.velocity.z < 0.0)
-        );
+    /// Sky everywhere and no floor in reach.
+    fn open(_: Vec3, _: Vec3) -> Option<f32> {
+        Some(SNOW_LIFE)
+    }
 
+    #[test]
+    fn no_snow_falls_under_a_roof_and_landed_flakes_lie_still() {
         let mut snow = Particles::default();
-        snow.weather(Vec3::new(0.0, 0.0, 64.0), 2, 0.0);
+        snow.weather(Vec3::ZERO, 2, 0.0, |_, _| None);
+        snow.weather(Vec3::ZERO, 2, 0.1, |_, _| None);
+        assert!(snow.particles.is_empty());
+        snow.weather(Vec3::ZERO, 2, 0.2, |_, _| Some(0.05));
+        snow.step(0.2, 800.0, |_| true);
+        snow.step(0.3, 800.0, |_| true);
+        let lying: Vec<_> = snow.particles.iter().map(|flake| flake.origin).collect();
+        snow.step(0.4, 800.0, |_| true);
+        assert!(!lying.is_empty());
+        assert_eq!(
+            lying,
+            snow.particles
+                .iter()
+                .map(|flake| flake.origin)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn only_snow_is_made_here() {
+        let mut snow = Particles::default();
+        snow.weather(Vec3::new(0.0, 0.0, 64.0), 2, 0.0, open);
+        snow.weather(Vec3::new(0.0, 0.0, 64.0), 2, 0.05, open);
         assert_eq!(snow.particles.len(), 10);
         assert!(
             snow.particles
@@ -791,8 +1014,24 @@ mod tests {
                 .all(|p| !p.tracer && p.velocity.z < 0.0)
         );
 
-        let mut clear = Particles::default();
-        clear.weather(Vec3::ZERO, 0, 0.0);
-        assert!(clear.particles.is_empty());
+        for kind in [0, 1] {
+            let mut other = Particles::default();
+            other.weather(Vec3::ZERO, kind, 0.0, open);
+            other.weather(Vec3::ZERO, kind, 0.05, open);
+            assert!(other.particles.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_box_outline_stays_put_until_it_is_over() {
+        let mut particles = Particles::default();
+        particles.outline(Vec3::ZERO, Vec3::splat(4.0), [255, 0, 0], 2.0);
+        // Twelve edges of three specks each.
+        assert_eq!(particles.particles.len(), 36);
+        particles.step(0.0, 800.0, |_| true);
+        particles.step(1.0, 800.0, |_| true);
+        assert!(particles.particles.iter().all(|p| p.velocity == Vec3::ZERO));
+        particles.step(2.5, 800.0, |_| true);
+        assert!(particles.particles.is_empty());
     }
 }

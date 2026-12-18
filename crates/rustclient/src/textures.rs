@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use bsp::{Bsp, MIP_LEVELS, MipPixels, MipTexture, Wad};
 
 use crate::game_files::GameFiles;
+use crate::hd_textures;
 
 /// The palette index that is see-through in a `{` texture.
 const TRANSPARENT_INDEX: u8 = 255;
@@ -17,6 +18,15 @@ pub struct Image {
     pub levels: [Vec<u8>; MIP_LEVELS],
     /// Pixels are either opaque or fully transparent, to be alpha tested.
     pub masked: bool,
+    /// A larger copy to upload in place of `levels`. `width` and `height`
+    /// stay those of the original, which texture coordinates are counted in.
+    pub upscaled: Option<Upscaled>,
+}
+
+pub struct Upscaled {
+    pub scale: u32,
+    /// RGBA8 bytes of each mip level, down to the original's smallest.
+    pub levels: Vec<Vec<u8>>,
 }
 
 impl Image {
@@ -48,7 +58,9 @@ pub fn load(
     map: &Bsp,
     files: &GameFiles,
     texture_gamma: &[u8; 256],
+    scale: u32,
 ) -> Result<Vec<Image>, bsp::BspError> {
+    let upscaled = (scale > 1).then(|| hd_textures::directory(scale)).flatten();
     let wad_data = read_wads(map, files);
     let wads: Vec<Wad> = wad_data
         .iter()
@@ -71,7 +83,14 @@ pub fn load(
             };
 
             match find_pixels(&texture, &wads) {
-                Some(pixels) => decode(&texture, &pixels, texture_gamma),
+                Some(pixels) => {
+                    let mut image = decode(&texture, &pixels, texture_gamma);
+                    if let Some(directory) = &upscaled {
+                        image.upscaled =
+                            load_upscaled(directory, scale, &texture, &pixels, texture_gamma);
+                    }
+                    image
+                }
                 None => {
                     eprintln!("texture {} not found", texture.name);
                     missing(texture.name)
@@ -81,6 +100,80 @@ pub fn load(
         .collect();
 
     Ok(images)
+}
+
+/// Level 0 as the palette has it, before any gamma: what gets upscaled.
+fn palette_rgba(texture: &MipTexture, pixels: &MipPixels) -> Vec<u8> {
+    let masked = texture.name.contains('{');
+    pixels.levels[0]
+        .iter()
+        .flat_map(|&index| {
+            if masked && index == TRANSPARENT_INDEX {
+                return [0, 0, 0, 0];
+            }
+            let [r, g, b] = pixels.palette[usize::from(index)];
+            [r, g, b, 255]
+        })
+        .collect()
+}
+
+fn load_upscaled(
+    directory: &std::path::Path,
+    scale: u32,
+    texture: &MipTexture,
+    pixels: &MipPixels,
+    texture_gamma: &[u8; 256],
+) -> Option<Upscaled> {
+    let size = [texture.width, texture.height];
+    let key = hd_textures::key(&texture.name, size, &palette_rgba(texture, pixels));
+    let mut top = hd_textures::load(directory, &key, size, scale)?;
+    if !texture.name.contains('{') {
+        for texel in top.as_chunks_mut::<4>().0 {
+            for channel in &mut texel[..3] {
+                *channel = texture_gamma[usize::from(*channel)];
+            }
+        }
+    }
+
+    let mut levels = vec![top];
+    let [mut width, mut height] = size.map(|side| (side * scale) as usize);
+    for _ in 1..MIP_LEVELS + scale.ilog2() as usize {
+        levels.push(halve(levels.last()?, width, height));
+        (width, height) = (width / 2, height / 2);
+    }
+    Some(Upscaled { scale, levels })
+}
+
+/// Writes every texture of the map into `directory` for upscaling, and says
+/// how many there were.
+pub fn export(
+    map: &Bsp,
+    files: &GameFiles,
+    directory: &std::path::Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let wad_data = read_wads(map, files);
+    let wads: Vec<Wad> = wad_data
+        .iter()
+        .filter_map(|(_, data)| Wad::parse(data).ok())
+        .collect();
+
+    std::fs::create_dir_all(directory)?;
+    let mut written = 0;
+    for texture in map.textures()?.into_iter().flatten() {
+        let Some(pixels) = find_pixels(&texture, &wads) else {
+            continue;
+        };
+        // The sky brush texture is never drawn.
+        if texture.name.eq_ignore_ascii_case("sky") {
+            continue;
+        }
+        let size = [texture.width, texture.height];
+        let rgba = palette_rgba(&texture, &pixels);
+        let key = hd_textures::key(&texture.name, size, &rgba);
+        hd_textures::write_tga(&directory.join(format!("{key}.tga")), size, &rgba)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 fn find_pixels(texture: &MipTexture, wads: &[Wad]) -> Option<MipPixels> {
@@ -131,7 +224,7 @@ fn read_wads(map: &Bsp, files: &GameFiles) -> Vec<(PathBuf, Vec<u8>)> {
 fn decode(texture: &MipTexture, pixels: &MipPixels, texture_gamma: &[u8; 256]) -> Image {
     let masked = texture.name.contains('{');
 
-    let levels = pixels.levels.each_ref().map(|level| {
+    let mut levels: [Vec<u8>; MIP_LEVELS] = pixels.levels.each_ref().map(|level| {
         level
             .iter()
             .flat_map(|&index| {
@@ -150,13 +243,55 @@ fn decode(texture: &MipTexture, pixels: &MipPixels, texture_gamma: &[u8; 256]) -
             .collect()
     });
 
+    // The engine builds the smaller levels itself. Some maps carry ones with
+    // the holes of a `{` texture filled in black.
+    if masked {
+        for level in 1..MIP_LEVELS {
+            let (width, height) = (texture.width >> (level - 1), texture.height >> (level - 1));
+            levels[level] = halve(&levels[level - 1], width as usize, height as usize);
+        }
+    }
+
     Image {
         name: texture.name.clone(),
         width: texture.width,
         height: texture.height,
         levels,
         masked,
+        upscaled: None,
     }
+}
+
+/// An RGBA image at half the size. A texel takes the color of the opaque ones
+/// it covers, so holes do not darken the edges, and their share as alpha.
+fn halve(pixels: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let (half_width, half_height) = (width / 2, height / 2);
+    let mut out = Vec::with_capacity(half_width * half_height * 4);
+    for y in 0..half_height {
+        for x in 0..half_width {
+            let mut sum = [0u32; 4];
+            let mut opaque = 0;
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let at = ((y * 2 + dy) * width + x * 2 + dx) * 4;
+                let texel = &pixels[at..at + 4];
+                sum[3] += u32::from(texel[3]);
+                if texel[3] != 0 {
+                    opaque += 1;
+                    for channel in 0..3 {
+                        sum[channel] += u32::from(texel[channel]);
+                    }
+                }
+            }
+            let colors = opaque.max(1);
+            out.extend([
+                (sum[0] / colors) as u8,
+                (sum[1] / colors) as u8,
+                (sum[2] / colors) as u8,
+                (sum[3] / 4) as u8,
+            ]);
+        }
+    }
+    out
 }
 
 /// A magenta and black checkerboard that stands out on any map.
@@ -183,6 +318,7 @@ fn missing(name: String) -> Image {
         height: MISSING_SIZE,
         levels,
         masked: false,
+        upscaled: None,
     }
 }
 
@@ -217,6 +353,18 @@ mod tests {
             decode(&wall, &pixels, &gamma).levels[0][..4],
             [255, 255, 255, 255]
         );
+    }
+
+    #[test]
+    fn smaller_levels_of_a_masked_texture_keep_its_holes() {
+        // One opaque white texel among three holes.
+        let halved = halve(
+            &[255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            2,
+            2,
+        );
+
+        assert_eq!(halved, [255, 255, 255, 63]);
     }
 
     #[test]

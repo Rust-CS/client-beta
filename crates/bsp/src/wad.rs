@@ -7,6 +7,8 @@ const MAGIC: &[u8; 4] = b"WAD3";
 const HEADER_SIZE: usize = 12;
 const ENTRY_SIZE: usize = 32;
 const MIP_TEXTURE_TYPE: u8 = 0x43;
+/// What the engine writes a player's logo as, though it is a texture too.
+const LOGO_TYPE: u8 = 0x40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WadError {
@@ -106,6 +108,16 @@ impl<'a> Wad<'a> {
         Some(self.read_texture(entry))
     }
 
+    /// The picture of a player's logo, in a WAD made by a game client.
+    pub fn logo(&self) -> Option<Result<MipTexture, WadError>> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| matches!(entry.kind, LOGO_TYPE | MIP_TEXTURE_TYPE))?;
+
+        Some(self.read_texture(entry))
+    }
+
     fn read_texture(&self, entry: &Entry) -> Result<MipTexture, WadError> {
         if entry.compression != 0 {
             return Err(WadError::Compressed(entry.name.clone()));
@@ -164,6 +176,17 @@ mod tests {
         assert_eq!(texture.name, "CRATE01");
         assert!(texture.pixels.is_some());
         assert!(wad.texture("missing").is_none());
+    }
+
+    #[test]
+    fn reads_a_logo_that_is_no_texture_entry() {
+        let mut data = wad_with(&[("tempdecal", texture_bytes("{LOGO", 3))]);
+        let kind_at = data.len() - ENTRY_SIZE + 12;
+        data[kind_at] = LOGO_TYPE;
+        let wad = Wad::parse(&data).unwrap();
+
+        assert_eq!(wad.texture_names().count(), 0);
+        assert_eq!(wad.logo().unwrap().unwrap().name, "{LOGO");
     }
 
     #[test]

@@ -189,7 +189,10 @@ impl Localization {
     }
 
     pub fn insert(&mut self, key: &str, value: &str) {
-        self.0.insert(key.trim_start_matches('#').to_ascii_lowercase(), value.to_owned());
+        self.0.insert(
+            key.trim_start_matches('#').to_ascii_lowercase(),
+            value.to_owned(),
+        );
     }
 
     pub fn resolve<'a>(&'a self, label: &'a str) -> &'a str {

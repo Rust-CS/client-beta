@@ -1,3 +1,4 @@
+use std::sync::mpsc;
 use std::{
     error::Error,
     net::SocketAddr,
@@ -45,14 +46,32 @@ struct MenuOutput {
 impl MenuOutput {
     fn new(output: Output) -> Result<Self, Box<dyn Error>> {
         let (target, config, device, queue) = pollster::block_on(open_output(output))?;
-        let gui = GuiRenderer::new(&device, &queue, config.format);
-        Ok(Self {
+        Ok(Self::from_gpu(crate::renderer::GpuOutput {
             target,
             config,
             device,
             queue,
+        }))
+    }
+
+    fn from_gpu(gpu: crate::renderer::GpuOutput) -> Self {
+        let gui = GuiRenderer::new(&gpu.device, &gpu.queue, gpu.config.format);
+        Self {
+            target: gpu.target,
+            config: gpu.config,
+            device: gpu.device,
+            queue: gpu.queue,
             gui,
-        })
+        }
+    }
+
+    fn into_gpu(self) -> crate::renderer::GpuOutput {
+        crate::renderer::GpuOutput {
+            target: self.target,
+            config: self.config,
+            device: self.device,
+            queue: self.queue,
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -98,7 +117,7 @@ pub fn check(
     hover: Option<usize>,
     options: &Options,
 ) -> Result<(), Box<dyn Error>> {
-    let [width, height] = options.menu_size.unwrap_or(CHECK_SIZE);
+    let [width, height] = options.size.unwrap_or(CHECK_SIZE);
     let mut output = MenuOutput::new(Output::Offscreen { width, height })?;
     let mut menu = Menu::load(files, hover, options.settings.clone());
     if let Some(page) = options.options_tab {
@@ -123,15 +142,20 @@ pub fn check(
                     fraction: 0.42,
                 }),
                 error: None,
+                vac_secure: false,
+                blank: false,
             });
         } else {
             menu.open_utility(kind);
         }
     }
+    if let Some(path) = &options.motd {
+        menu.open_motd("RustClient", &std::fs::read_to_string(path)?, "de_dust2");
+    }
     let dpi = options.ui_scale.unwrap_or(1.0);
     output.render(&mut menu, dpi);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while menu.hud_preview_loading() && Instant::now() < deadline {
+    while (menu.hud_preview_loading() || menu.motd_loading()) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(16));
         output.render(&mut menu, dpi);
     }
@@ -158,7 +182,14 @@ pub struct Shell<'a> {
     menu_output: Option<MenuOutput>,
     app: Option<App>,
     mic_test_sound: Option<crate::sound::Sound>,
+    /// What a server's `mp3` plays on, and its sounds while the map loads,
+    /// when there is no game to play them.
+    server_sound: Option<crate::sound::Sound>,
     playback_test: Option<thread::JoinHandle<bool>>,
+    /// The server to join again after a Steam kick, and when.
+    rejoin: Option<(SocketAddr, Instant)>,
+    /// When the latest such returns were made, so that they stop.
+    rejoined: Vec<Instant>,
     pending: Option<(DemoPlayer, Live)>,
     initial_connection: Option<SocketAddr>,
     /// Last successful / attempted game server, for `reconnect`.
@@ -172,6 +203,10 @@ pub struct Shell<'a> {
     discord_last_poll: Instant,
     discord_join_deadline: Option<Instant>,
     applied_server_config: bool,
+    next_frame: Option<Instant>,
+    rcon: (mpsc::Sender<String>, mpsc::Receiver<String>),
+    /// A server's `messagemode`, waiting for the game to show.
+    server_chat: Option<String>,
 }
 
 impl<'a> Shell<'a> {
@@ -208,7 +243,10 @@ impl<'a> Shell<'a> {
             options,
             app,
             mic_test_sound: None,
+            server_sound: None,
             playback_test: None,
+            rejoin: None,
+            rejoined: Vec::new(),
             window: None,
             menu_output: None,
             pending: None,
@@ -224,6 +262,9 @@ impl<'a> Shell<'a> {
             discord_join_deadline: options
                 .discord_launch
                 .then(|| Instant::now() + Duration::from_secs(180)),
+            next_frame: None,
+            rcon: mpsc::channel(),
+            server_chat: None,
             applied_server_config: false,
         }
     }
@@ -408,15 +449,29 @@ impl<'a> Shell<'a> {
     }
 
     fn leave_game(&mut self) -> Result<(), Box<dyn Error>> {
+        self.rejoin = None;
         self.pending = None;
+        self.server_chat = None;
+        self.server_sound = None;
         if let Some(mut app) = self.app.take() {
             app.suspend_input();
+            let gpu = app.take_gpu();
             drop(app);
             if let Some(window) = self.window.clone() {
-                self.start_menu_output(window)?;
+                if let Some(gpu) = gpu {
+                    let mut output = MenuOutput::from_gpu(gpu);
+                    let size = window.inner_size();
+                    output.resize(size.width, size.height);
+                    output.set_vsync(self.options.settings.borrow().vsync());
+                    self.menu_output = Some(output);
+                    window.set_title("RustClient");
+                } else {
+                    self.start_menu_output(window)?;
+                }
             }
         }
         self.menu_open = true;
+        self.menu.close_game_ui();
         self.menu.close_utility(crate::menu::UtilityKind::Loading);
         self.menu.close_utility(crate::menu::UtilityKind::Players);
         self.menu.show_windows();
@@ -426,19 +481,67 @@ impl<'a> Shell<'a> {
             self.options
                 .settings
                 .borrow_mut()
-                .user_command(&format!("exec {default_cfg}"));
+                .run(&format!("exec {default_cfg}"));
         }
         Ok(())
     }
 
+    /// Does what a later launch of the client asked for: comes to the front
+    /// and, for a server not already being played on, joins it.
+    #[cfg(target_os = "linux")]
+    fn take_request(&mut self, request: crate::single_instance::Request) {
+        if let Some(window) = &self.window {
+            window.set_minimized(false);
+            window.focus_window();
+            // Where a window may not take the focus itself, it is flagged.
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+        if let crate::single_instance::Request::Connect(address) = request
+            && self.app.as_ref().and_then(App::live_address) != Some(address)
+            && self.pending.as_ref().map(|(_, live)| live.address()) != Some(address)
+            && let Err(error) = self.connect(address)
+        {
+            self.menu.notice(error.to_string());
+        }
+    }
+
+    /// Comes back to a server after a Steam kick, once Steam has had time
+    /// to reconnect; no more than three times in ten minutes.
+    fn schedule_rejoin(&mut self, address: SocketAddr) -> bool {
+        const WAIT: Duration = Duration::from_secs(20);
+        let now = Instant::now();
+        self.rejoined
+            .retain(|&at| now.duration_since(at) < Duration::from_secs(600));
+        if self.rejoined.len() >= 3 {
+            return false;
+        }
+        self.rejoined.push(now);
+        self.rejoin = Some((address, now + WAIT));
+        let message = format!(
+            "Steam connection lost; reconnecting to {address} in {} s",
+            WAIT.as_secs()
+        );
+        self.options.settings.borrow_mut().print(&message);
+        self.menu.status(Some(message));
+        true
+    }
+
     fn connect(&mut self, address: SocketAddr) -> Result<(), Box<dyn Error>> {
+        // As in the retail client, joining a server first leaves the current
+        // game: loading happens over the main menu, not over the old session.
+        if self.app.is_some() {
+            self.leave_game()?;
+        }
+        self.rejoin = None;
         self.last_address = Some(address);
+        // Ready by the time the server has loaded and sends its message.
+        self.menu.warm_web();
         let server_config = self.options.settings.borrow().config_for_server(address);
         if let Some(cfg) = server_config {
             self.options
                 .settings
                 .borrow_mut()
-                .user_command(&format!("exec {cfg}"));
+                .run(&format!("exec {cfg}"));
             self.applied_server_config = true;
         }
         let files = {
@@ -529,12 +632,12 @@ impl<'a> Shell<'a> {
         let was_ready = live.map().is_some();
         if let Err(error) = live.poll(player, 0.0, live::Input::default()) {
             if live.needs_reconnect() {
-                let address = live.address();
+                let address = live.reconnect_target();
                 self.pending = None;
                 self.options
                     .settings
                     .borrow_mut()
-                    .print(&format!("FastDL finished — reconnecting to {address}…"));
+                    .print(&format!("Reconnecting to {address}…"));
                 return self.connect(address);
             }
             return Err(error);
@@ -549,11 +652,27 @@ impl<'a> Shell<'a> {
         let (player, live) = self.pending.take().expect("pending LAN connection");
         let loaded = load_map(&path, &self.files, Some(player), Some(live), self.options)?
             .ok_or("the map was prepared without a scene")?;
-        let mut app = loaded.app(self.options);
+        let app = loaded.app(self.options);
+        self.show_game(app)?;
+        // The message of the day comes now, however long the downloads took.
+        self.menu.warm_web();
+        Ok(())
+    }
+
+    /// Gives a loaded game the window.
+    fn show_game(&mut self, mut app: App) -> Result<(), Box<dyn Error>> {
         let window = self.window.clone().ok_or("no game window")?;
-        self.menu_output = None;
+        let gpu = self
+            .menu_output
+            .take()
+            .map(MenuOutput::into_gpu)
+            .or_else(|| self.app.take().and_then(|mut old| old.take_gpu()));
         self.app = None;
-        if let Err(error) = app.attach(window.clone()) {
+        let attach_result = match gpu {
+            Some(gpu) => app.attach_with_gpu(window.clone(), gpu),
+            None => app.attach(window.clone()),
+        };
+        if let Err(error) = attach_result {
             self.start_menu_output(window)?;
             self.menu_open = true;
             return Err(error);
@@ -568,6 +687,12 @@ impl<'a> Shell<'a> {
     fn toggle_console(&mut self) {
         if let Some(app) = &mut self.app {
             app.suspend_input();
+            if !self.menu_open {
+                self.menu_open = true;
+                self.menu.show_windows();
+                self.menu.open_utility(crate::menu::UtilityKind::Console);
+                return;
+            }
         }
         self.menu.toggle_console();
     }
@@ -600,7 +725,11 @@ impl<'a> Shell<'a> {
         };
         let effect = match self.options.settings.borrow().binding(&key) {
             Some("toggleconsole") => Effect::ToggleConsole,
-            Some("togglemenu") if !self.menu.utility_open() && self.app.is_some() => {
+            Some("togglemenu")
+                if self.app.is_some()
+                    && !self.menu.game_ui_open()
+                    && !self.menu.has_modal_utility() =>
+            {
                 Effect::ToggleMenu
             }
             _ => return false,
@@ -622,14 +751,36 @@ impl<'a> Shell<'a> {
                 self.pending = None;
                 self.menu_open = false;
                 self.menu.hide_windows();
+                if let Some(app) = &mut self.app {
+                    app.resume_mouse_capture();
+                }
             }
             Action::Disconnect => self.leave_game()?,
             Action::CancelLoading => {
                 self.pending = None;
+                self.server_sound = None;
                 self.menu.close_utility(crate::menu::UtilityKind::Loading);
             }
             Action::CloseGameUi => {
                 self.menu.reset();
+                if let Some(app) = &mut self.app {
+                    app.resume_mouse_capture();
+                }
+            }
+            // Straight to the server: a page never reaches the local console.
+            Action::PageCommand(line) => {
+                let sent = match &mut self.app {
+                    Some(app) => app.forward_command(&line)?,
+                    None => false,
+                };
+                if sent {
+                    self.note_team(&line);
+                }
+                let state = if sent { "sent" } else { "no server for" };
+                self.options
+                    .settings
+                    .borrow_mut()
+                    .print(&format!("MOTD: {state} \"{line}\""));
             }
             Action::TestPlayback { device, volume } => {
                 if self.playback_test.is_none() {
@@ -656,10 +807,19 @@ impl<'a> Shell<'a> {
                         .print("reconnect: no previous server");
                     return Ok(());
                 };
-                let _ = self.leave_game();
                 self.connect(address)?;
             }
             Action::Command(Effect::Disconnect) => self.leave_game()?,
+            Action::Command(Effect::ServerChat(line)) => self.server_chat = Some(line),
+            Action::Command(Effect::Quit(false)) => event_loop.exit(),
+            Action::Command(Effect::Quit(true)) => {
+                if let Some(app) = &mut self.app {
+                    app.suspend_input();
+                }
+                self.menu_open = true;
+                self.menu.show_windows();
+                self.menu.open_utility(crate::menu::UtilityKind::Quit);
+            }
             Action::Command(Effect::ToggleConsole) => self.toggle_console(),
             Action::Command(Effect::ToggleMenu) => {
                 if let Some(app) = &mut self.app {
@@ -669,6 +829,7 @@ impl<'a> Shell<'a> {
                         self.menu.show_windows();
                     } else {
                         self.menu.hide_windows();
+                        app.resume_mouse_capture();
                     }
                 }
             }
@@ -692,14 +853,8 @@ impl<'a> Shell<'a> {
                 };
                 let message = match sent {
                     Ok(true) => {
-                        let lower = command.to_ascii_lowercase();
-                        if lower.starts_with("jointeam 2") || lower.starts_with("jointeam 3") {
-                            self.menu.set_team(crate::menu::GameTeam::Ct);
-                        } else if lower.starts_with("jointeam 1") || lower.starts_with("jointeam 5")
-                        {
-                            self.menu.set_team(crate::menu::GameTeam::Terrorist);
-                        }
-                        if lower.starts_with("joinclass") {
+                        self.note_team(&command);
+                        if command.to_ascii_lowercase().starts_with("joinclass") {
                             self.menu.reset();
                         }
                         None
@@ -715,7 +870,171 @@ impl<'a> Shell<'a> {
         Ok(())
     }
 
+    /// Keeps the buy menus on the side a sent `jointeam` picked.
+    fn note_team(&mut self, command: &str) {
+        let lower = command.to_ascii_lowercase();
+        if lower.starts_with("jointeam 2") || lower.starts_with("jointeam 3") {
+            self.menu.set_team(crate::menu::GameTeam::Ct);
+        } else if lower.starts_with("jointeam 1") || lower.starts_with("jointeam 5") {
+            self.menu.set_team(crate::menu::GameTeam::Terrorist);
+        }
+    }
+
+    /// `playdemo` and `viewdemo`: a demo from the game directory.
+    fn play_demo(&mut self, name: &str) -> Result<(), Box<dyn Error>> {
+        let name = name.trim().trim_matches('"');
+        let file = if name.to_ascii_lowercase().ends_with(".dem") {
+            name.to_owned()
+        } else {
+            format!("{name}.dem")
+        };
+        // Where `record` puts them, else where the stock game does.
+        let path = Some(Path::new(&file).to_path_buf())
+            .filter(|path| path.is_file())
+            .or_else(|| self.files.find(&file))
+            .ok_or_else(|| format!("{file} not found"))?;
+        let opened = DemoPlayer::open(&std::fs::read(path)?)?;
+        let map = self
+            .files
+            .find(&format!("maps/{}.bsp", opened.map))
+            .ok_or_else(|| format!("map {} not found", opened.map))?;
+        self.leave_game()?;
+        let loaded = load_map(
+            &map.to_string_lossy(),
+            &self.files,
+            Some(opened.player),
+            None,
+            self.options,
+        )?
+        .ok_or("the map was prepared without a scene")?;
+        self.show_game(loaded.app(self.options))
+    }
+
+    /// Saves the frame as `<map>NNNN.bmp` in the game directory.
+    fn snapshot(&mut self) {
+        let Some(app) = &mut self.app else {
+            return;
+        };
+        let Some(directory) = self.files.game_dir() else {
+            return;
+        };
+        let map = app.map_name();
+        let stem = if map.is_empty() { "snapshot" } else { &map };
+        let free = (0..10_000)
+            .map(|number| directory.join(format!("{stem}{number:04}.bmp")))
+            .find(|path| !path.exists());
+        if let Some(path) = free {
+            self.options
+                .settings
+                .borrow_mut()
+                .print(&format!("Saving {}", path.display()));
+            app.screenshot(path);
+        }
+    }
+
+    /// `rcon …` to the server being played on, or `rcon_address`.
+    fn rcon(&mut self, command: &str) {
+        let mut settings = self.options.settings.borrow_mut();
+        let (password, address) = settings.rcon();
+        let address = if address.is_empty() {
+            self.app
+                .as_ref()
+                .and_then(App::live_address)
+                .or(self.last_address)
+        } else {
+            crate::settings::parse_address(address).ok()
+        };
+        match address {
+            _ if password.is_empty() => settings.print("Set rcon_password first"),
+            None => settings.print("rcon: connect to a server or set rcon_address"),
+            Some(address) => crate::rcon::send(
+                address,
+                password.to_owned(),
+                command.to_owned(),
+                self.rcon.0.clone(),
+            ),
+        }
+    }
+
+    /// The sound of [`Self::server_sound`], at the player's volumes.
+    fn server_sound(&mut self) -> &mut crate::sound::Sound {
+        let settings = self.options.settings.borrow();
+        let sound = self.server_sound.get_or_insert_with(|| {
+            crate::sound::Sound::start(self.files.clone(), settings.get("audio_output"))
+        });
+        sound.update_output(settings.get("audio_output"));
+        sound.set_volume(settings.number("volume"));
+        sound.set_group_volumes(|name| settings.number(name));
+        sound
+    }
+
     fn handle_local_command(&mut self, command: &str) -> bool {
+        let (name, rest) = command.split_once(' ').unwrap_or((command, ""));
+        match name.to_ascii_lowercase().as_str() {
+            "mp3" => {
+                let rest = rest.trim();
+                let (action, file) = rest.split_once(' ').unwrap_or((rest, ""));
+                let file = file.trim().trim_matches('"');
+                let sound = self.server_sound();
+                match action.to_ascii_lowercase().as_str() {
+                    "play" => sound.play_music(file, false),
+                    "loop" => sound.play_music(file, true),
+                    "stop" => sound.stop_music(),
+                    _ => {}
+                }
+                return true;
+            }
+            word @ ("play" | "spk" | "speak") if self.app.is_none() && self.pending.is_some() => {
+                let rest = rest.trim().trim_matches('"');
+                let words: Vec<_> = if word == "play" {
+                    vec![rest]
+                } else {
+                    rest.split_whitespace().collect()
+                };
+                self.server_sound().say(&words);
+                return true;
+            }
+            word @ ("stopsound" | "stopmusic") => {
+                if let Some(sound) = &self.server_sound {
+                    if word == "stopsound" {
+                        sound.stop_all();
+                    } else {
+                        sound.stop_server_sounds();
+                    }
+                }
+                // The game's own sounds are stopped by the game.
+                return self.app.is_none();
+            }
+            "snapshot" => {
+                self.snapshot();
+                return true;
+            }
+            "rcon" => {
+                self.rcon(rest.trim());
+                return true;
+            }
+            "playdemo" | "viewdemo" => {
+                if let Err(error) = self.play_demo(rest) {
+                    self.options
+                        .settings
+                        .borrow_mut()
+                        .print(&format!("{name}: {error}"));
+                }
+                return true;
+            }
+            "stopdemo" => {
+                if self.app.as_ref().is_some_and(App::playing_demo)
+                    && let Err(error) = self.leave_game()
+                {
+                    self.options
+                        .settings
+                        .borrow_mut()
+                        .print(&format!("stopdemo: {error}"));
+                }
+                return true;
+            }
+            _ => {}
+        }
         match command {
             "__mic_test_start" | "__mic_test" => {
                 if let Some(app) = &mut self.app {
@@ -734,26 +1053,26 @@ impl<'a> Shell<'a> {
                 self.mic_test_sound = None;
                 true
             }
-            "buy" | "buyequip" => {
-                if let Some(app) = &mut self.app {
-                    app.suspend_input();
-                    self.menu_open = false;
-                    self.menu.open_buy_menu();
+            // As the stock client: the buy menu opens here, in the buy zone
+            // only; `chooseteam`, `buyequip` and the rest are the server's,
+            // whose plugins may answer with menus of their own.
+            "buy" => match &mut self.app {
+                Some(app) if app.vgui_menus() => {
+                    if app.can_buy() {
+                        app.suspend_input();
+                        self.menu_open = false;
+                        self.menu.open_buy_menu();
+                        if let Err(error) = app.forward_command("client_buy_open") {
+                            self.options
+                                .settings
+                                .borrow_mut()
+                                .print(&format!("Could not send command: {error}"));
+                        }
+                    }
                     true
-                } else {
-                    false
                 }
-            }
-            "chooseteam" | "teammenu" => {
-                if let Some(app) = &mut self.app {
-                    app.suspend_input();
-                    self.menu_open = false;
-                    self.menu.open_team_menu();
-                    true
-                } else {
-                    false
-                }
-            }
+                _ => false,
+            },
             "motd" | "showmotd" => {
                 if let Some(app) = &mut self.app {
                     app.suspend_input();
@@ -761,6 +1080,7 @@ impl<'a> Shell<'a> {
                     self.menu.open_motd(
                         "Server Message",
                         "Welcome to the server.\nPress OK to continue.",
+                        &app.map_name(),
                     );
                     true
                 } else {
@@ -788,7 +1108,10 @@ impl<'a> Shell<'a> {
             {
                 self.handle_demo_record(command)
             }
-            _ => false,
+            _ => self
+                .app
+                .as_mut()
+                .is_some_and(|app| app.client_command(command)),
         }
     }
 
@@ -829,6 +1152,12 @@ impl<'a> Shell<'a> {
         self.options.settings.borrow_mut().print(&message);
         true
     }
+}
+
+/// Verbose mouse/focus logging for the Windows click bug, off unless `RUSTCLIENT_DEBUG_MOUSE` is set.
+pub(crate) fn debug_mouse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTCLIENT_DEBUG_MOUSE").is_some_and(|v| v != "0"))
 }
 
 impl ApplicationHandler for Shell<'_> {
@@ -946,6 +1275,26 @@ impl ApplicationHandler for Shell<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let redraw = matches!(event, WindowEvent::RedrawRequested);
+        // Mouse click investigation: enable with RUSTCLIENT_DEBUG_MOUSE=1.
+        if debug_mouse()
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. }
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::CursorEntered { .. }
+            )
+        {
+            eprintln!(
+                "[debug-mouse] shell {event:?} menu_open={} utility_open={} game_ui={} pending={} app={}",
+                self.menu_open,
+                self.menu.utility_open(),
+                self.menu.game_ui_open(),
+                self.pending.is_some(),
+                self.app.is_some(),
+            );
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             event_loop.exit();
             return;
@@ -953,6 +1302,9 @@ impl ApplicationHandler for Shell<'_> {
         if matches!(event, WindowEvent::RedrawRequested) {
             self.apply_video_mode();
             self.sync_discord_rpc();
+            if self.app.as_mut().is_some_and(App::take_end_screenshot) {
+                self.snapshot();
+            }
             if self
                 .playback_test
                 .as_ref()
@@ -1021,7 +1373,9 @@ impl ApplicationHandler for Shell<'_> {
             let action = self.menu.event(&event, session);
             if matches!(
                 event,
-                WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
+                WindowEvent::CursorMoved { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::RedrawRequested
             ) && let Some(window) = &self.window
             {
                 window.set_cursor(self.menu.cursor());
@@ -1051,11 +1405,23 @@ impl ApplicationHandler for Shell<'_> {
                 error = error
             );
             eprintln!("{message}");
-            self.pending = None;
+            let refused = self
+                .pending
+                .take()
+                .and_then(|(_, live)| Some((live.address(), live.bad_password()?)));
             self.menu_open = true;
+            self.server_sound = None;
             self.options.settings.borrow_mut().print(&message);
-            self.menu.loading(live::Loading::error(message.clone()));
-            self.menu.status(Some(message));
+            if let Some((address, wrong)) = refused {
+                self.options
+                    .settings
+                    .borrow_mut()
+                    .forget_server_password(address);
+                self.menu.ask_password(address, wrong);
+            } else {
+                self.menu.loading(live::Loading::error(message.clone()));
+                self.menu.status(Some(message));
+            }
         }
         if let Some(app) = &mut self.app {
             if matches!(event, WindowEvent::RedrawRequested) {
@@ -1067,12 +1433,14 @@ impl ApplicationHandler for Shell<'_> {
                     self.menu_open || self.menu.utility_open() || self.menu.game_ui_open();
                 app.paint_menu(overlay.then_some(&mut self.menu), self.menu_open, dpi);
             }
+            // Forward focus-loss while a menu is up (release keys), but not
+            // focus-gain — that would re-grab the pointer over MOTD / ESC UI.
             if !had_overlay
                 || matches!(
                     event,
                     WindowEvent::RedrawRequested
                         | WindowEvent::Resized(_)
-                        | WindowEvent::Focused(_)
+                        | WindowEvent::Focused(false)
                 )
             {
                 app.window_event(event_loop, id, event);
@@ -1103,29 +1471,71 @@ impl ApplicationHandler for Shell<'_> {
                 _ => {}
             }
         }
-        if let Some(command) = self.app.as_mut().and_then(App::take_command)
-            && let Err(error) = self.apply(Action::Command(command), event_loop)
-        {
-            self.options.settings.borrow_mut().print(&error.to_string());
+        if redraw {
+            // Scripts go on past their `wait` once a frame.
+            self.options.settings.borrow_mut().frame();
         }
-        if let Some((title, body)) = self.app.as_mut().and_then(App::take_motd)
-            && !self.menu.game_ui_open()
+        // A message of the day stays in front of the team menu behind it.
+        if redraw
+            && !self.menu_open
+            && !self.menu.motd_open()
+            && let Some(app) = &mut self.app
+            // It waits for a line being typed, such as a password.
+            && !app.chatting()
+            && let Some((menu, keys)) = app.take_vgui_menu()
         {
-            if let Some(app) = &mut self.app {
+            if menu != 0 {
                 app.suspend_input();
             }
+            self.menu.server_menu(menu, keys, &app.map_name());
+        }
+        loop {
+            let next = self.app.as_mut().and_then(App::take_command);
+            let next = next.or_else(|| self.options.settings.borrow_mut().take_effect());
+            let Some(command) = next else {
+                break;
+            };
+            let Err(error) = self.apply(Action::Command(command), event_loop) else {
+                continue;
+            };
+            self.options.settings.borrow_mut().print(&error.to_string());
+        }
+        if let Some(app) = &mut self.app
+            && let Some(line) = self.server_chat.take()
+        {
+            app.open_server_chat(&line);
+        }
+        if let Some((title, body)) = self.app.as_mut().and_then(App::take_motd)
+            // A newer message replaces the one on screen, as when a plugin
+            // answers a button with another page.
+            && (!self.menu.game_ui_open() || self.menu.motd_open())
+        {
+            let mut map = String::new();
+            if let Some(app) = &mut self.app {
+                app.suspend_input();
+                map = app.map_name();
+            }
             self.menu_open = false;
-            self.menu.open_motd(&title, &body);
+            self.menu.open_motd(&title, &body, &map);
+        }
+        if self.menu.motd_open()
+            && let Some(game) = self.app.as_ref().and_then(App::page_state)
+        {
+            self.menu.set_page_game(game);
         }
         if self.app.as_ref().is_some_and(App::session_failed) {
             let reconnect = self.app.as_ref().and_then(App::reconnect_address);
+            let steam_drop = self.app.as_ref().and_then(App::steam_drop_address);
             match self.leave_game() {
                 Ok(()) => {
-                    if let Some(address) = reconnect {
+                    if let Some(address) = steam_drop
+                        && self.schedule_rejoin(address)
+                    {
+                    } else if let Some(address) = reconnect {
                         self.options
                             .settings
                             .borrow_mut()
-                            .print(&format!("Map changed — reconnecting to {address}…"));
+                            .print(&format!("Reconnecting to {address}…"));
                         if let Err(error) = self.connect(address) {
                             let message = format!("Reconnect failed: {error}");
                             self.options.settings.borrow_mut().print(&message);
@@ -1142,6 +1552,32 @@ impl ApplicationHandler for Shell<'_> {
                 }
             }
         }
+        if let Some((address, at)) = self.rejoin
+            && at <= Instant::now()
+        {
+            self.rejoin = None;
+            // Nothing else has been joined or started in the meantime.
+            if self.app.is_none()
+                && self.pending.is_none()
+                && let Err(error) = self.connect(address)
+            {
+                let message = format!("Reconnect failed: {error}");
+                self.options.settings.borrow_mut().print(&message);
+                self.menu.status(Some(message));
+            }
+        }
+        // A menu may close itself, as the buy menu does on a purchase: the
+        // game takes the pointer back whichever way the last one went.
+        if had_overlay
+            && !(self.menu_open || self.menu.utility_open() || self.menu.game_ui_open())
+            && self
+                .window
+                .as_ref()
+                .is_some_and(|window| window.has_focus())
+            && let Some(app) = &mut self.app
+        {
+            app.resume_mouse_capture();
+        }
     }
 
     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
@@ -1155,6 +1591,18 @@ impl ApplicationHandler for Shell<'_> {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        crate::steam::run_callbacks();
+        crate::app::pace(
+            &mut self.next_frame,
+            self.options.settings.borrow().number("fps_max"),
+        );
+        while let Ok(line) = self.rcon.1.try_recv() {
+            self.options.settings.borrow_mut().print(&line);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(request) = crate::single_instance::take() {
+            self.take_request(request);
+        }
         if let Some(window) = &self.window {
             window.request_redraw();
         }

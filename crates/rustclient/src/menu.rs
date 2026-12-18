@@ -1,4 +1,6 @@
+mod chooser;
 mod game_ui;
+mod motd;
 mod utility;
 pub use game_ui::Team as GameTeam;
 pub use utility::{DisplayInfo, Kind as UtilityKind};
@@ -35,7 +37,12 @@ pub enum Action {
     Disconnect,
     CancelLoading,
     CloseGameUi,
-    TestPlayback { device: String, volume: f32 },
+    /// A line a web page asked to send to the server.
+    PageCommand(String),
+    TestPlayback {
+        device: String,
+        volume: f32,
+    },
     Command(crate::settings::Effect),
     Quit,
 }
@@ -554,6 +561,11 @@ impl Fonts {
         {
             return Some(path.clone());
         }
+        // On Windows, resolve standard system fonts directly from %WINDIR%\Fonts.
+        #[cfg(windows)]
+        if let Some(path) = windows_font(&name, bold) {
+            return Some(path);
+        }
         // Preferred CS-like stack when the named face is missing (no Tahoma on Linux).
         let preferred = match name.as_str() {
             "tahoma" | "verdana" | "arial" | "trebuchetms" | "dejavusans" => {
@@ -579,6 +591,12 @@ impl Fonts {
     }
 
     fn fc_match(&mut self, family: &str, weight: u16) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            let _ = (family, weight);
+            None
+        }
+        #[cfg(not(windows))]
         self.system
             .entry((family.to_owned(), weight))
             .or_insert_with(|| {
@@ -658,6 +676,64 @@ fn proportional_font(screen_h: u32, tall: u16) -> u16 {
     (cell * 0.88).round().clamp(11.0, 40.0) as u16
 }
 
+#[cfg(windows)]
+fn windows_font(name: &str, bold: bool) -> Option<PathBuf> {
+    let windir = std::env::var_os("WINDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let fonts = windir.join("Fonts");
+    let candidates: &[&str] = match (name, bold) {
+        ("tahoma", true) => &["tahomabd.ttf", "tahoma.ttf"],
+        ("tahoma", false) => &["tahoma.ttf"],
+        ("verdana", true) => &["verdanab.ttf", "verdana.ttf"],
+        ("verdana", false) => &["verdana.ttf"],
+        ("arial", true) => &["arialbd.ttf", "arial.ttf"],
+        ("arial", false) => &["arial.ttf"],
+        ("trebuchetms", true) => &["trebucbd.ttf", "trebuc.ttf"],
+        ("trebuchetms", false) => &["trebuc.ttf"],
+        ("segoeui", true) => &["segoeuib.ttf", "segoeui.ttf"],
+        ("segoeui", false) => &["segoeui.ttf"],
+        ("marlett", _) => &["marlett.ttf"],
+        ("lucidaconsole", _) => &["lucon.ttf", "consola.ttf", "cour.ttf"],
+        ("couriernew", true) => &["courbd.ttf", "cour.ttf", "consolab.ttf"],
+        ("couriernew", false) => &["cour.ttf", "consola.ttf", "lucon.ttf"],
+        ("consolas", true) => &["consolab.ttf", "consola.ttf", "courbd.ttf"],
+        ("consolas", false) => &["consola.ttf", "lucon.ttf", "cour.ttf"],
+        (_, true) => &[
+            "tahomabd.ttf",
+            "verdanab.ttf",
+            "segoeuib.ttf",
+            "arialbd.ttf",
+        ],
+        (_, false) => &["tahoma.ttf", "verdana.ttf", "segoeui.ttf", "arial.ttf"],
+    };
+    for file in candidates {
+        let path = fonts.join(file);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let fallback: &[&str] = if bold {
+        &[
+            "tahomabd.ttf",
+            "verdanab.ttf",
+            "segoeuib.ttf",
+            "arialbd.ttf",
+            "tahoma.ttf",
+            "arial.ttf",
+        ]
+    } else {
+        &["tahoma.ttf", "verdana.ttf", "segoeui.ttf", "arial.ttf"]
+    };
+    for file in fallback {
+        let path = fonts.join(file);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 fn face(path: PathBuf, font: &SchemeFont) -> Face {
     Face {
         path,
@@ -668,6 +744,21 @@ fn face(path: PathBuf, font: &SchemeFont) -> Face {
     }
 }
 
+/// Where downloaded page files stay between runs.
+fn web_cache() -> Option<std::path::PathBuf> {
+    // Tests leave nothing behind.
+    if cfg!(test) {
+        return None;
+    }
+    let directory = |name| std::env::var_os(name).map(std::path::PathBuf::from);
+    let base = if cfg!(windows) {
+        directory("LOCALAPPDATA")?
+    } else {
+        directory("XDG_CACHE_HOME").or_else(|| Some(directory("HOME")?.join(".cache")))?
+    };
+    Some(base.join("rustclient").join("web-cache"))
+}
+
 pub struct Menu {
     settings: crate::settings::Client,
     language: Localization,
@@ -676,6 +767,8 @@ pub struct Menu {
     entries: Vec<Entry>,
     utility: utility::Utility,
     game_ui: Option<game_ui::GameUi>,
+    /// The browser behind web pages; it runs only around the times it is used.
+    web: webview::Engine,
     team: game_ui::Team,
     fonts: Fonts,
     scheme: Scheme,
@@ -700,13 +793,14 @@ impl Menu {
                 state.i18n.revision(),
             )
         };
-        Self {
+        let menu = Self {
             entries,
             utility: utility::Utility::new(&files, settings.clone()),
             settings,
             language,
             language_revision,
             game_ui: None,
+            web: webview::Engine::new(web_cache()),
             team: game_ui::Team::Terrorist,
             fonts: Fonts::custom(&files, &scheme),
             scheme,
@@ -718,7 +812,19 @@ impl Menu {
             modified: false,
             synthetic_hover: hover,
             status: None,
-        }
+        };
+        menu.sync_web();
+        menu
+    }
+
+    /// Applies `cl_html_browser` to the browser behind web pages.
+    fn sync_web(&self) {
+        let mode = match self.settings.borrow().get("cl_html_browser") {
+            "always" => webview::Mode::Always,
+            "off" => webview::Mode::Off,
+            _ => webview::Mode::OnDemand,
+        };
+        self.web.set_mode(mode);
     }
 
     fn sync_language(&mut self) {
@@ -745,6 +851,20 @@ impl Menu {
         self.utility.any_visible()
     }
 
+    /// Whether the message of the day still waits for its first frame.
+    pub fn motd_loading(&self) -> bool {
+        self.game_ui
+            .as_ref()
+            .is_some_and(game_ui::GameUi::motd_loading)
+    }
+
+    /// Drops the in-game page (MOTD, team or buy menu) with its session.
+    pub fn close_game_ui(&mut self) {
+        if self.game_ui.take().is_some() {
+            self.input = Input::default();
+        }
+    }
+
     pub fn hide_windows(&mut self) {
         self.game_ui = None;
         self.input = Input::default();
@@ -767,6 +887,10 @@ impl Menu {
         self.game_ui.is_some()
     }
 
+    pub fn has_modal_utility(&self) -> bool {
+        self.utility.has_modal()
+    }
+
     pub fn set_team(&mut self, team: GameTeam) {
         self.team = team;
         if let Some(ui) = &mut self.game_ui {
@@ -784,21 +908,67 @@ impl Menu {
         ));
     }
 
-    pub fn open_team_menu(&mut self) {
-        self.utility.close_all();
-        self.game_ui = Some(game_ui::GameUi::open_team(
+    /// Opens the game menu the server asked for; 0 closes a buy menu.
+    pub fn server_menu(&mut self, menu: u8, keys: u16, map: &str) {
+        if menu == 0 {
+            if self.game_ui.as_ref().is_some_and(game_ui::GameUi::is_buy) {
+                self.close_game_ui();
+            }
+            return;
+        }
+        // Class pictures come with the models in use; maps bring their text.
+        let hd = self.settings.borrow().get("cl_hdmodels") == "1";
+        let art = self.files.with_content_flags(hd, false);
+        if let Some(ui) = game_ui::GameUi::open_server(
+            menu,
+            keys,
+            map,
             &self.files,
+            &art,
+            self.team,
             &mut self.fonts,
             &self.language,
-        ));
+        ) {
+            self.utility.close_all();
+            self.input = Input::default();
+            self.game_ui = Some(ui);
+        }
     }
 
-    pub fn open_motd(&mut self, title: &str, body: &str) {
+    /// Starts the browser ahead of a message of the day that is about to come.
+    pub fn warm_web(&self) {
+        self.sync_web();
+        self.web.warm();
+    }
+
+    /// Whether the in-game page is the message of the day.
+    pub fn motd_open(&self) -> bool {
+        self.game_ui.as_ref().is_some_and(game_ui::GameUi::is_motd)
+    }
+
+    pub fn set_page_game(&mut self, game: String) {
+        if let Some(ui) = &mut self.game_ui {
+            ui.set_game(game);
+        }
+    }
+
+    pub fn open_motd(&mut self, title: &str, body: &str, map: &str) {
         self.utility.close_all();
+        self.sync_web();
+        let info = vec![
+            ("server", title.to_owned()),
+            ("map", map.to_owned()),
+            (
+                "language",
+                self.utility.client.borrow().i18n.active().code().to_owned(),
+            ),
+        ];
         self.game_ui = Some(game_ui::GameUi::open_motd(
             &self.files,
             title,
             body,
+            info,
+            self.web.handle(),
             &mut self.fonts,
             &self.language,
         ));
@@ -859,6 +1029,15 @@ impl Menu {
         self.utility.set_displays(displays);
     }
 
+    /// A server turned the connection down for its password: asks for it over
+    /// the server's Game Info.
+    pub fn ask_password(&mut self, address: std::net::SocketAddr, wrong: bool) {
+        self.close_utility(UtilityKind::Loading);
+        self.open_utility(UtilityKind::Servers);
+        self.utility
+            .with_window(UtilityKind::Servers, |u| u.ask_password(address, wrong));
+    }
+
     pub fn loading(&mut self, progress: crate::live::Loading) {
         if !self.utility.is_open(UtilityKind::Loading) {
             self.open_utility(UtilityKind::Loading);
@@ -869,6 +1048,9 @@ impl Menu {
     }
 
     pub fn poll(&mut self) -> Option<Action> {
+        if let Some(action) = self.game_ui.as_mut().and_then(game_ui::GameUi::poll) {
+            return Some(action);
+        }
         self.utility.poll()
     }
 
@@ -903,7 +1085,9 @@ impl Menu {
     }
 
     pub fn cursor(&self) -> winit::window::CursorIcon {
-        if self.game_ui.is_none() && self.utility_open() {
+        if let Some(ui) = &self.game_ui {
+            ui.cursor()
+        } else if self.utility_open() {
             self.utility.cursor()
         } else {
             winit::window::CursorIcon::Default
@@ -911,12 +1095,38 @@ impl Menu {
     }
 
     pub fn event(&mut self, event: &WindowEvent, session: Session) -> Option<Action> {
+        // Mouse click investigation: enable with RUSTCLIENT_DEBUG_MOUSE=1.
+        if crate::menu_shell::debug_mouse()
+            && matches!(
+                event,
+                WindowEvent::MouseInput { .. }
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::CursorEntered { .. }
+            )
+        {
+            eprintln!(
+                "[debug-mouse] menu.event {event:?} hover={:?} pressed={:?} focus={:?} targets={} utility_open={} game_ui={}",
+                self.input.hover,
+                self.input.pressed,
+                self.input.focus,
+                self.targets.len(),
+                self.utility_open(),
+                self.game_ui.is_some(),
+            );
+        }
         self.utility.track(event);
         if let Some(ui) = &mut self.game_ui {
             return match ui.event(event) {
                 Some(Action::CloseGameUi) => {
                     self.game_ui = None;
                     None
+                }
+                action @ Some(Action::Command(crate::settings::Effect::Forward(_)))
+                    if ui.closes_on_command() =>
+                {
+                    self.game_ui = None;
+                    action
                 }
                 action => action,
             };
@@ -1028,6 +1238,7 @@ impl Menu {
         show_menu: bool,
     ) -> Vec<Draw> {
         self.sync_language();
+        self.sync_web();
         let mut out = if show_menu {
             self.paint(size, dpi, session)
         } else {
@@ -1065,6 +1276,11 @@ impl Menu {
             "dark" => solid(&mut out, screen, screen, [0, 0, 0, 90]),
             "light" => solid(&mut out, screen, screen, [220, 220, 210, 50]),
             _ => {}
+        }
+        if self.utility.is_open(UtilityKind::Loading) {
+            self.targets.clear();
+            self.input.sync(&self.targets);
+            return out;
         }
         let menu_enabled = !self.utility.has_modal() && !self.utility.binding_key();
         let visible = self.visible(session);
