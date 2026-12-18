@@ -1,12 +1,15 @@
 //! Sound: WAV files from the game, mixed in a thread of their own and
 //! placed in space the way the engine's `S_SpatializeChannel` places
 //! them. The mix goes out as raw samples to the system's sound server
-//! through `pacat`, `pw-cat` or `aplay`, whichever is there; without
-//! one the game is silent.
+//! through `pacat`, `pw-cat` or `aplay`, whichever is there, and on
+//! Windows to WASAPI; without one the game is silent.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glam::Vec3;
@@ -371,17 +374,35 @@ pub struct Sound {
 }
 
 struct Output {
+    #[cfg(not(windows))]
     child: Child,
+    #[cfg(windows)]
+    stop: Arc<AtomicBool>,
     mixer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        self.stop.store(true, Ordering::Relaxed);
         if let Some(mixer) = self.mixer.take() {
             let _ = mixer.join();
         }
+    }
+}
+
+impl Output {
+    fn ended(&mut self) -> bool {
+        #[cfg(not(windows))]
+        if self.child.try_wait().ok().flatten().is_some() {
+            return true;
+        }
+        self.mixer.as_ref().is_some_and(|mixer| mixer.is_finished())
     }
 }
 
@@ -408,13 +429,7 @@ impl Sound {
             self.next_default_backend = 0;
             self.open_output(device);
         }
-        if self.output.as_mut().is_some_and(|output| {
-            output.child.try_wait().ok().flatten().is_some()
-                || output
-                    .mixer
-                    .as_ref()
-                    .is_some_and(|mixer| mixer.is_finished())
-        }) {
+        if self.output.as_mut().is_some_and(Output::ended) {
             self.output = None;
             if !device.is_empty() && self.next_default_backend == 0 {
                 eprintln!("sound: output {device} unavailable, using the system default");
@@ -437,6 +452,22 @@ impl Sound {
         }
     }
 
+    #[cfg(windows)]
+    fn open_backend(&mut self, _: &str, device: &str) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shared, device) = (Arc::clone(&self.shared), device.to_owned());
+        let stopped = Arc::clone(&stop);
+        let mixer = std::thread::spawn(move || {
+            let playback = crate::wasapi_audio::Playback::new(&device, OUTPUT_RATE, stopped);
+            mix_thread(&shared, playback);
+        });
+        self.output = Some(Output {
+            stop,
+            mixer: Some(mixer),
+        });
+    }
+
+    #[cfg(not(windows))]
     fn open_backend(&mut self, program: &str, device: &str) {
         if let Ok(mut child) = output_command(program, device).spawn() {
             let stdin = child.stdin.take().expect("audio output has a piped stdin");
@@ -835,8 +866,17 @@ impl Sound {
     }
 }
 
+#[cfg(not(windows))]
 const OUTPUT_BACKENDS: [&str; 3] = ["pacat", "pw-cat", "aplay"];
+#[cfg(windows)]
+const OUTPUT_BACKENDS: [&str; 1] = ["wasapi"];
 
+#[cfg(windows)]
+fn output_target(device: &str) -> (&str, &str) {
+    (OUTPUT_BACKENDS[0], device)
+}
+
+#[cfg(not(windows))]
 fn output_target(device: &str) -> (&str, &str) {
     if let Some(pcm) = device.strip_prefix("alsa:") {
         ("aplay", pcm)
@@ -879,6 +919,21 @@ pub fn test_playback(files: &GameFiles, device: &str, volume: f32) -> bool {
         position += step;
     }
 
+    play_once(&stereo, device)
+}
+
+#[cfg(windows)]
+fn play_once(stereo: &[u8], device: &str) -> bool {
+    let mut playback = crate::wasapi_audio::Playback::new(device, OUTPUT_RATE, Arc::default());
+    if !playback.ready() || playback.write_all(stereo).is_err() {
+        return false;
+    }
+    playback.drain();
+    true
+}
+
+#[cfg(not(windows))]
+fn play_once(stereo: &[u8], device: &str) -> bool {
     let play = |program, target| {
         let Ok(mut child) = output_command(program, target).spawn() else {
             return false;
@@ -886,7 +941,7 @@ pub fn test_playback(files: &GameFiles, device: &str, volume: f32) -> bool {
         let written = child
             .stdin
             .take()
-            .is_some_and(|mut stdin| stdin.write_all(&stereo).is_ok());
+            .is_some_and(|mut stdin| stdin.write_all(stereo).is_ok());
         let exited = child.wait().is_ok_and(|status| status.success());
         written && exited
     };
@@ -898,6 +953,7 @@ pub fn test_playback(files: &GameFiles, device: &str, volume: f32) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 fn output_command(program: &str, device: &str) -> Command {
     let rate = OUTPUT_RATE.to_string();
     let mut command = Command::new(program);
@@ -953,7 +1009,14 @@ fn output_command(program: &str, device: &str) -> Command {
     command
 }
 
+/// Lists the playback devices, starting with the system default.
+#[cfg(windows)]
+pub fn list_output_devices() -> Vec<(String, String)> {
+    crate::voice::with_default(crate::wasapi_audio::outputs())
+}
+
 /// Lists PulseAudio/PipeWire sinks, or ALSA hardware devices when no sinks are available.
+#[cfg(not(windows))]
 pub fn list_output_devices() -> Vec<(String, String)> {
     let mut devices = crate::voice::list_pulse_outputs();
     if devices.len() == 1
@@ -1418,6 +1481,7 @@ mod tests {
         assert_eq!(sound.shared.lock().unwrap().voices[0].entity, 18);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn output_command_targets_the_selected_device() {
         let pulse = output_command("pacat", "alsa_output.usb.Headphones");

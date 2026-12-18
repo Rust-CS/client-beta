@@ -70,6 +70,8 @@ mod temp_models;
 mod textures;
 mod tga;
 mod voice;
+#[cfg(windows)]
+mod wasapi_audio;
 mod weapon_events;
 mod weapon_menu;
 mod weapons;

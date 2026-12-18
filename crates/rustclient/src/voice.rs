@@ -5,7 +5,9 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{c_int, c_void};
+#[cfg(not(windows))]
 use std::io::Read;
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -844,6 +846,7 @@ pub fn input_device() -> String {
 /// Parses `pactl list sources` (preferred, with human-readable `Description:`)
 /// or `pactl list short sources` output into `(label, device_name)` pairs,
 /// filtering out `.monitor` loopback sources.
+#[cfg(not(windows))]
 pub fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
     parse_pactl_devices(output, "Source #", &["alsa_input.", "bluez_input."])
         .into_iter()
@@ -851,6 +854,7 @@ pub fn parse_pactl_sources(output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(not(windows))]
 fn parse_pactl_devices(output: &str, heading: &str, prefixes: &[&str]) -> Vec<(String, String)> {
     let friendly_label = |name: &str| {
         prefixes
@@ -917,18 +921,39 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     }
 }
 
+/// Puts the system default ahead of Windows' devices.
+#[cfg(windows)]
+pub fn with_default(devices: Vec<(String, String)>) -> Vec<(String, String)> {
+    std::iter::once(("Default".to_owned(), String::new()))
+        .chain(
+            devices
+                .into_iter()
+                .map(|(label, id)| (truncate_label(&label, 34), id)),
+        )
+        .collect()
+}
+
+/// Lists the microphones, starting with the system default.
+#[cfg(windows)]
+pub fn list_input_devices() -> Vec<(String, String)> {
+    with_default(crate::wasapi_audio::inputs())
+}
+
 /// Lists microphone sources, starting with the system default.
+#[cfg(not(windows))]
 pub fn list_input_devices() -> Vec<(String, String)> {
     list_pactl_devices("sources", parse_pactl_sources)
 }
 
 /// Lists playback sinks, starting with the system default.
+#[cfg(not(windows))]
 pub fn list_pulse_outputs() -> Vec<(String, String)> {
     list_pactl_devices("sinks", |output| {
         parse_pactl_devices(output, "Sink #", &["alsa_output.", "bluez_output."])
     })
 }
 
+#[cfg(not(windows))]
 fn list_pactl_devices(
     kind: &str,
     parse: impl Fn(&str) -> Vec<(String, String)>,
@@ -992,13 +1017,36 @@ pub fn mic_test_gain() -> f32 {
 }
 
 /// Captures mono 16-bit PCM at `STEAM_VOICE_RATE` (24 kHz) via `pw-record`,
-/// `parec`, or `arecord`, mirroring `sound.rs`'s output pipe architecture.
+/// `parec`, or `arecord`, mirroring `sound.rs`'s output pipe architecture, and
+/// on Windows via WASAPI.
 pub struct MicCapture {
+    #[cfg(not(windows))]
     child: Child,
+    #[cfg(windows)]
+    stop: Arc<AtomicBool>,
     samples: Arc<Mutex<VecDeque<i16>>>,
 }
 
 impl MicCapture {
+    #[cfg(windows)]
+    pub fn start() -> Option<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(VecDeque::new()));
+        let (stopped, sink) = (Arc::clone(&stop), Arc::clone(&samples));
+        let device = input_device();
+        std::thread::spawn(move || {
+            crate::wasapi_audio::capture(
+                &device,
+                STEAM_VOICE_RATE,
+                &sink,
+                MAX_MIC_BUFFER_SAMPLES,
+                &stopped,
+            );
+        });
+        Some(Self { stop, samples })
+    }
+
+    #[cfg(not(windows))]
     pub fn start() -> Option<Self> {
         let mut child = spawn_mic_input()?;
         let mut stdout = child.stdout.take()?;
@@ -1060,12 +1108,18 @@ impl MicCapture {
 
 impl Drop for MicCapture {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        #[cfg(windows)]
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
 /// The length of the AU header a capture starts with, 0 without one.
+#[cfg(not(windows))]
 fn au_header(data: &[u8]) -> usize {
     match data.get(..8) {
         Some([b'd', b'n', b's', b'.', a, b, c, d]) => {
@@ -1075,6 +1129,7 @@ fn au_header(data: &[u8]) -> usize {
     }
 }
 
+#[cfg(not(windows))]
 fn spawn_mic_input() -> Option<Child> {
     let rate = STEAM_VOICE_RATE.to_string();
     let device = input_device();
@@ -1431,6 +1486,7 @@ mod tests {
         assert!(!voice.transmitting());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_capture_header_is_not_sound() {
         let mut data = b"dns.".to_vec();
@@ -1619,6 +1675,7 @@ mod tests {
         assert_eq!(rx.decode(0, &[0x12, 0x34, 0x56, 0x78]), None);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn parse_pactl_sources_filters_monitors() {
         let sample = "\
